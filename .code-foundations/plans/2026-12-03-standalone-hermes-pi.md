@@ -2,7 +2,7 @@
 **Created:** 2026-12-03
 **Status:** in-progress
 **Started:** 2026-12-04 00:02
-**Current Phase:** 6
+**Current Phase:** 7
 **Complexity:** complex
 **Review cadence:** 2
 **Check-ins:** checkpoints
@@ -426,7 +426,10 @@ _Filled by /code-foundations:build — one row per decision an agent made or que
 | 32 | 5 | Direct tools speak the tool's own `say` (no LLM retelling); turn rules + room view go in the system message | Phase 5 build | assumed |
 | 33 | 5 | Container runs as root, so the provider chowns memory files back to the memory dir's owner after direct writes (lstat, non-recursive). Cleaner fix (non-root container or owner-preserving tools.py) deferred | Phase 5 build | assumed |
 | 34 | 5 | `LLM_PROVIDER` in `.env` (default HermesVoiceLLM) + `switch-llm.sh` one-step rollback; `data/voice.env` (600) holds only the two keys the container needs | Phase 5 build | assumed |
-| 35 | 6 | Phase 5 review notes for Phase 6: the Kid Mode state file isn't mounted into the Pi container yet, so the dashboard switch can't reach it; mount it | Phase 5 review | open (Phase 6) |
+| 35 | 6 | Phase 5 review notes for Phase 6: the Kid Mode state file isn't mounted into the Pi container yet, so the dashboard switch can't reach it; mount it | Phase 5 review | decided (fixed in Phase 6) |
+| 36 | 6 | Pi dashboard is a separate page/router (`dashboard_pi.html`, `/ui/pi/*`) selected by `DOTTY_DASHBOARD_PROFILE=pi`; photo sink is in-memory, loopback-only; health throttle flags come from a host helper unit | Phase 6 build | assumed |
+| 37 | 6 | Pre-existing gap fixed in Phase 6: Hermes profile `.env` lacked DOTTY_ADMIN_URL/TOKEN; `hermes-profile/install.sh --admin-env` now copies them | Phase 6 build | decided |
+| 38 | 7 | Phase 6 review notes: (1) dashboard memory edits should run Hermes's `scan_for_threats(strict)` rules so saved entries aren't silently [BLOCKED]; (2) Compress releases the lock while Hermes works — a fact written then can be lost on revert; (3) `/docs`/`/openapi.json` unauthenticated on the Pi profile — disable them | Phase 6 review | open (non-blocking, Phase 7) |
 ---
 ## Execution Log
 _To be filled during /code-foundations:build_
@@ -456,3 +459,7 @@ Summary: `hermes-mcp/voice/stackchan_voice` provides the 7 Dotty voice tools as 
 ### Phase 5: `HermesVoiceLLM` provider (Gate: Standard, security-sensitive)
 - [x] Committed 11cec75 — blocking review PASS after 1 fix round (phase-5-review-2.md).
 - Summary: the Pi's voice path is now xiaozhi → HermesVoiceLLM → Hermes `stackchan` (one conversation per robot connection), with clear intents routed straight to the voice tools (1.1 s). Plain-turn median first audio 2.34/2.46 s on a throttling Pi (target ≤ 2.65 s); Hermes tool turns 4.6 s. Hermes streams `hermes.tool.progress` SSE events and the provider exposes `on_tool_started`/`on_reply_started` — Phase 7's indicator hangs off these. Rollback: `deploy/pi/switch-llm.sh OpenAICompat`. CI/`make check` gate combined coverage (85%).
+
+### Phase 6: Dotty dashboard on the Pi (Gate: Standard, security-sensitive)
+- [x] Committed (see git log: feat(dashboard-pi)) — blocking review PASS (phase-6-review.md).
+- Summary: dashboard at http://<PI_IP>:8081/ui behind a required login, with the Hermes memory manager, robot card, Pi health, Kid Mode, recent turns and the Nous-Girl avatar (Pi data dir only). Photo sink added, and Hermes-side tools now get the admin env. Owner must add DASHBOARD_USER/PASS and run install.sh to start it. Active-tool chip reads `data/state/active-tool.json` — Phase 7 writes it.
