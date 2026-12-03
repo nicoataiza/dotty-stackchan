@@ -32,6 +32,9 @@ else
 fi
 systemctl --user is-active --quiet "$UNIT" || systemctl --user enable --now "$UNIT"
 
+# Hermes memory is bind-mounted into the container; create it as the Pi user so docker does not make it as root.
+mkdir -p -m 700 "${HERMES_MEMORY_DIR:-$HOME/.hermes/profiles/stackchan/memories}"
+
 docker compose up -d --build
 
 linger="$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || echo unknown)"

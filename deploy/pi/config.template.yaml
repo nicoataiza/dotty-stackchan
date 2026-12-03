@@ -8,7 +8,7 @@ server:
   http_port: 8003
   websocket: ws://${PI_IP}:8000/xiaozhi/v1/
   vision_explain: http://${PI_IP}:8003/mcp/vision/explain
-  timezone_offset: ${TZ_OFFSET}
+  timezone_offset: ${TZ_OFFSET}   # hours, or "auto": the OTA handler follows the container's TZ per request (DST)
 
 log:
   log_level: INFO   # INFO keeps the device's MCP tools/list reply in `docker logs` (capture_tools.py)
@@ -18,13 +18,13 @@ delete_audio: true
 selected_module:
   VAD: SileroVAD
   ASR: SenseVoiceOnnx
-  LLM: OpenAICompat      # Phase 5 swaps this for HermesVoiceLLM
+  LLM: ${LLM_PROVIDER}   # HermesVoiceLLM, or OpenAICompat as the rollback (see switch-llm.sh)
   TTS: LocalPiper
   Memory: nomem
   Intent: nointent
 
 # Persona and memory live in the Hermes `stackchan` profile (SOUL.md); this prompt only
-# frames the spoken channel. The per-turn suffix from openai_compat adds the face-emoji rule.
+# frames the spoken channel. The per-turn rules (face-emoji first, length caps) are added by the provider.
 prompt: |
   You are the voice of a small desktop robot. Your reply is spoken aloud: plain sentences, no markdown.
 
@@ -55,6 +55,14 @@ TTS:
     output_dir: tmp/
 
 LLM:
+  HermesVoiceLLM:
+    type: hermes_voice
+    # Hermes `stackchan` gateway; the container shares the host network namespace. The API key is
+    # read from the env var named here (data/voice.env), not from this file.
+    base_url: http://127.0.0.1:8650/v1
+    api_key_env: API_SERVER_KEY
+    timeout_s: 60
+    kid_mode_default: ${DOTTY_KID_MODE}   # used until the dashboard writes the Kid Mode state file
   OpenAICompat:
     type: openai_compat
     # Hermes `stackchan` gateway; the container shares the host network namespace.

@@ -1,0 +1,404 @@
+"""HermesVoiceLLM: xiaozhi LLM provider that makes Hermes the robot's brain.
+
+One turn:
+
+1. strip xiaozhi's ``[ROOM_VIEW]`` marker and run Dotty's deterministic router
+   (``voice_intents.match_voice_intent``);
+2. an explicit tool phrasing ("remember that...", "play the song called...") calls
+   ``stackchan_voice.tools.call`` directly and speaks the tool's ``say``;
+3. everything else streams from the Hermes API server (one Hermes conversation per xiaozhi
+   connection) and Hermes decides about tools itself.
+
+Every spoken chunk, from every path, goes through ``textUtils.guard_tts_stream``: exactly one
+leading face emoji, and the fail-closed blocked-words filter when Kid Mode is on. A newer
+utterance in the same session supersedes an older one. Hermes is reached over HTTP only.
+
+Phase 7 hook points: assign ``provider.on_tool_started(session_id, tool, label)`` and
+``provider.on_reply_started(session_id)``. They fire when a tool starts (a Hermes
+``hermes.tool.progress`` frame, or a direct call) and when the first chunk of the reply is
+handed to TTS. Exceptions inside them are logged and swallowed.
+
+Configuration (``data/.config.yaml``)::
+
+    selected_module: {LLM: HermesVoiceLLM}
+    LLM:
+      HermesVoiceLLM:
+        type: hermes_voice
+        base_url: http://127.0.0.1:8650/v1
+        api_key_env: API_SERVER_KEY      # name of the env var holding the Hermes API key
+        timeout_s: 60                    # first reply text, and each later read
+        kid_mode_default: false          # used while the Kid Mode state file does not exist
+
+AI-drafted (Claude Sonnet 5.5); human review pending.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import logging
+import os
+import sys
+import threading
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Iterator
+
+from .hermes_client import HermesClient, HermesError, ToolProgress, session_header_value
+
+try:
+    from config.logger import setup_logging  # type: ignore
+    from core.providers.llm.base import LLMProviderBase  # type: ignore  # pragma: no cover
+except ImportError:  # dev workstation and unit tests: tiny stand-ins
+    class LLMProviderBase:  # type: ignore[no-redef]
+        pass
+
+    def setup_logging():  # type: ignore[no-redef]
+        return logging.getLogger("hermes_voice")
+
+_CUSTOM_PROVIDERS = Path(__file__).resolve().parents[1]
+_REPO = _CUSTOM_PROVIDERS.parent
+
+
+def _load_by_path(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module      # dataclasses look their module up here
+    spec.loader.exec_module(module)
+    return module
+
+
+# In the container these come from bind mounts (core.utils.textUtils, and PYTHONPATH entries for
+# pi_voice/ and hermes-mcp/voice/); on a workstation they are found next to this package.
+try:
+    from core.utils.textUtils import (  # type: ignore
+        FALLBACK_EMOJI, ProviderText, build_turn_suffix, guard_tts_stream,
+    )
+except ImportError:
+    _tu = _load_by_path("dotty_textUtils", _CUSTOM_PROVIDERS / "textUtils.py")
+    FALLBACK_EMOJI, ProviderText = _tu.FALLBACK_EMOJI, _tu.ProviderText
+    build_turn_suffix, guard_tts_stream = _tu.build_turn_suffix, _tu.guard_tts_stream
+
+try:
+    from voice_intents import match_voice_intent, split_room_view  # type: ignore
+except ImportError:
+    _vi = _load_by_path("dotty_voice_intents", _CUSTOM_PROVIDERS / "pi_voice" / "voice_intents.py")
+    match_voice_intent, split_room_view = _vi.match_voice_intent, _vi.split_room_view
+
+try:
+    from stackchan_voice import tools as voice_tools  # type: ignore
+except ImportError:
+    sys.path.insert(0, str(_REPO / "hermes-mcp" / "voice"))
+    from stackchan_voice import tools as voice_tools  # type: ignore  # noqa: E402
+
+TAG = __name__
+logger = setup_logging()
+
+FACE_OK = "\U0001F60A"
+FACE_THINKING = "\U0001F914"
+SESSION_PREFIX = "stackchan"
+SAY_MAX = 600
+DEFAULT_BASE_URL = "http://127.0.0.1:8650/v1"
+DEFAULT_KID_STATE = "/var/lib/dotty-bridge/state/kid-mode"
+MEMORY_WRITERS = frozenset({"remember", "remember_person"})
+
+EMPTY_TURN_LINE = f"{FALLBACK_EMOJI} Sorry, I didn't catch that."
+NOTHING_TO_SAY_LINE = f"{FALLBACK_EMOJI} Sorry, I have nothing to say to that."
+CAMERA_OFF_LINE = f"{FALLBACK_EMOJI} My camera is switched off in Kid Mode."
+TOOL_FAILED_SAY = "I couldn't do that."
+# What the robot says when Hermes cannot answer, by HermesError.kind.
+HERMES_DOWN_LINES = {
+    "unreachable": "My brain is offline right now. Try again in a moment.",
+    "timeout": "Sorry, I'm thinking too slowly right now.",
+    "http": "My brain ran into a problem. Try again in a moment.",
+    "stream": "My brain got cut off. Try again in a moment.",
+    "hermes": "Something went wrong while I was thinking. Try again in a moment.",
+}
+
+_TRUE, _FALSE = {"true", "1", "yes", "on"}, {"false", "0", "no", "off"}
+
+_ROOM_VIEW_CONTEXT = (
+    "ROOM VIEW (who your camera saw in front of you recently; mention it only if it helps):\n{view}"
+)
+
+
+@dataclass(frozen=True)
+class _Route:
+    """How a router intent maps onto a voice tool call."""
+
+    arg: str | None          # name of the tool's one argument; None for no-argument tools
+    timeout_s: float = 8.0
+    preamble: str = ""       # spoken before a slow call, as a fixed ProviderText
+
+
+_TOOL_ROUTES = {
+    "remember": _Route("fact"),
+    "memory_lookup": _Route("query"),
+    "recall_person": _Route("name"),
+    "play_song": _Route("name", timeout_s=12.0),
+    "take_photo": _Route(None, timeout_s=20.0),
+    "think_hard": _Route("question", timeout_s=30.0,
+                         preamble=f"{FACE_THINKING} Let me think hard about that. "),
+}
+
+
+def _parse_bool(value: object) -> bool | None:
+    text = str(value).strip().lower()
+    return True if text in _TRUE else False if text in _FALSE else None
+
+
+def _read_kid_mode(default: bool) -> bool:
+    """Kid Mode for this turn. No state file yet: ``default``. A state file that exists but cannot
+    be read or understood: on, because the filter must fail closed."""
+    path = Path(os.environ.get("DOTTY_KID_MODE_STATE", DEFAULT_KID_STATE))
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return default
+    except (OSError, UnicodeError):
+        logger.warning("HermesVoiceLLM: Kid Mode state unreadable; filter on")
+        return True
+    parsed = _parse_bool(text)
+    if parsed is None:
+        logger.warning("HermesVoiceLLM: Kid Mode state not understood; filter on")
+        return True
+    return parsed
+
+
+def _user_text(content: object) -> str:
+    """The user's words from xiaozhi's content, which may be a string, a ``{"content": ...}``
+    mapping, or the JSON encoding of one. Unrecognised JSON is kept verbatim."""
+    if isinstance(content, dict):
+        inner = content.get("content")
+        return inner if isinstance(inner, str) else str(content)
+    if not isinstance(content, str):
+        return str(content or "")
+    stripped = content.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            decoded = json.loads(stripped)
+        except json.JSONDecodeError:
+            return content
+        if isinstance(decoded, dict) and isinstance(decoded.get("content"), str):
+            return decoded["content"]
+    return content
+
+
+def _last_user_text(dialogue: list[dict]) -> str:
+    for msg in reversed(dialogue):
+        if msg.get("role") == "user":
+            return _user_text(msg.get("content"))
+    return ""
+
+
+def _restore_memory_ownership() -> None:
+    """The container runs as root, so a memory file it creates or replaces would be unreadable to
+    Hermes (the Pi user, mode 600). Give every file in the memory dir its directory's owner."""
+    raw = os.environ.get("STACKCHAN_MEMORY_DIR", "").strip()
+    if not raw or os.geteuid() != 0:
+        return
+    try:
+        folder = Path(raw)
+        want = folder.stat()
+        for entry in folder.iterdir():
+            have = entry.lstat()
+            if (have.st_uid, have.st_gid) != (want.st_uid, want.st_gid):
+                os.chown(entry, want.st_uid, want.st_gid, follow_symlinks=False)
+    except OSError as exc:
+        logger.warning(f"HermesVoiceLLM: could not restore memory file ownership: {exc}")
+
+
+class _Turn:
+    def __init__(self, turns: "_Turns", session_id: object, seq: int) -> None:
+        self._turns, self._session_id, self._seq = turns, session_id, seq
+
+    @property
+    def superseded(self) -> bool:
+        return self._turns.latest(self._session_id) != self._seq
+
+
+class _Turns:
+    """Per-session turn order: one turn runs at a time, and a newer utterance supersedes an older
+    one (a queued turn is skipped, a running one stops at its next chunk)."""
+
+    def __init__(self) -> None:
+        self._mu = threading.Lock()
+        self._seq = 0
+        self._latest: dict[object, int] = {}
+        self._locks: dict[object, list] = {}   # session -> [lock, waiters]
+
+    def latest(self, session_id: object) -> int | None:
+        with self._mu:
+            return self._latest.get(session_id)
+
+    @contextmanager
+    def turn(self, session_id: object) -> Iterator[_Turn]:
+        with self._mu:
+            self._seq += 1
+            seq = self._seq
+            self._latest[session_id] = seq
+            slot = self._locks.setdefault(session_id, [threading.Lock(), 0])
+            slot[1] += 1
+        try:
+            with slot[0]:
+                yield _Turn(self, session_id, seq)
+        finally:
+            with self._mu:
+                slot[1] -= 1
+                if self._latest.get(session_id) == seq:
+                    del self._latest[session_id]
+                if slot[1] == 0:
+                    del self._locks[session_id]
+
+
+def _noop(*_args: object) -> None:
+    return None
+
+
+class LLMProvider(LLMProviderBase):
+    """xiaozhi-server LLM provider backed by the Hermes API server."""
+
+    def __init__(
+        self,
+        config: dict,
+        *,
+        client: HermesClient | None = None,
+        tools_call: Callable[..., dict] | None = None,
+    ) -> None:
+        env_name = str(config.get("api_key_env") or "API_SERVER_KEY")
+        api_key = os.environ.get(env_name, "").strip()
+        if not api_key:
+            logger.error(f"HermesVoiceLLM: env var {env_name} is empty; Hermes will refuse turns")
+        self._client = client or HermesClient(
+            str(config.get("base_url") or DEFAULT_BASE_URL), api_key,
+            float(config.get("timeout_s", 60)),
+        )
+        self._call = tools_call or voice_tools.call
+        default = _parse_bool(config.get("kid_mode_default", False))
+        if default is None:
+            logger.warning("HermesVoiceLLM: kid_mode_default not understood; filter on")
+        self._kid_default = True if default is None else default
+        self._params = {
+            "max_tokens": int(config.get("max_tokens", 256)),
+            "temperature": float(config.get("temperature", 0.7)),
+        }
+        self._turns = _Turns()
+        self.on_tool_started: Callable[[object, str, str], None] = _noop
+        self.on_reply_started: Callable[[object], None] = _noop
+        logger.info(f"HermesVoiceLLM ready (kid_mode_default={self._kid_default})")
+
+    # xiaozhi-server calls this as a sync generator; each yielded string becomes a TTS chunk.
+    def response(self, session_id, dialogue, **kwargs) -> Iterator[str]:
+        room_view, user_text = split_room_view(_last_user_text(dialogue))
+        if not user_text.strip():
+            yield EMPTY_TURN_LINE
+            return
+        kid_mode = _read_kid_mode(self._kid_default)
+        with self._turns.turn(session_id) as turn:
+            if turn.superseded:
+                logger.info("HermesVoiceLLM: skipping a turn superseded by a newer utterance")
+                return
+            reply = guard_tts_stream(
+                self._respond(session_id, dialogue, user_text, room_view, kid_mode, turn),
+                kid_mode, on_hit=self._on_filter_hit,
+            )
+            first = True
+            with closing(reply):
+                for chunk in reply:
+                    if turn.superseded:
+                        return
+                    if first:
+                        first = False
+                        self._notify(self.on_reply_started, session_id)
+                    yield chunk
+
+    def _respond(self, session_id, dialogue, user_text, room_view, kid_mode, turn) -> Iterator[str]:
+        intent = match_voice_intent(user_text)
+        if intent is not None and intent.tool in _TOOL_ROUTES:
+            yield from self._direct_tool(session_id, intent, kid_mode)
+        else:
+            yield from self._ask_hermes(session_id, dialogue, user_text, room_view, kid_mode, turn)
+
+    # -- direct tool path -------------------------------------------------------------------
+
+    def _direct_tool(self, session_id, intent, kid_mode: bool) -> Iterator[str]:
+        route = _TOOL_ROUTES[intent.tool]
+        if intent.tool == "take_photo" and kid_mode:
+            yield CAMERA_OFF_LINE
+            return
+        if route.preamble:
+            yield ProviderText(route.preamble)
+        self._notify(self.on_tool_started, session_id, intent.tool, "")
+        args = {} if route.arg is None else {route.arg: intent.argument}
+        ok, say = self._run_tool(intent.tool, args, route.timeout_s)
+        yield f"{FACE_OK if ok else FALLBACK_EMOJI} {say}"
+
+    def _run_tool(self, tool: str, args: dict, timeout_s: float) -> tuple[bool, str]:
+        """``(ok, sentence to speak)``. A failure is never reported as success."""
+        try:
+            result = self._call(tool, args, timeout_s=timeout_s)
+        except Exception as exc:  # noqa: BLE001 - call() should not raise; a turn must still answer
+            logger.error(f"HermesVoiceLLM: direct tool {tool} raised {type(exc).__name__}")
+            return False, TOOL_FAILED_SAY
+        finally:
+            if tool in MEMORY_WRITERS:
+                _restore_memory_ownership()
+        if not isinstance(result, dict):
+            logger.error(f"HermesVoiceLLM: direct tool {tool} returned a malformed result")
+            return False, TOOL_FAILED_SAY
+        say = result.get("say")
+        say = " ".join(say.split())[:SAY_MAX] if isinstance(say, str) else ""
+        ok = result.get("ok") is True
+        logger.info(f"HermesVoiceLLM: direct tool {tool} {'ok' if ok else 'failed'}")
+        return ok, say or ("Done." if ok else TOOL_FAILED_SAY)
+
+    # -- Hermes path ------------------------------------------------------------------------
+
+    def _messages(self, dialogue, user_text: str, room_view: str, kid_mode: bool) -> list[dict]:
+        """System message = xiaozhi's prompt + the per-turn rules (+ room view); user message = the
+        plain words. Hermes keeps the conversation, so nothing else is sent and the stored user
+        turns stay free of the rules."""
+        parts = [str(m.get("content") or "").strip() for m in dialogue if m.get("role") == "system"]
+        parts.append(build_turn_suffix(kid_mode).strip())
+        if room_view:
+            parts.append(_ROOM_VIEW_CONTEXT.format(view=room_view))
+        return [
+            {"role": "system", "content": "\n\n".join(p for p in parts if p)},
+            {"role": "user", "content": user_text},
+        ]
+
+    def _ask_hermes(self, session_id, dialogue, user_text, room_view, kid_mode, turn) -> Iterator[str]:
+        messages = self._messages(dialogue, user_text, room_view, kid_mode)
+        header = session_header_value(SESSION_PREFIX, session_id)
+        spoke = False
+        try:
+            with closing(self._client.stream(messages, header, **self._params)) as events:
+                for event in events:
+                    if turn.superseded:
+                        return
+                    if isinstance(event, ToolProgress):
+                        if event.status == "running":
+                            self._notify(self.on_tool_started, session_id, event.tool, event.label)
+                    else:
+                        spoke = spoke or bool(event.text.strip())
+                        yield event.text
+        except HermesError as exc:
+            logger.error(f"HermesVoiceLLM: Hermes turn failed ({exc})")
+            if not spoke:
+                line = HERMES_DOWN_LINES.get(exc.kind, HERMES_DOWN_LINES["hermes"])
+                yield f"{FALLBACK_EMOJI} {line}"
+            return
+        if not spoke:
+            yield NOTHING_TO_SAY_LINE
+
+    # -- plumbing ---------------------------------------------------------------------------
+
+    def _notify(self, hook: Callable[..., None], *args: object) -> None:
+        try:
+            hook(*args)
+        except Exception as exc:  # noqa: BLE001 - an indicator must never break a voice turn
+            logger.warning(f"HermesVoiceLLM: hook failed: {type(exc).__name__}")
+
+    def _on_filter_hit(self, tier: str, match) -> None:
+        logger.warning(f"HermesVoiceLLM content-filter hit tier={tier}; turn replaced")

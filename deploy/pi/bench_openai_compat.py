@@ -32,7 +32,7 @@ SYSTEM_PROMPT = "You are the voice of a small desktop robot. Your reply is spoke
 
 
 def provider_stream(provider, chunker, text: str, system_prompt: str = SYSTEM_PROMPT,
-                    clock=time.monotonic) -> dict:
+                    clock=time.monotonic, session_id: str = "bench") -> dict:
     """Drive one turn through provider.response() and time the first token/sentence/clause.
 
     Same return shape as voice_bench.stream_turn. `chunker.next_segment_end(text, first)` decides
@@ -42,7 +42,7 @@ def provider_stream(provider, chunker, text: str, system_prompt: str = SYSTEM_PR
     dialogue = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user}]
     t0 = clock()
     out = {"t_token": None, "t_sentence": None, "t_clause": None, "reply": "", "prompt_tokens": None}
-    for chunk in provider.response("bench", dialogue):
+    for chunk in provider.response(session_id, dialogue):
         now = clock() - t0
         out["reply"] += chunk
         body = out["reply"]

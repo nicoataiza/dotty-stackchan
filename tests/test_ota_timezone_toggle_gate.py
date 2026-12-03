@@ -103,6 +103,40 @@ def test_timezone_offset_garbage_logs_a_warning_but_valid_fraction_does_not():
     assert len(WARNINGS) == 1 and "abc" in WARNINGS[0]
 
 
+@pytest.mark.parametrize("raw", ["auto", " AUTO "])
+def test_timezone_offset_auto_follows_the_process_timezone_across_dst(raw, monkeypatch):
+    """Adelaide: +10:30 in the December summer, +9:30 in July. Same config value, no re-render."""
+    import time as real_time
+    import types
+    monkeypatch.setenv("TZ", "Australia/Adelaide")
+    real_time.tzset()
+    try:
+        summer = real_time.mktime((2026, 12, 4, 12, 0, 0, 0, 0, -1))
+        winter = real_time.mktime((2026, 7, 4, 12, 0, 0, 0, 0, -1))
+        config = {"timezone_offset": raw}
+        monkeypatch.setattr(ota, "time", types.SimpleNamespace(localtime=lambda: real_time.localtime(summer)))
+        assert ota._timezone_offset_minutes(config) == 630
+        monkeypatch.setattr(ota, "time", types.SimpleNamespace(localtime=lambda: real_time.localtime(winter)))
+        assert ota._timezone_offset_minutes(config) == 570
+        monkeypatch.setenv("TZ", "Australia/Brisbane")       # no DST there: +10:00 all year
+        real_time.tzset()
+        assert ota._timezone_offset_minutes(config) == 600
+    finally:
+        monkeypatch.undo()
+        real_time.tzset()
+
+
+def test_timezone_offset_auto_uses_the_real_clock_by_default(monkeypatch):
+    import time as real_time
+    monkeypatch.setenv("TZ", "UTC")
+    real_time.tzset()
+    try:
+        assert ota._timezone_offset_minutes({"timezone_offset": "auto"}) == 0
+    finally:
+        monkeypatch.undo()
+        real_time.tzset()
+
+
 @pytest.mark.parametrize("raw", ["nan", "inf", float("inf")])
 def test_timezone_offset_non_finite_falls_back(raw):
     assert ota._timezone_offset_minutes({"timezone_offset": raw}) == 480

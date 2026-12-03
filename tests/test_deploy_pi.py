@@ -4,6 +4,7 @@ auth fails closed), 2.6 (memory sampling) and 2.7 (bench driver); on-device runs
 import http.server
 import importlib.util
 import json
+import os
 import stat
 import sys
 import threading
@@ -33,7 +34,7 @@ bench = load("bench_openai_compat", PI / "bench_openai_compat.py")
 
 TOKEN = "t" * 40
 VALUES = {"DOTTY_ADMIN_TOKEN": TOKEN, "PI_IP": "192.0.2.10", "API_SERVER_KEY": "k" * 20,
-          "TZ_OFFSET": "+10", "TZ": "UTC"}
+          "TZ_OFFSET": "+10", "TZ": "UTC", "LLM_PROVIDER": "HermesVoiceLLM", "DOTTY_KID_MODE": "false"}
 
 
 def mode(p):
@@ -45,19 +46,23 @@ def mode(p):
 def test_render_selects_the_pi_stack_and_fills_placeholders():
     cfg = yaml.safe_load(rc.render((PI / "config.template.yaml").read_text(), VALUES))
     sel = cfg["selected_module"]
-    assert (sel["ASR"], sel["LLM"], sel["TTS"], sel["VAD"]) == ("SenseVoiceOnnx", "OpenAICompat", "LocalPiper", "SileroVAD")
+    assert (sel["ASR"], sel["LLM"], sel["TTS"], sel["VAD"]) == ("SenseVoiceOnnx", "HermesVoiceLLM", "LocalPiper", "SileroVAD")
     assert cfg["ASR"]["SenseVoiceOnnx"]["num_threads"] == 2
     assert cfg["server"]["websocket"] == "ws://192.0.2.10:8000/xiaozhi/v1/"
-    llm = cfg["LLM"]["OpenAICompat"]
+    llm = cfg["LLM"]["OpenAICompat"]          # kept as the one-step rollback
     assert llm["url"] == "http://127.0.0.1:8650/v1" and llm["model"] == "hermes-agent"
     assert llm["api_key"] == "k" * 20
+    hv = cfg["LLM"]["HermesVoiceLLM"]
+    assert hv == {"type": "hermes_voice", "base_url": "http://127.0.0.1:8650/v1", "api_key_env": "API_SERVER_KEY",
+                  "timeout_s": 60, "kid_mode_default": "false"}
+    assert "k" * 20 not in str(hv)           # the provider reads its key from the environment
     assert "${" not in yaml.safe_dump(cfg)
 
 
 def test_render_value_cannot_inject_yaml():
     evil = dict(VALUES, API_SERVER_KEY="x\nselected_module: {LLM: Evil}")
     cfg = yaml.safe_load(rc.render((PI / "config.template.yaml").read_text(), evil))
-    assert cfg["selected_module"]["LLM"] == "OpenAICompat"
+    assert cfg["selected_module"]["LLM"] == "HermesVoiceLLM"
     assert cfg["LLM"]["OpenAICompat"]["api_key"].startswith("x\n")
 
 
@@ -109,7 +114,7 @@ def test_build_values_falls_back_to_hermes_profile_key(tmp_path):
     env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=1.2.3.4\n")
     hermes.write_text("API_SERVER_KEY=fromhermes\n")
     v = rc.build_values(env, hermes, environ={})
-    assert v["API_SERVER_KEY"] == "fromhermes" and v["TZ_OFFSET"] == rc.local_tz_offset_hours()
+    assert v["API_SERVER_KEY"] == "fromhermes" and v["TZ_OFFSET"] == "auto"
     assert rc.build_values(env, hermes, environ={"PI_IP": "ignored"})["PI_IP"] == "1.2.3.4"
     env2 = tmp_path / "e2"
     env2.write_text("")
@@ -161,7 +166,8 @@ def test_DW_2_1_compose_restart_health_and_host_network():
 
 def test_compose_has_no_docker_socket_and_pins_image_via_dockerfile():
     mounts = " ".join(COMPOSE["volumes"])
-    assert "docker.sock" not in mounts and "pi_voice" not in mounts
+    assert "docker.sock" not in mounts
+    assert "../../custom-providers/pi_voice:/opt/stackchan/pi_voice:ro" in COMPOSE["volumes"]   # voice_intents.py only
     assert "piper_clause_chunker.py" in mounts
     assert "@sha256:3accd82a7d1a6c01c58f32f6199400a11655d607780b80219493123dedbb347e" in (PI / "Dockerfile").read_text()
 
@@ -463,6 +469,27 @@ def test_provider_stream_runs_inside_voice_bench_loop():
     assert len(rows) == 1 and rows[0]["first_audio_clause"] > 0.8
 
 
+def test_hermes_bench_logs_tools_and_gives_each_turn_its_own_conversation():
+    hb = load("bench_hermes_voice", PI / "bench_hermes_voice.py")
+
+    class ToolProvider:
+        sessions: list = []
+
+        def response(self, sid, dialogue):
+            self.sessions.append(sid)
+            if "memory" in dialogue[-1]["content"]:
+                self.on_tool_started(sid, "mcp__voice__memory_lookup", "colour")
+            yield "Fine."
+
+    provider, lines = ToolProvider(), []
+    stream = hb.tool_logging_stream(provider, FakeChunker, log=lines.append)
+    stream("", "", "check your memory" + bench.SUFFIX)
+    stream("", "", "what is two plus three")
+    assert provider.sessions == ["bench-1", "bench-2"]
+    assert "mcp__voice__memory_lookup" in lines[0] and "tools=none" in lines[1]
+    assert set(hb.PROMPT_FILES) == {"plain", "direct", "tool"} and all(p.is_file() for p in hb.PROMPT_FILES.values())
+
+
 # ---- fake_device.py ------------------------------------------------------------------
 
 fake = load("fake_device", PI / "fake_device.py")
@@ -541,24 +568,180 @@ def test_render_accepts_fractional_timezone_offset_as_a_number():
         assert got == want
 
 
-def test_unset_timezone_offset_follows_the_host_timezone(tmp_path, monkeypatch):
-    import time
-    import types
+# ---- DST: the OTA offset follows the container's TZ per request (decision #26a) ----------------
+
+def test_unset_timezone_offset_renders_auto_and_validates_the_zone(tmp_path):
     env, hermes = tmp_path / ".env", tmp_path / "h.env"
-    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=1.2.3.4\nTZ_OFFSET=\n")
+    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=1.2.3.4\nTZ=Australia/Adelaide\nTZ_OFFSET=\n")
     hermes.write_text("API_SERVER_KEY=k\n")
-    monkeypatch.setenv("TZ", "Australia/Adelaide")
-    time.tzset()
-    try:
-        summer = time.mktime((2026, 12, 4, 12, 0, 0, 0, 0, -1))
-        monkeypatch.setattr(rc, "time", types.SimpleNamespace(localtime=lambda: time.localtime(summer)))
-        assert rc.build_values(env, hermes, environ={})["TZ_OFFSET"] == "10.5"
-        winter = time.mktime((2026, 7, 4, 12, 0, 0, 0, 0, -1))
-        monkeypatch.setattr(rc, "time", types.SimpleNamespace(localtime=lambda: time.localtime(winter)))
-        assert rc.build_values(env, hermes, environ={})["TZ_OFFSET"] == "9.5"
-        # an explicit value always wins over the host timezone
-        env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=1.2.3.4\nTZ_OFFSET=-5\n")
-        assert rc.build_values(env, hermes, environ={})["TZ_OFFSET"] == "-5"
-    finally:
-        monkeypatch.undo()
-        time.tzset()
+    values = rc.build_values(env, hermes, environ={})
+    assert values["TZ_OFFSET"] == "auto"
+    cfg = yaml.safe_load(rc.render((PI / "config.template.yaml").read_text(), values))
+    assert cfg["server"]["timezone_offset"] == "auto"
+    # an explicit number still wins, and is still a number
+    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=1.2.3.4\nTZ_OFFSET=-5\n")
+    assert rc.build_values(env, hermes, environ={})["TZ_OFFSET"] == "-5"
+
+
+@pytest.mark.parametrize("tz", ["Australia/Brisbane", "Australia/Adelaide", "UTC"])
+def test_auto_offset_accepts_real_zone_names(tz):
+    rc.validate(dict(VALUES, TZ_OFFSET="auto", TZ=tz))
+
+
+@pytest.mark.parametrize("tz", ["Australia/Atlantis", "", "../etc/passwd", "Adelaide time"])
+def test_auto_offset_refuses_unknown_zone_names(tz):
+    with pytest.raises(rc.ConfigError, match="TZ must be an IANA timezone"):
+        rc.validate(dict(VALUES, TZ_OFFSET="auto", TZ=tz))
+
+
+# ---- HermesVoiceLLM deployment wiring -----------------------------------------------------
+
+def test_compose_mounts_the_provider_router_tools_and_memory_and_sets_the_paths():
+    vols = COMPOSE["volumes"]
+    assert "../../custom-providers/hermes_voice:/opt/xiaozhi-esp32-server/core/providers/llm/hermes_voice:ro" in vols
+    assert "../../custom-providers/pi_voice:/opt/stackchan/pi_voice:ro" in vols
+    assert "../../hermes-mcp/voice:/opt/stackchan/voice:ro" in vols
+    memory = next(v for v in vols if v.endswith(":/data/hermes-memories"))
+    assert ".hermes/profiles/stackchan/memories" in memory and not memory.endswith(":ro")
+    env = COMPOSE["environment"]
+    assert "PYTHONPATH=/opt/stackchan/pi_voice:/opt/stackchan/voice" in env
+    assert "STACKCHAN_MEMORY_DIR=/data/hermes-memories" in env
+    assert "STACKCHAN_MEMORY_CHAR_LIMIT=6000" in env      # owner decision #10
+    assert "DOTTY_ADMIN_URL=http://127.0.0.1:8003" in env
+    assert COMPOSE["env_file"] == ["./data/voice.env"]
+
+
+def test_provider_package_is_importable_where_compose_mounts_it():
+    assert (ROOT / "custom-providers" / "hermes_voice" / "hermes_voice.py").is_file()
+    assert (ROOT / "custom-providers" / "hermes_voice" / "__init__.py").is_file()
+
+
+def test_render_voice_env_carries_only_the_two_container_secrets():
+    text = rc.render_voice_env(dict(VALUES, DEEPSEEK_API_KEY="sk-abc_123", OTHER_SECRET="nope"))
+    assert text == "API_SERVER_KEY=" + "k" * 20 + "\nDEEPSEEK_API_KEY=sk-abc_123\n"
+    assert rc.render_voice_env({"API_SERVER_KEY": "x"}) == "API_SERVER_KEY=x\n"
+
+
+@pytest.mark.parametrize("bad", ["a b", "a\nb", "a'b", 'a"b', "a$b", "a#b"])
+def test_render_voice_env_refuses_values_that_could_break_the_file(bad):
+    with pytest.raises(rc.ConfigError) as err:
+        rc.render_voice_env({"API_SERVER_KEY": bad})
+    assert bad not in str(err.value)
+
+
+@pytest.mark.parametrize("key,bad", [("LLM_PROVIDER", "Evil"), ("DOTTY_KID_MODE", "maybe"), ("LLM_PROVIDER", "")])
+def test_render_refuses_bad_provider_and_kid_mode(key, bad):
+    with pytest.raises(rc.ConfigError):
+        rc.validate(dict(VALUES, **{key: bad}))
+
+
+def test_build_values_defaults_and_hermes_fallback_for_both_secrets(tmp_path):
+    env, hermes = tmp_path / ".env", tmp_path / "h.env"
+    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=1.2.3.4\nLLM_PROVIDER=\nDOTTY_KID_MODE=\n")
+    hermes.write_text("API_SERVER_KEY=a\nDEEPSEEK_API_KEY=b\nTELEGRAM_BOT_TOKEN=never\n")
+    v = rc.build_values(env, hermes, environ={})
+    assert (v["LLM_PROVIDER"], v["DOTTY_KID_MODE"], v["DEEPSEEK_API_KEY"]) == ("HermesVoiceLLM", "false", "b")
+    assert "TELEGRAM_BOT_TOKEN" not in v
+
+
+def test_main_writes_voice_env_mode_600_and_selects_the_provider(tmp_path, capsys):
+    env, hermes = tmp_path / ".env", tmp_path / "h.env"
+    out, venv = tmp_path / "data" / ".config.yaml", tmp_path / "data" / "voice.env"
+    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.168.1.5\nTZ=Australia/Adelaide\nLLM_PROVIDER=OpenAICompat\n")
+    hermes.write_text("API_SERVER_KEY=hermeskey123\nDEEPSEEK_API_KEY=dsk-secret-456\n")
+    argv = ["--env", str(env), "--hermes-env", str(hermes), "--out", str(out), "--voice-env-out", str(venv)]
+    assert rc.main(argv) == 0
+    assert mode(venv) == 0o600 and venv.read_text() == "API_SERVER_KEY=hermeskey123\nDEEPSEEK_API_KEY=dsk-secret-456\n"
+    assert yaml.safe_load(out.read_text())["selected_module"]["LLM"] == "OpenAICompat"
+    shown = capsys.readouterr()
+    assert "dsk-secret-456" not in shown.out + shown.err and "LLM=OpenAICompat" in shown.out
+
+
+def test_main_warns_when_there_is_no_deepseek_key(tmp_path, capsys):
+    env, hermes = tmp_path / ".env", tmp_path / "h.env"
+    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.168.1.5\n")
+    hermes.write_text("API_SERVER_KEY=hermeskey123\n")
+    argv = ["--env", str(env), "--hermes-env", str(hermes), "--out", str(tmp_path / "c"),
+            "--voice-env-out", str(tmp_path / "v")]
+    assert rc.main(argv) == 0 and "DEEPSEEK_API_KEY not found" in capsys.readouterr().err
+
+
+def test_main_refuses_an_unwritable_voice_secret_without_printing_it(tmp_path, capsys):
+    env, hermes = tmp_path / ".env", tmp_path / "h.env"
+    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.168.1.5\n")
+    hermes.write_text("API_SERVER_KEY=bad value with spaces\n")
+    argv = ["--env", str(env), "--hermes-env", str(hermes), "--out", str(tmp_path / "c"),
+            "--voice-env-out", str(tmp_path / "v")]
+    assert rc.main(argv) == 2 and "bad value" not in capsys.readouterr().err
+    assert not (tmp_path / "v").exists()
+
+
+# ---- one-step rollback: switch-llm.sh ------------------------------------------------------
+
+def _switch_sandbox(tmp_path, monkeypatch):
+    import shutil
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    for name in ("render_config.py", "config.template.yaml", "switch-llm.sh"):
+        shutil.copy(PI / name, deploy / name)
+    (deploy / "switch-llm.sh").chmod(0o755)
+    (deploy / ".env").write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.168.1.5\nTZ=Australia/Adelaide\n"
+                                 "LLM_PROVIDER=HermesVoiceLLM\nDOTTY_KID_MODE=false\n")
+    (deploy / ".env").chmod(0o600)
+    home = tmp_path / "home"
+    (home / ".hermes" / "profiles" / "stackchan").mkdir(parents=True)
+    (home / ".hermes" / "profiles" / "stackchan" / ".env").write_text("API_SERVER_KEY=hermeskey123\n")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "docker-calls.txt"
+    (bin_dir / "docker").write_text(f"#!/bin/sh\necho \"$@\" >> {log}\n[ \"$1\" = logs ] && echo 'server log line'\nexit 0\n")
+    (bin_dir / "docker").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("STACKCHAN_EVIDENCE_DIR", str(tmp_path / "evidence"))
+    return deploy, log
+
+
+def test_switch_llm_rolls_back_to_openai_compat_in_one_step(tmp_path, monkeypatch):
+    import subprocess
+    deploy, log = _switch_sandbox(tmp_path, monkeypatch)
+    done = subprocess.run([str(deploy / "switch-llm.sh"), "OpenAICompat"], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert yaml.safe_load((deploy / "data" / ".config.yaml").read_text())["selected_module"]["LLM"] == "OpenAICompat"
+    assert mode(deploy / ".env") == 0o600
+    assert (deploy / ".env").read_text().count("LLM_PROVIDER=") == 1 and "LLM_PROVIDER=OpenAICompat" in (deploy / ".env").read_text()
+    calls = log.read_text().splitlines()
+    assert calls[-1] == "compose up -d --force-recreate"
+    saved = list((tmp_path / "evidence").glob("xiaozhi-*.log"))
+    assert len(saved) == 1 and mode(saved[0]) == 0o600 and "server log line" in saved[0].read_text()
+    assert "hermeskey123" not in done.stdout + done.stderr
+    # and back again
+    again = subprocess.run([str(deploy / "switch-llm.sh"), "HermesVoiceLLM"], capture_output=True, text=True)
+    assert again.returncode == 0
+    assert yaml.safe_load((deploy / "data" / ".config.yaml").read_text())["selected_module"]["LLM"] == "HermesVoiceLLM"
+
+
+def test_switch_llm_refuses_unknown_names_and_a_missing_env(tmp_path, monkeypatch):
+    import subprocess
+    deploy, log = _switch_sandbox(tmp_path, monkeypatch)
+    assert subprocess.run([str(deploy / "switch-llm.sh"), "Nope"], capture_output=True).returncode == 2
+    assert subprocess.run([str(deploy / "switch-llm.sh")], capture_output=True).returncode == 2
+    (deploy / ".env").unlink()
+    assert subprocess.run([str(deploy / "switch-llm.sh"), "OpenAICompat"], capture_output=True).returncode == 1
+    assert not log.exists()
+
+
+def test_switch_llm_skips_the_log_when_there_is_no_container(tmp_path, monkeypatch):
+    import subprocess
+    deploy, log = _switch_sandbox(tmp_path, monkeypatch)
+    (tmp_path / "bin" / "docker").write_text(f"#!/bin/sh\necho \"$@\" >> {log}\n[ \"$1\" = inspect ] && exit 1\nexit 0\n")
+    done = subprocess.run([str(deploy / "switch-llm.sh"), "OpenAICompat"], capture_output=True, text=True)
+    assert done.returncode == 0 and not (tmp_path / "evidence").exists()
+
+
+def test_install_creates_the_memory_dir_before_compose_and_switch_script_is_valid_bash():
+    import subprocess
+    text = (PI / "install.sh").read_text()
+    assert text.index("mkdir -p -m 700") < text.index("docker compose up -d --build")
+    assert subprocess.run(["bash", "-n", str(PI / "switch-llm.sh")]).returncode == 0
+    assert (PI / "switch-llm.sh").stat().st_mode & 0o111

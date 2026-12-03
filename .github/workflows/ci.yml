@@ -82,9 +82,10 @@ jobs:
             'aiohttp>=3.9,<4' \
             'requests>=2.31,<3' \
             'httpx>=0.27,<1'
-      - name: Run bridge + pi_voice unit tests
+      - name: Run bridge + provider + hermes-mcp unit tests
         run: |
-          pytest tests/ custom-providers/pi_voice/tests/ -v --tb=short \
+          pytest tests/ custom-providers/pi_voice/tests/ custom-providers/hermes_voice/tests/ \
+            hermes-mcp/voice/tests/ hermes-mcp/robot/tests/ -v --tb=short \
             --cov --cov-report=
       - name: Run dotty-behaviour unit tests + combined coverage gate
         # Separate pytest process on purpose: dotty-behaviour/conftest.py puts

@@ -34,8 +34,12 @@ def _timezone_offset_minutes(server_config: dict) -> int:
     """OTA `server_time.timezone_offset` is an integer number of MINUTES. The config value is hours
     (upstream default 8). A string such as "+10" (a templating artefact) used to be multiplied as a
     string and produced "+10+10+10..."; parse it (fractions such as 5.5 or "+10.5" are valid), and fall
-    back to the default with a warning on non-numeric input."""
+    back to the default with a warning on non-numeric input. The value "auto" means the offset of the
+    process's local timezone (TZ env), evaluated per request so DST is followed."""
     raw = server_config.get("timezone_offset", 8)
+    if isinstance(raw, str) and raw.strip().lower() == "auto":
+        # Follow the process's own TZ at request time, so a DST change needs no re-render.
+        return int(round(time.localtime().tm_gmtoff / 60))
     try:
         hours = float(str(raw).strip())
         if not math.isfinite(hours):

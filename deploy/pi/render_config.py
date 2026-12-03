@@ -3,9 +3,10 @@
 
 Usage (on the Pi, from deploy/pi/):
     render_config.py --init-env                      # create .env (token generated) if missing
-    render_config.py                                 # render data/.config.yaml
-Values come from .env; API_SERVER_KEY falls back to the Hermes `stackchan` profile .env. Secrets are
-never printed. Output and .env are mode 600. Placeholders are substituted in the parsed YAML (not
+    render_config.py                                 # render data/.config.yaml and data/voice.env
+Values come from .env; API_SERVER_KEY and DEEPSEEK_API_KEY fall back to the Hermes `stackchan` profile
+.env. data/voice.env carries only those two keys into the container. Secrets are never printed. Outputs
+and .env are mode 600. Placeholders are substituted in the parsed YAML (not
 in text), so a value can never inject YAML. AI-drafted (Claude Sonnet 5.5); human review pending.
 """
 from __future__ import annotations
@@ -16,8 +17,8 @@ import re
 import secrets
 import socket
 import sys
-import time
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 
@@ -25,14 +26,13 @@ HERE = Path(__file__).resolve().parent
 MIN_TOKEN_LEN = 24
 NUM_KEYS = {"TZ_OFFSET"}   # a field that is exactly "${TZ_OFFSET}" renders as a YAML number (hours), not a string
 PLACEHOLDER = re.compile(r"\$\{([A-Z0-9_]+)\}")
-DEFAULTS = {"TZ": "UTC"}
+LLM_PROVIDERS = ("HermesVoiceLLM", "OpenAICompat")   # selected_module.LLM; OpenAICompat is the rollback
+DEFAULTS = {"TZ": "UTC", "TZ_OFFSET": "auto", "LLM_PROVIDER": "HermesVoiceLLM", "DOTTY_KID_MODE": "false"}
 TZ_OFFSET_RE = re.compile(r"[+-]?\d{1,2}(\.\d+)?")
-
-
-def local_tz_offset_hours() -> str:
-    """Host's current UTC offset in hours (e.g. "10.5" for Adelaide in summer). Used when TZ_OFFSET is
-    unset, so DST is followed at each render; fractional offsets are fine (the OTA handler converts to minutes)."""
-    return f"{time.localtime().tm_gmtoff / 3600:g}"
+BOOL_WORDS = {"true", "false", "1", "0", "yes", "no", "on", "off"}
+# Secrets handed to the xiaozhi container (and nothing else from the Hermes profile .env).
+VOICE_ENV_KEYS = ("API_SERVER_KEY", "DEEPSEEK_API_KEY")
+ENV_VALUE_RE = re.compile(r"[A-Za-z0-9_.~+/=:@-]+")
 HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 
 
@@ -70,9 +70,19 @@ def validate(values: dict[str, str]) -> None:
     pi_ip = values.get("PI_IP", "")
     if not HOST_RE.match(pi_ip):
         raise ConfigError("PI_IP must be an IPv4 address or hostname")
+    if values.get("LLM_PROVIDER") not in LLM_PROVIDERS:
+        raise ConfigError(f"LLM_PROVIDER must be one of {', '.join(LLM_PROVIDERS)}")
+    if values.get("DOTTY_KID_MODE", "").lower() not in BOOL_WORDS:
+        raise ConfigError("DOTTY_KID_MODE must be true or false")
     tz = values.get("TZ_OFFSET", "")
-    if not TZ_OFFSET_RE.fullmatch(tz) or abs(float(tz)) > 14:
-        raise ConfigError("TZ_OFFSET must be hours like +10, -5 or 10.5 (or unset to follow the host timezone)")
+    if tz == "auto":
+        try:
+            ZoneInfo(values.get("TZ", ""))
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ConfigError("TZ must be an IANA timezone name such as Australia/Adelaide "
+                              "(the OTA offset follows it, DST included)") from None
+    elif not TZ_OFFSET_RE.fullmatch(tz) or abs(float(tz)) > 14:
+        raise ConfigError("TZ_OFFSET must be hours like +10, -5 or 10.5 (or unset to follow TZ, DST included)")
 
 
 def substitute(node, values: dict[str, str]):
@@ -83,7 +93,7 @@ def substitute(node, values: dict[str, str]):
         return [substitute(v, values) for v in node]
     if isinstance(node, str):
         whole = PLACEHOLDER.fullmatch(node)
-        if whole and whole.group(1) in NUM_KEYS and whole.group(1) in values:
+        if whole and whole.group(1) in NUM_KEYS and values.get(whole.group(1)) not in (None, "auto"):
             hours = float(values[whole.group(1)])
             return int(hours) if hours.is_integer() else hours
 
@@ -99,6 +109,21 @@ def render(template_text: str, values: dict[str, str]) -> str:
     validate(values)
     tree = substitute(yaml.safe_load(template_text), values)
     return yaml.safe_dump(tree, sort_keys=False, allow_unicode=True, width=1000)
+
+
+def render_voice_env(values: dict[str, str]) -> str:
+    """KEY=VALUE lines for compose `env_file`: only the secrets the in-container voice code reads
+    (the Hermes API key for the provider, the DeepSeek key for `think_hard`). A value that could
+    break out of its line is refused without being printed."""
+    lines = []
+    for key in VOICE_ENV_KEYS:
+        value = values.get(key, "")
+        if not value:
+            continue
+        if not ENV_VALUE_RE.fullmatch(value):
+            raise ConfigError(f"{key} contains characters that cannot be written to voice.env safely")
+        lines.append(f"{key}={value}")
+    return "\n".join(lines) + "\n"
 
 
 def write_private(path: Path, text: str) -> None:
@@ -138,16 +163,14 @@ def init_env(env_path: Path, example_path: Path, detect=detect_ip) -> bool:
 
 def build_values(env_path: Path, hermes_env: Path, environ=os.environ) -> dict[str, str]:
     values = dict(DEFAULTS)
-    values.update(parse_env_file(env_path))
-    if not values.get("TZ_OFFSET"):
-        values["TZ_OFFSET"] = local_tz_offset_hours()
+    values.update({k: v for k, v in parse_env_file(env_path).items() if v or k not in DEFAULTS})
     for key in ("DOTTY_ADMIN_TOKEN", "PI_IP"):
         if key in environ and key not in values:
             values[key] = environ[key]
-    if not values.get("API_SERVER_KEY"):
-        key = parse_env_file(hermes_env).get("API_SERVER_KEY")
-        if key:
-            values["API_SERVER_KEY"] = key
+    hermes = parse_env_file(hermes_env)
+    for key in VOICE_ENV_KEYS:
+        if not values.get(key) and hermes.get(key):
+            values[key] = hermes[key]
     return values
 
 
@@ -156,6 +179,7 @@ def main(argv=None) -> int:
     ap.add_argument("--env", type=Path, default=HERE / ".env")
     ap.add_argument("--template", type=Path, default=HERE / "config.template.yaml")
     ap.add_argument("--out", type=Path, default=HERE / "data" / ".config.yaml")
+    ap.add_argument("--voice-env-out", type=Path, default=HERE / "data" / "voice.env")
     ap.add_argument("--hermes-env", type=Path,
                     default=Path.home() / ".hermes" / "profiles" / "stackchan" / ".env")
     ap.add_argument("--init-env", action="store_true", help="create .env if missing, then exit")
@@ -165,13 +189,17 @@ def main(argv=None) -> int:
         print(f"{'created' if created else 'kept'} {args.env} (mode 600)")
         return 0
     try:
-        text = render(args.template.read_text(encoding="utf-8"),
-                      build_values(args.env, args.hermes_env))
+        values = build_values(args.env, args.hermes_env)
+        text = render(args.template.read_text(encoding="utf-8"), values)
+        voice_env = render_voice_env(values)
     except ConfigError as exc:
         print(f"render_config: {exc}", file=sys.stderr)
         return 2
     write_private(args.out, text)
-    print(f"rendered {args.out} (mode 600)")
+    write_private(args.voice_env_out, voice_env)
+    if not values.get("DEEPSEEK_API_KEY"):
+        print("render_config: DEEPSEEK_API_KEY not found; think_hard will say it cannot reason", file=sys.stderr)
+    print(f"rendered {args.out} and {args.voice_env_out} (mode 600), LLM={values['LLM_PROVIDER']}")
     return 0
 
 

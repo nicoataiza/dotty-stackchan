@@ -14,6 +14,10 @@ services:
     network_mode: host
     security_opt:
       - no-new-privileges:true
+    # Only API_SERVER_KEY and DEEPSEEK_API_KEY, rendered by render_config.py (mode 600); the rest of
+    # the Hermes profile .env never enters the container.
+    env_file:
+      - ./data/voice.env
     environment:
       - TZ=${TZ:-UTC}
       # Fail closed: compose refuses to start without a token (the check does not catch a
@@ -23,6 +27,12 @@ services:
       - DOTTY_ADMIN_AUTH_REQUIRED=1
       - DOTTY_KID_MODE=${DOTTY_KID_MODE:-false}
       - PERSONA=default
+      # HermesVoiceLLM: the router (voice_intents.py) and the direct tool library are mounted below.
+      - PYTHONPATH=/opt/stackchan/pi_voice:/opt/stackchan/voice
+      - DOTTY_ADMIN_URL=http://127.0.0.1:8003
+      # The direct `remember` path writes the same files Hermes uses (decided: cap 6000 chars).
+      - STACKCHAN_MEMORY_DIR=/data/hermes-memories
+      - STACKCHAN_MEMORY_CHAR_LIMIT=6000
     healthcheck:
       # OTA GET answers 200 once the HTTP server is up.
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8003/xiaozhi/ota/', timeout=3)"]
@@ -35,7 +45,13 @@ services:
       - ${MODELS_DIR:?set MODELS_DIR}/sv:/opt/xiaozhi-esp32-server/models/SenseVoiceSmall-onnx:ro
       - ${MODELS_DIR}/piper:/opt/xiaozhi-esp32-server/models/piper:ro
       # providers
+      - ../../custom-providers/hermes_voice:/opt/xiaozhi-esp32-server/core/providers/llm/hermes_voice:ro
       - ../../custom-providers/openai_compat:/opt/xiaozhi-esp32-server/core/providers/llm/openai_compat:ro
+      - ../../custom-providers/pi_voice:/opt/stackchan/pi_voice:ro
+      - ../../hermes-mcp/voice:/opt/stackchan/voice:ro
+      # Hermes memory (MEMORY.md, PEOPLE.md, locks), read-write. The Pi user owns it; the provider
+      # hands root-created files back to that owner. `install.sh` creates the directory.
+      - ${HERMES_MEMORY_DIR:-${HOME}/.hermes/profiles/stackchan/memories}:/data/hermes-memories
       - ../../custom-providers/piper_local/piper_local.py:/opt/xiaozhi-esp32-server/core/providers/tts/piper_local.py:ro
       - ../../custom-providers/piper_local/clause_chunker.py:/opt/xiaozhi-esp32-server/core/providers/tts/piper_clause_chunker.py:ro
       - ../../custom-providers/asr/sensevoice_onnx.py:/opt/xiaozhi-esp32-server/core/providers/asr/sensevoice_onnx.py:ro
