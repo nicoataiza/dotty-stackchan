@@ -15,3 +15,7 @@ agent:
 platform_toolsets:
   api_server:
     - memory
+# Owner decision #10: MEMORY.md cap 2200 -> 6000. Hermes reads this key under
+# the `memory:` section (hermes_cli/config_defaults.py), not at top level.
+memory:
+  memory_char_limit: 6000

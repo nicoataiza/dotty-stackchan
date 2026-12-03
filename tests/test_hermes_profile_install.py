@@ -53,6 +53,12 @@ def test_DW_1_2_allow_list_is_explicit_and_small():
     assert tools == ["memory"]
 
 
+def test_decision_10_memory_char_limit():
+    cfg = yaml.safe_load(OVERLAY.read_text())
+    assert cfg["memory"]["memory_char_limit"] == 6000
+    assert "memory_char_limit" not in cfg  # no stray top-level copy Hermes ignores
+
+
 def test_soul_has_emoji_first_face_rule():
     soul = (SRC / "stackchan" / "SOUL.md").read_text()
     assert "begin EVERY reply with exactly one emoji" in soul
