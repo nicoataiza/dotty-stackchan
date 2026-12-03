@@ -1,0 +1,26 @@
+# stackchan-robot: allow-listed robot tools (hermes-mcp/robot): robot_lights, robot_look,
+# robot_what_do_you_see. Merged into mcp_servers.robot by hermes-profile/install.sh.
+# ${VAR} values come from the profile's .env (mode 600).
+# Repo location on the Pi: ~/stackchan-repo (rsynced by the deploy).
+command: uv
+args:
+  - run
+  - --no-project
+  - --quiet
+  - --with
+  - mcp>=1.2,<2
+  - --with
+  - requests
+  - python
+  - ${userHome}/stackchan-repo/hermes-mcp/robot/stackchan_robot/server.py
+env:
+  DOTTY_ADMIN_URL: ${DOTTY_ADMIN_URL}
+  DOTTY_ADMIN_TOKEN: ${DOTTY_ADMIN_TOKEN}
+  DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
+  DOTTY_VISION_LATEST_URL: ${DOTTY_VISION_LATEST_URL}
+connect_timeout: 60
+timeout: 40
+# Only the robot tools: no generated resource/prompt utility tools (saves prompt tokens).
+tools:
+  resources: false
+  prompts: false
