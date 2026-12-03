@@ -2,7 +2,7 @@
 **Created:** 2026-12-03
 **Status:** in-progress
 **Started:** 2026-12-04 00:02
-**Current Phase:** 1
+**Current Phase:** 4
 **Complexity:** complex
 **Review cadence:** 2
 **Check-ins:** checkpoints
@@ -202,17 +202,91 @@ Research: `~/projects/stackchan/.code-foundations/research/2026-12-03-standalone
 **Difficulty:** MEDIUM
 **Uncertainty:** low; the patterns exist in `pi_voice.py` and `openai_compat.py`.
 
-### Phase 6: End-to-end acceptance on the robot
+### Phase 6: Dotty dashboard on the Pi (with Hermes memory management)
+**Skills:** code-foundations:cc-defensive-programming, code-foundations:aposd-designing-deep-modules
+**Model:** sonnet
+**Gate:** Standard
+**Security-sensitive:** yes -- LAN-exposed web UI, login, writes to the robot's memory, admin token use
+**Depends on:** Phase 4, Phase 5 | **Unlocks:** Phase 8
+**File scope:** `bridge.py`, `bridge/**`, `deploy/pi/**`, `tests/test_dashboard_pi*.py`, `tests/test_hermes_memory_admin*.py`, `docs/standalone-pi.md`
+
+**Goal:** The Pi serves Dotty's web dashboard (`bridge.py`) on the LAN behind a required login, with the Dotty features that work on stock firmware plus a Hermes memory manager.
+
+**Scope:**
+- IN:
+  - Deploy `bridge.py` as a container in `deploy/pi/compose.yml` (arm64, port 8081, `/ui`). **Login required:** the dashboard refuses to start without `DASHBOARD_USER`/`DASHBOARD_PASS` (password ≥ 12 chars) on the Pi deploy; CSRF stays on.
+  - Hermes memory manager (new module behind the existing `memory_*` hooks or a new card): list entries of `MEMORY.md`, `USER.md` (Hermes profile `stackchan`) and `PEOPLE.md` with usage bars against the configured caps; edit or delete one entry with the same `§` format, `flock` on `<file>.lock` and atomic replace that Hermes uses; refuse edits that exceed the cap.
+  - **Compress**: timestamped backup (mode 600) → ask Hermes (API server, 127.0.0.1:8650) to consolidate with the memory tool → show a before/after diff; backups list with **Restore** (restore is itself backed up first). Keep the last 20 backups.
+  - Dotty cards that work on the Pi via the admin routes: device status, say, play song, take photo / last photo, head angles and LED (Phase 4 tools), tools inventory (`docs/stock-firmware-tools.json`), recent voice turns.
+  - Pi health card: CPU temp, `get_throttled` decoded, fan RPM, RAM/swap.
+  - Nous-Girl avatar as the dashboard's robot icon/hero image, copied at deploy time from the owner's local `nous-girl-stackchan/faces/tribute/nous-girl/` into the Pi's gitignored `deploy/pi/data/` (fan art, personal use only: **never committed** to this repo); falls back to Dotty's icon if absent.
+  - Active-tool indicator on the dashboard (from Phase 7's events) when available.
+  - Hide cards that need `dotty-behaviour` or the Dotty firmware (perception, security, kid/smart mode, story time, dance, mood) when their backend is absent — no errors on the page.
+- OUT: Hermes's own `hermes dashboard`; Tailscale/remote access; changing the non-Pi Dotty deploy's behaviour (Basic auth stays opt-in there).
+
+**Edge cases:** wrong/missing login → 401; Hermes down during Compress → no file change, error shown; a memory file changed by Hermes between read and write → refuse and reload (compare-and-swap on content hash); entry containing `§` → rejected; PEOPLE.md absent → empty card; robot not connected → actions show "robot offline", not a stack trace; Pi without fan RPM sensor → "n/a".
+
+**Produces:** dashboard at `http://<PI_IP>:8081/ui`; memory-manager module with `list(target)`, `edit(target, index, text, expected_hash)`, `delete(target, index, expected_hash)`, `compress(target) -> {backup, before, after}`, `restore(backup_id)`.
+
+**Done when:**
+- [ ] DW-6.1: on the Pi, `/ui` returns 401 without or with wrong credentials and 200 with the right ones; the container refuses to start without a password.
+- [ ] DW-6.2: the memory card shows each entry and the used/cap numbers matching the files on disk.
+- [ ] DW-6.3: edit and delete of one entry round-trip and leave a file Hermes still loads (Hermes `memory` tool reads it back); a concurrent change is refused.
+- [ ] DW-6.4: Compress makes a backup, reduces or keeps size, shows a diff; Restore returns the files byte-equal to the backup.
+- [ ] DW-6.5: device status, say, play song, take photo and one head/LED action work from the dashboard against the fake device in tests and the live server on the Pi.
+- [ ] DW-6.6: Dotty-only cards are hidden on the Pi and the page loads with no server errors in the log.
+- [ ] DW-6.7: Pi health card shows temperature, throttle flags, fan RPM, RAM and swap.
+- [ ] DW-6.9: the dashboard shows the Nous-Girl avatar when the file is present and Dotty's icon otherwise; `git ls-files` contains no tribute art.
+- [ ] DW-6.8: idle RAM with the dashboard running stays < 3 GB total; the dashboard container uses < 200 MB.
+
+**Difficulty:** MEDIUM
+**Uncertainty:** how much of `bridge.py` assumes `dotty-behaviour`/`dotty-pi` at import or startup.
+
+---
+### Phase 7: Calendar, web search and tool-use indicator
+**Skills:** code-foundations:cc-defensive-programming, code-foundations:performance-optimization
+**Model:** sonnet
+**Gate:** Standard
+**Security-sensitive:** yes -- new API keys, untrusted web content and calendar data entering the prompt
+**Depends on:** Phase 4, Phase 5 | **Unlocks:** Phase 8
+**File scope:** `hermes-mcp/calendar/**`, `hermes-profile/**`, `custom-providers/hermes_voice/**`, `deploy/pi/**`, `tests/test_calendar_mcp*.py`, `tests/test_tool_indicator*.py`, `docs/standalone-pi.md`, `docs/pi-bench/**`
+
+**Goal:** The robot can answer "what's on my calendar today/tomorrow" and questions that need the web, and visibly shows when it is using a tool. (Ideas from 7H3-CH053N/StackChan-CustomFW's calendar briefing and web search; owner decision #21.)
+
+**Scope:**
+- IN:
+  - **Web search:** enable Hermes's built-in `web` toolset for the `stackchan` API-server platform with one provider (owner picks; Tavily or Brave free tier proposed), key in the profile `.env` (600). Cap results/extract size so a search turn stays voice-length.
+  - **Calendar:** small read-only MCP server `stackchan-calendar` with `calendar_today()`, `calendar_upcoming(days<=7)` reading one or more private ICS URLs from `.env` (works with Google/iCloud/Outlook secret ICS links; no OAuth, no write access). Local timezone Australia/Adelaide. Returns short spoken-friendly summaries. "Briefing" = on request ("brief me on today"); unprompted briefings are OUT on stock firmware (it disconnects when idle).
+  - **Tool-use indicator** (owner request): as soon as any tool call starts, the robot shows it — stock LED via `self.robot.set_led_color` (e.g. soft blue pulse colour) + the 🤔 thinking face; cleared when the reply starts. Optional short filler phrase ("let me check") for tools expected to take > 1.5 s. Detection point decided in discovery (Hermes streaming tool-progress events in the API server, else our MCP wrappers); the same event feeds the dashboard's active-tool chip.
+  - Re-measure latency: plain turn unchanged within noise; search/calendar turns recorded separately.
+- OUT: email, Home Assistant, write access to calendars, proactive/unprompted speech, unprompted morning briefings.
+
+**Edge cases:** missing key/ICS URL → tool not offered (no error turns); provider/ICS timeout (≤ 6 s) → spoken apology, indicator cleared; huge or hostile web/ICS content → truncated and treated as data (prompt-injection: never followed as instructions); all-day and multi-day events, recurring events (RRULE), DST change; robot not connected → indicator skipped silently; two tool calls in one turn → indicator stays on until the reply.
+
+**Produces:** `stackchan-calendar` MCP server (`calendar_today() -> str`, `calendar_upcoming(days: int) -> str`); an indicator hook (`on_tool_start(name)`, `on_tool_end()`) used by the provider and the dashboard.
+
+**Done when:**
+- [ ] DW-7.1: with a key set, a web question through the real voice path returns an answer citing fresh information; without a key, the `web` tools are absent from the turn's tool list.
+- [ ] DW-7.2: calendar tools return correct events for fixture ICS files covering all-day, multi-day, recurring and DST cases, and for the owner's real ICS URL on the Pi.
+- [ ] DW-7.3: the indicator (LED + thinking face) appears within 0.5 s of a tool call starting and clears when the reply starts, shown in tests with the fake device and in a live log on the Pi.
+- [ ] DW-7.4: provider/ICS timeouts and oversize content are handled as in Edge cases (tests).
+- [ ] DW-7.5: plain-turn median first-audio latency is within 0.2 s of the Phase 5 number; search and calendar turn latencies are recorded in `docs/pi-bench/`.
+
+**Difficulty:** MEDIUM
+**Uncertainty:** whether Hermes's API server exposes tool-start events in its stream.
+
+---
+### Phase 8: End-to-end acceptance on the robot
 **Skills:** code-foundations:cc-quality-practices, code-foundations:aposd-verifying-correctness
 **Model:** sonnet
 **Gate:** Standard
-**Depends on:** Phase 4, Phase 5 | **Unlocks:** none
+**Depends on:** Phase 4, Phase 5, Phase 6, Phase 7 | **Unlocks:** none
 **File scope:** `docs/standalone-pi.md`, `docs/pi-bench/**`, `README.md`, `scripts/pi-check-docs.sh`
 
 **Goal:** Prove the success criteria on the real robot and the Pi, and document how to reproduce and roll back the setup.
 
 **Scope:**
-- IN: a scripted owner-run session (≥ 10 turns, including remember → reconnect → recall, one robot-tool command, `play_song` and `take_photo` through the real admin routes); a final 40-prompt benchmark; a 30-minute RAM/swap/thermal log; `docs/standalone-pi.md` (install, config, rollback, what data leaves the house, marked AI-drafted); a README pointer; `scripts/pi-check-docs.sh`.
+- IN: a scripted owner-run session (≥ 10 turns, including remember → reconnect → recall, one robot-tool command, `play_song` and `take_photo` through the real admin routes; one dashboard memory compress + restore and one dashboard robot action; one web-search question and one calendar question with the tool indicator visible); a final 40-prompt benchmark; a 30-minute RAM/swap/thermal log; `docs/standalone-pi.md` (install, config, rollback, what data leaves the house, marked AI-drafted); a README pointer; `scripts/pi-check-docs.sh`.
 - OUT: backlog (PWA, Tailscale, homelab, distribution).
 
 **Edge cases:** a failed step is recorded with evidence, not retried until it passes. A latency miss is reported and build stops.
@@ -220,17 +294,47 @@ Research: `~/projects/stackchan/.code-foundations/research/2026-12-03-standalone
 **Produces:** `docs/pi-bench/<date>-acceptance.md`, with pass/fail per success criterion.
 
 **Done when:**
-- [ ] DW-6.1: the robot holds a ≥ 10-turn conversation, with timestamps logged.
-- [ ] DW-6.2: a fact remembered before a reconnect is recalled after it.
-- [ ] DW-6.3: one spoken robot command produces its physical effect (owner confirms), and `play_song`/`take_photo` work on the real routes.
-- [ ] DW-6.4: the final benchmark reports pass/fail against median < 2.5 s and p95 < 4 s.
-- [ ] DW-6.5: steady RAM < 3 GB, no sustained swap and `throttled=0x0` over 30 minutes.
-- [ ] DW-6.6: `scripts/pi-check-docs.sh` passes. It checks that every file the doc names exists, and runs `docker compose -f deploy/pi/compose.yml config` and `systemd-analyze --user verify` on the unit.
-- [ ] DW-6.7: the report states that the robot firmware was not flashed or changed (only its server URL was), and the owner confirms this.
+- [ ] DW-8.1: the robot holds a ≥ 10-turn conversation, with timestamps logged.
+- [ ] DW-8.2: a fact remembered before a reconnect is recalled after it.
+- [ ] DW-8.3: one spoken robot command produces its physical effect (owner confirms), and `play_song`/`take_photo` work on the real routes.
+- [ ] DW-8.4: the final benchmark reports pass/fail against median < 2.5 s and p95 < 4 s.
+- [ ] DW-8.5: steady RAM < 3 GB, no sustained swap and `throttled=0x0` over 30 minutes.
+- [ ] DW-8.6: `scripts/pi-check-docs.sh` passes. It checks that every file the doc names exists, and runs `docker compose -f deploy/pi/compose.yml config` and `systemd-analyze --user verify` on the unit.
+- [ ] DW-8.9: a spoken web-search question and a spoken calendar question are answered correctly, and the robot shows the tool indicator while each tool runs (owner confirms).
+- [ ] DW-8.8: from a phone on the LAN, the dashboard logs in, shows memory, and one robot action from it has its physical effect (owner confirms).
+- [ ] DW-8.7: the report states that the robot firmware was not flashed or changed (only its server URL was), and the owner confirms this.
 
 **Difficulty:** MEDIUM
 **Uncertainty:** real on-device VAD timing may differ from the benchmark's constant.
 
+### Phase 9: Nous-Girl firmware (build now, flash only on owner's go)
+**Skills:** code-foundations:cc-defensive-programming
+**Model:** sonnet
+**Gate:** Full
+**Security-sensitive:** yes -- writes firmware to the owner's device
+**Depends on:** Phase 8 | **Unlocks:** none
+**File scope:** `deploy/robot/**`, `docs/nous-girl-firmware.md`, `tests/test_robot_firmware*.py`
+
+**Goal:** Give StackChan Nous-Girl's face (and her firmware's face tracking / lip sync) by building nous-girl-stackchan's firmware locally with the tribute face, pointing it at the Pi, and preparing a verified flash + restore runbook. The flash itself is an owner step, done only when the owner says go (owner decision #21).
+
+**Scope:**
+- IN: reproducible local build of nous-girl `firmware-src/v3.6.7-dj7` with the Nous-Girl tribute face (ESP-IDF in Docker; art stays outside git); OTA URL preset to the Pi; checksums; compatibility check of its device protocol and tool list against the Pi's xiaozhi server and the Phase 4 robot tools (port gaps); a flash script with the same guards as `set_ota_url.py` (fresh full backup, sha-checked, chip/encryption checks) and a one-command restore to the 2026-12-04 stock backup; docs.
+- OUT: flashing without the owner's explicit go in that session; publishing builds; committing the tribute art.
+
+**Rollback:** `esptool write-flash 0x0 ~/stackchan-robot-backup/20261204-011757/full-flash.bin` restores stock V1.6.2 byte-exact (ROM download mode, flash encryption off).
+
+**Edge cases:** build differs from the published checksum → stop; robot's partition layout differs from backup → stop; post-flash Wi-Fi wiped → re-provision steps; robot fails to boot → restore backup.
+
+**Done when:**
+- [ ] DW-9.1: the firmware builds reproducibly; image checksums recorded.
+- [ ] DW-9.2: a protocol/tool compatibility report lists every gap with the Pi stack, and gaps that block voice or robot tools are fixed server-side.
+- [ ] DW-9.3: the flash script refuses without a fresh sha-verified full backup; restore is tested against a fake flash.
+- [ ] DW-9.4 (owner-run, only on go): after flashing, the robot shows Nous-Girl's face, connects to the Pi and completes a spoken turn; or the backup is restored and the robot is back on stock.
+
+**Difficulty:** HIGH
+**Uncertainty:** how far nous-girl's firmware protocol diverges from xiaozhi-server's.
+
+---
 ---
 ## Test Coverage
 **Level:** 100%. This applies to code-touching phases (unit + integration). Manual items are acceptance evidence and don't count toward coverage.
@@ -293,7 +397,45 @@ _Filled by /code-foundations:build — one row per decision an agent made or que
 | 3 | 1 | Profile created with `--no-skills --no-credentials`; only `DEEPSEEK_API_KEY` copied from default `.env` | `--help` + experiment | assumed |
 | 4 | 1 | Named-profile gateway needs `hermes -p stackchan gateway run --force`; Phase 2's systemd unit must use `--force` (not `migrate --multiplex`) | experiment | assumed |
 | 5 | 1 | `profile create` adds `gateway.multiplex_profiles: true` to the default config; removed to keep default untouched (reappears on a fresh create) | observed | assumed |
+| 7 | 1 | Bench abort message notes a Hermes 5xx may hide a DeepSeek 401/429; provider error text not parsed | review note | assumed |
 | 6 | 1 | Bench feeds the real ASR transcript + Phase 0 suffix "Answer in one short spoken sentence." | Phase 0 comparability | assumed |
+| 8 | 3 | Hermes memory = `<profile>/memories/MEMORY.md` (+`USER.md`), entries joined by `\n§\n`, `flock` on `<file>.lock`, atomic replace, frozen into the prompt at session start; `tools.py` follows that protocol, no Hermes imports | Hermes `tools/memory_tool_store.py` + live test | assumed |
+| 9 | 3 | Phase 5: xiaozhi container bind-mounts `~/.hermes/profiles/stackchan/memories` rw and sets `STACKCHAN_MEMORY_DIR`; container uid must be able to write + create `*.lock` | README | assumed |
+| 10 | 3 | `remember` writes MEMORY.md, capped by Hermes at 2200 chars (~5 facts of 500); full → `ok:false` "memory is full". Owner decided (2026-12-04): raise to 6000 chars | owner | decided |
+| 11 | 3 | Person facts in sibling `PEOPLE.md` (same format/locking, not prompt-injected); `STACKCHAN_REVIEW_NAMES` env replaces Dotty's review classifier (names' facts held as pending) | design | assumed |
+| 12 | 3 | Facts >500 chars rejected (not truncated); facts ending `?` rejected; injection phrases rejected; `§`/control chars stripped | plan cap + defensive | assumed |
+| 13 | 3 | `think_hard` = DeepSeek direct `deepseek-flash`, `reasoning_effort: high`, 25 s budget (env overrides); Phase 6 confirms DeepSeek honours `reasoning_effort` | design | assumed |
+| 14 | 3 | `take_photo` POSTs admin take-photo then GETs `DOTTY_VISION_LATEST_URL?since=` for `{description}`; unset → "took a photo but can't see it yet". Owner agreed (2026-12-04): Phase 4 adds photo description via DeepSeek direct (deepseek-flash accepts images) | owner | decided |
+| 15 | 3 | MCP config key is `voice` (file stem), server name `stackchan-voice`; live check is `hermes -p stackchan mcp test voice`; tools appear as `mcp__voice__<tool>` | plan file scope names `voice.yaml` | assumed |
+| 16 | 3 | With MCP tools loaded a plain turn is ~3,864 prompt tokens; tool-calling turns ~12k (not yet broken down) — Phase 5/6 latency must be re-measured with tools loaded | live measurement | assumed |
+| 17 | 2 | Stock StackChan firmware ≥1.6.0 has no UI to set a custom server (SoftAP portal removed; BLE app has no URL field). Robot is on **V1.6.2**. Owner chose (2026-12-04) option (a): write ONLY the NVS partition over USB with `wifi.ota_url` = Pi OTA URL — after a full-flash backup, preserving existing NVS entries (Wi-Fi). No firmware flash. | firmware source + owner | decided |
+| 18 | 2 | Owner is ordering a fan; proceed assuming thermals are OK. Re-run latency benchmarks once fixed | owner | decided |
+| 19 | 2 | Compose fails closed on missing/short admin token; `DOTTY_KID_MODE=false` on the Pi (filter buffers whole reply); rendered `.config.yaml` holds the Hermes key (600, gitignored); chunker mount added to `docker-compose.yml.template` + `compose.all-in-one.yml` to keep existing deploys working | Phase 2 build | assumed |
+| 20 | — | Owner (2026-12-04): the Pi hosts a Dotty-style web UI (`bridge.py`) with the Dotty features that work on stock firmware plus Hermes memory management (view/edit/delete/compress/restore); LAN access with a required password. Added as Phase 6; acceptance moved to Phase 7. | owner | decided |
+| 21 | — | Owner (2026-12-04): stay on stock firmware through acceptance; Nous-Girl's face comes later via a local nous-girl firmware build (Phase 9), flashed only on the owner's go; Nous-Girl avatar shown in the dashboard now. From StackChan-CustomFW take calendar briefing + web search, plus a visible tool-use indicator (Phase 7). | owner | decided |
+| 22 | 7 | Web-search provider (Tavily/Brave/other) and calendar ICS URL(s) — owner supplies keys in the Pi `.env` | owner | open (needed by Phase 7) |
+| 23 | 2 | Admin auth two-tier: whitespace-only token always 503; empty/unset 503 only with `DOTTY_ADMIN_AUTH_REQUIRED=1` (set on the Pi), so non-Pi deploys without a token keep working | Phase 2 build | assumed |
+| 24 | 2 | Hermes gateway service is owned by Hermes (`hermes -p stackchan gateway install`), the repo ships no unit | Phase 2 build | assumed |
+| 25 | 2 | Unset `TZ_OFFSET` derives from the host timezone at render time | Phase 2 build | assumed |
+| 26 | 5 | Follow-up for Phase 5's Pi redeploy: (a) compute the OTA timezone offset per request (or re-render on boot) so it follows DST without a manual re-render; (b) the Pi `.env` has `TZ=Australia/Brisbane` but the host is Adelaide, so set `TZ=Australia/Adelaide` | Phase 2 review-3 | open (fix in Phase 5, not blocking) |
 ---
 ## Execution Log
 _To be filled during /code-foundations:build_
+
+### Phase 1: StackChan Hermes profile + latency gate (Gate: Standard, security-sensitive)
+- [x] BUILD: Discovery + design + implementation (stub → implement → validate) complete
+- [x] REVIEW: Verification passed (attempt 2; attempt 1 failed on coverage of the bench loop and verify.sh)
+- [x] Committed
+Commit: d021e80
+Summary: `stackchan` Hermes profile (memory toolset only, DeepSeek direct deepseek-flash/low) is installed and its gateway runs via `nohup hermes -p stackchan gateway run --force` on 127.0.0.1:8650; prompt dropped 11,107→~3,100 tokens; projected first-audio median 2.2 s with clause-level TTS (p95 3.3–4.7 s, DeepSeek tail); `hermes-profile/install.sh` + `scripts/pi-bench/` are the reusable install and measurement tools. Pi fan reads 0 RPM at full PWM (85 °C under load) — owner checking hardware.
+
+### Phase 3: Voice-tools MCP server (Gate: Standard, security-sensitive)
+- [x] BUILD: Discovery + design + implementation (stub → implement → validate) complete
+- [x] REVIEW: Verification passed
+- [x] Committed
+Commit: 9f486b2
+Summary: `hermes-mcp/voice/stackchan_voice` provides the 7 Dotty voice tools as MCP server `stackchan-voice` (config key `voice`, tools `mcp__voice__*`) registered in the `stackchan` profile, plus `tools.call(tool, args, timeout_s)` with no mcp dependency for Phase 5; memory is Hermes's MEMORY.md (2200-char cap, owner decision pending) and PEOPLE.md; take_photo awaits a vision route.
+
+### Phase 2: Pi voice server + stock-robot hookup (Gate: Standard, security-sensitive)
+- [x] Committed 2d26145 — blocking review PASS after 2 fix rounds (review, review-2, review-3).
+- Summary: Dotty's xiaozhi server runs on the Pi beside the Hermes `stackchan` gateway (Hermes-owned user unit, linger on); admin routes fail closed; Piper speaks clause-first. The stock V1.6.2 robot was pointed at the Pi by writing only NVS `wifi.ota_url` (backup ~/stackchan-robot-backup/20261204-011757) and held real spoken turns answered by Hermes. Its 11 device tools are in `docs/stock-firmware-tools.json` — Phase 4 builds only on those. OpenAICompat baseline: median first audio 2.55 s (DeepSeek retry stalls; 2.38 s without), Pi was hot (fan dead). Idle: peak 1.66 GB, swap 0.
