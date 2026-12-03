@@ -1,0 +1,17 @@
+# StackChan Hermes profile: settings merged into ~/.hermes/profiles/stackchan/config.yaml
+# by hermes-profile/install.sh. Only keys listed here are managed; anything else
+# Hermes writes to the file is left alone.
+model:
+  default: deepseek-flash
+  provider: deepseek
+  base_url: https://api.deepseek.com/v1
+agent:
+  reasoning_overrides:
+    deepseek-flash: low
+# Allow-list: the ONLY built-in toolsets the voice agent sees. Every extra
+# toolset adds schema tokens to every turn (Phase 1 measured the baseline at
+# 11,107 prompt tokens with the defaults). MCP servers from hermes-profile/mcp/
+# are added on top of this list by install.sh.
+platform_toolsets:
+  api_server:
+    - memory

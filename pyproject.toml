@@ -26,6 +26,11 @@ source = [
     "bridge",
     "custom-providers/pi_voice",
     "dotty-behaviour",
+    # Standalone-Hermes code dirs; coverage ignores dirs that don't exist yet.
+    "hermes-mcp",
+    "custom-providers/hermes_voice",
+    "hermes-profile",
+    "scripts/pi-bench",
 ]
 omit = [
     "*/tests/*",

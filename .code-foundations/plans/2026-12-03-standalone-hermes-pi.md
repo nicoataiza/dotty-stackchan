@@ -1,0 +1,299 @@
+# Plan: Standalone Hermes StackChan on one Raspberry Pi 5
+**Created:** 2026-12-03
+**Status:** in-progress
+**Started:** 2026-12-04 00:02
+**Current Phase:** 1
+**Complexity:** complex
+**Review cadence:** 2
+**Check-ins:** checkpoints
+---
+## Context
+Research: `~/projects/stackchan/.code-foundations/research/2026-12-03-standalone-agentic-stackchan.md` (Phase 0 results, §4).
+
+**Problem:** the StackChan has no standalone brain. Dotty's voice stack depends on a `dotty-pi` agent and a separate llama-swap GPU host. We want everything on one Raspberry Pi 5 (4 GB) with Hermes as the brain. Phase 0 showed it fits in memory (2.6 GB free at peak), but voice is too slow: 3.19 s median from end of speech to first audio on DeepSeek direct with `low` reasoning, against a 2.5 s target.
+
+**Success criteria**
+1. A StackChan Hermes profile with only the tools the robot needs, and a much smaller prompt than 11.1k tokens per turn.
+2. The benchmark (unique prompts) shows < 2.5 s median and < 4 s p95 to first audio, < 3 GB steady RAM, no swap, no throttling. If not, stop and report.
+3. `HermesVoiceLLM`: explicit phrasings go straight to their tool, everything else streams from Hermes. Keeps the leading-emoji face rule and the switchable output filter (Kid Mode off by default).
+4. The 7 voice tools work through one Hermes MCP server, with remember and recall on Hermes memory.
+5. A robot-tools MCP server controls whatever the stock firmware supports (face/state, LEDs, head, photo → remote vision).
+6. The Pi deployment is reproducible: compose for the voice server, a systemd user service for Hermes, health checks and restart on failure.
+7. The real robot (stock M5 firmware, not flashed), pointed at the Pi, holds a multi-turn conversation, remembers a fact across sessions, and obeys a robot-tool command.
+
+## Constraints
+- One Pi 5 with 4 GB (`<PI_USER>@<PI_HOST>`). No Proxmox, no RTX 3090, no local LLM, no PyTorch at runtime.
+- Hermes is the only agent runtime. Model: DeepSeek API direct, Hermes provider `deepseek`, model `deepseek-flash`, reasoning `low`. Never switch to another model without asking the owner.
+- **Never flash the robot.** It runs stock M5 firmware and is only pointed at the Pi (OTA/WebSocket URL).
+- Secrets live only in `.env` files on the Pi (mode 600), never in git, logs or chat. The repo uses placeholders.
+- Branch `feat/standalone-hermes` on `nicoataiza/dotty-stackchan`. Follow `docs/code-standards.md` and the `AI_TRANSPARENCY.md` rules (Co-Authored-By trailer, AI-drafted docs marked). Never merge to `main` unattended.
+- Reuse `custom-providers/pi_voice/voice_intents.py` unchanged.
+- Memory goes into Hermes's own memory; `brain.db` is not carried over.
+- Kid Mode is off by default. The blocked-words output filter stays switchable and fails closed when its state is unreadable.
+- Steps that need sudo on the Pi, or a human at the robot, are handed to the owner as exact commands. Don't guess them.
+
+## Chosen Approach
+**A: thin Hermes provider + deterministic router + Hermes MCP tool servers.** xiaozhi (Dotty's patched server) → `HermesVoiceLLM` runs `voice_intents.py` first; on a match it calls the tool directly, otherwise it streams from Hermes's OpenAI-compatible API. Voice tools and robot tools are Hermes stdio MCP servers that reach the robot through Dotty's `/xiaozhi/admin/*` routes. Phase 2 starts with stock `OpenAICompat` → Hermes (approach B) to measure first. **Fallback:** if Phase 1 or Phase 6 can't meet the latency gate, stop and report. Approach C (xiaozhi runs the loop, Hermes as a tool) is the documented next option, and choosing it is the owner's decision.
+
+## Rejected Approaches
+- **B, stock `OpenAICompat` only:** kept as Phase 2's interim step, but on its own it risks missed explicit tool calls ("remember that…") and has no direct-dispatch path.
+- **C, xiaozhi loop with Hermes as a tool:** fastest, but Hermes would no longer be the brain, which breaks the owner's constraint.
+
+---
+## Implementation Phases
+
+### Phase 1: StackChan Hermes profile + latency gate
+**Skills:** code-foundations:performance-optimization, code-foundations:cc-defensive-programming
+**Model:** sonnet
+**Gate:** Standard
+**Depends on:** none | **Unlocks:** Phase 2, Phase 3
+**File scope:** `hermes-profile/stackchan/**`, `hermes-profile/install.sh`, `scripts/pi-bench/**`, `docs/pi-bench/**`, `Makefile`, `pyproject.toml`
+**Security-sensitive:** yes -- creates the profile's API-server key and reads provider keys on the Pi
+**Rollback:** stop the `stackchan` gateway; restart `hermes gateway run` on the default profile (current DeepSeek direct config); the originals are backed up as `~/stack-test/config.yaml.orig` and `config.yaml.openrouter`.
+
+**Goal:** Create a reproducible `stackchan` Hermes profile with a short SOUL, allow-listed toolsets only and DeepSeek direct `low`. Measure how much prompt size and latency drop against the default profile. Prepare the test wiring for the new code dirs.
+
+**Scope:**
+- IN: profile template (SOUL.md with the emoji-first face rule, config overlay, `.env.example` with names only) plus an idempotent `hermes-profile/install.sh` that creates or updates the profile on the Pi and merges every `hermes-profile/mcp/*.yaml` into the profile's `mcp_servers` and appends every `hermes-profile/soul/*.md` to SOUL.md between idempotent markers. Benchmark scripts move into the repo (`voice_bench.py` with 40 unique prompts, `ttft.py`, `Dockerfile.bench`), along with short 1–3 s ASR clips and a per-turn prompt-token readout. `make test` and coverage source extended to `hermes-mcp/` and `custom-providers/hermes_voice/`, tolerant of missing dirs.
+- OUT: MCP servers (Phases 3 and 4); the xiaozhi deploy (Phase 2).
+
+**Constraints:** the default Hermes profile config stays untouched. The API server binds 127.0.0.1 only, and consumers reach it via host networking (Phase 2).
+**Edge cases:** Hermes CLI flags may differ from the docs, so discover them with `--help`. A rerun when the profile exists must be idempotent. A DeepSeek 401/429 is reported, never retried endlessly. Cache hits (identical repeated reply text) are flagged and excluded.
+
+**Produces:** profile `stackchan` (`~/.hermes/profiles/stackchan/`) serving `POST http://127.0.0.1:8650/v1/chat/completions` (model `hermes-agent`, `Authorization: Bearer $API_SERVER_KEY` from that profile's `.env`); `hermes-profile/install.sh`; overlay convention `hermes-profile/mcp/<name>.yaml` → `mcp_servers.<name>`; `scripts/pi-bench/voice_bench.py` (env `TURNS`, `VAD_SILENCE_S`, `PROMPTS_FILE`; prints median/p95/max per stage and peak RSS); `docs/pi-bench/<date>-profile.md`.
+
+**Done when:**
+- [ ] DW-1.1: on the Pi, `stackchan` reports provider `deepseek`, model `deepseek-flash` and a `low` reasoning override.
+- [ ] DW-1.2: the profile's enabled toolsets equal the allow-list in `hermes-profile/stackchan/` (printed by the install script), and per-turn prompt tokens are reported below the 11,107 baseline.
+- [ ] DW-1.3: the benchmark (40 unique prompts, short clips, cache hits excluded) records the median, p95 and max to first audio, plus peak RSS, in the dated report.
+- [ ] DW-1.4: the report states go (median projected < 2.5 s with clause-level TTS) or no-go, with the stage breakdown. On no-go, build stops and asks the owner.
+- [ ] DW-1.5: `git grep` finds no key values, and every `.env` under `~/.hermes` on the Pi is mode 600.
+- [ ] DW-1.6: running `install.sh` twice leaves the profile config unchanged (diff empty).
+
+**Difficulty:** MEDIUM
+**Uncertainty:** how far a toolset allow-list shrinks Hermes's fixed prompt.
+
+### Phase 2: Pi voice server + stock-robot hookup
+**Skills:** code-foundations:cc-defensive-programming, code-foundations:performance-optimization
+**Model:** sonnet
+**Gate:** Standard
+**Depends on:** Phase 1 | **Unlocks:** Phase 4, Phase 5, Phase 6
+**File scope:** `deploy/pi/**`, `custom-providers/piper_local/**`, `custom-providers/xiaozhi-patches/**`, `tests/test_piper_clause*.py`, `docs/stock-firmware-tools.json`, `docs/standalone-pi.md`, `docs/pi-bench/**`
+**Security-sensitive:** yes -- admin-route token, LAN-exposed ports, secrets in env files
+**Rollback:** the owner records the robot's original server/OTA URL before changing it and restores it through the stock settings. `docker compose down` plus `systemctl --user disable --now hermes-gateway-stackchan` removes the deploy.
+
+**Goal:** Run Dotty's xiaozhi server on the Pi with SenseVoice ONNX, Piper starting at the first clause and stock `OpenAICompat` → Hermes. Run Hermes as a systemd user service. Point the unflashed robot at the Pi and capture what the stock firmware exposes.
+
+**Scope:**
+- IN: `deploy/pi/compose.yml` (arm64, Dotty's pinned image plus only the needed layers, `network_mode: host` so it can reach Hermes on 127.0.0.1, health check, `restart: unless-stopped`); a Pi `.config.yaml` overlay (SenseVoiceOnnx int8 at 2 threads, LocalPiper, Silero VAD, OpenAICompat → Hermes, admin token from env); a systemd user unit for the gateway on `stackchan`, plus a linger step handed to the owner; clause-level first chunk in `piper_local`, where the first chunk ends at the first `, ; : —` once it has ≥ 3 words, and later chunks stay per sentence; owner steps for pointing the stock robot at the Pi; a device tool capture through `/xiaozhi/admin/mcp-call` into the manifest; a benchmark run.
+- OUT: flashing; `dotty-pi`, `dotty-behaviour` and `bridge.py` (off); the new provider (Phase 5).
+
+**Edge cases:** the stock firmware rejects the custom OTA URL, so stop and report (never flash). The device WebSocket closes between sessions. Missing admin token, so routes fail closed. A Pi reboot. `play_song` needs fluidsynth and the soundfont, so record the image cost.
+
+**Produces:** a voice loop at `ws://<PI_IP>:8000/xiaozhi/v1/` with OTA at `http://<PI_IP>:8003/xiaozhi/ota/`; admin routes `http://<PI_IP>:8003/xiaozhi/admin/*`, which are LAN-reachable and require header `X-Admin-Token: $DOTTY_ADMIN_TOKEN` (in `deploy/pi/.env`, mode 600); `docs/stock-firmware-tools.json` = `[{"name", "description", "inputSchema"}]` reported by the device; `docs/pi-bench/<date>-openaicompat.md` (the baseline for Phase 5).
+
+**Done when:**
+- [ ] DW-2.1: after a Pi reboot, the voice server's health check and Hermes `/health` both return 200 within 2 minutes, with no manual steps.
+- [ ] DW-2.2: the stock robot connects to the Pi and completes one spoken exchange answered by Hermes (gateway log shows the turn).
+- [ ] DW-2.3: `docs/stock-firmware-tools.json` lists the device's tools as captured from the robot.
+- [ ] DW-2.4: unit tests show that the first Piper chunk ends at the first clause boundary at ≥ 3 words, and fall back to sentence chunking otherwise.
+- [ ] DW-2.5: `/xiaozhi/admin/*` returns 401 with no token or a wrong token.
+- [ ] DW-2.6: steady RAM < 3 GB, swap 0, with the voice server and Hermes idle for 10 minutes.
+- [ ] DW-2.7: a benchmark run with `OpenAICompat` → `stackchan` is recorded (median/p95/max) in `docs/pi-bench/`.
+
+**Difficulty:** HIGH
+**Uncertainty:** whether the stock firmware allows a custom server without flashing, and which device tools it exposes.
+
+### Phase 3: Voice-tools MCP server
+**Skills:** code-foundations:aposd-designing-deep-modules, code-foundations:cc-defensive-programming
+**Model:** sonnet
+**Gate:** Standard
+**Depends on:** Phase 1 | **Unlocks:** Phase 5
+**File scope:** `hermes-mcp/voice/**`, `hermes-profile/mcp/voice.yaml`
+**Security-sensitive:** yes -- tool arguments come from untrusted speech and model output
+
+**Goal:** Port Dotty's 7 voice tools (`dotty-pi-ext/src/tools/*.ts`) into a Python tool library plus a thin stdio MCP wrapper, registered in `stackchan`, with remember and recall on Hermes memory.
+
+**Scope:**
+- IN: package `hermes-mcp/voice/stackchan_voice/` with `tools.py` (dependency-light: stdlib + `requests`, no `mcp`) and `server.py` (MCP wrapper, `uv run --with 'mcp>=1.2,<2'`, Nous-Girl style); the 7 tools: remember family and `memory_lookup` on Hermes memory, `think_hard` = DeepSeek direct at higher reasoning with a timeout, `play_song` = `/xiaozhi/admin/songs` → `play-asset`, `take_photo` = `/xiaozhi/admin/take-photo` → remote vision; `--selftest`; overlay `hermes-profile/mcp/voice.yaml`. Admin routes are exercised **against fakes only** here (their contract comes from Dotty's existing `http_server.py`). Real-route checks happen in Phase 6.
+- OUT: robot-control tools; `brain.db`.
+
+**Constraints:** tool and argument names match Dotty's TS tools exactly. Secrets plumbing: `voice.yaml`'s `env:` references the `stackchan` profile `.env` (`DOTTY_ADMIN_URL`, `DOTTY_ADMIN_TOKEN`, `DEEPSEEK_API_KEY`); the xiaozhi container gets the same names through compose `env_file` (Phase 5). Every file stays mode 600. When the memory assumption is verified, record how memory is reached from inside the xiaozhi container (mount or HTTP) in the README, because Phase 5 depends on it.
+**Edge cases:** an empty fact, an oversized one (cap 500 chars) or one phrased as a question. Unknown person or song gives a friendly "not found". `think_hard` timeout. Admin unreachable or 401. Photo rate limit of 1 per 5 s.
+
+**Produces:**
+- MCP server `stackchan-voice`, with tools `remember(fact: str)`, `remember_person(name: str, fact: str)`, `recall_person(name: str)`, `memory_lookup(query: str)`, `think_hard(question: str)`, `play_song(name: str)` and `take_photo()`.
+- Every tool returns `{"ok": bool, "say": str, "data": dict}`.
+- Python API `stackchan_voice.tools.call(tool: str, args: dict, timeout_s: float = 8.0) -> dict`, with the same shape. It's importable once `hermes-mcp/voice` is on `sys.path`, and is configured only by env (`DOTTY_ADMIN_URL`, `DOTTY_ADMIN_TOKEN`, `DEEPSEEK_API_KEY`, plus memory settings listed in its README).
+
+**Done when:**
+- [ ] DW-3.1: `hermes -p stackchan mcp test stackchan-voice` lists all 7 tools with the schemas above.
+- [ ] DW-3.2: a fact stored with `remember` in one Hermes session is returned by `memory_lookup` in a new session (on the Pi).
+- [ ] DW-3.3: unit tests cover every tool against fake admin and memory backends, including not-found, timeout, 401, oversized-fact, question-fact and rate-limit paths.
+- [ ] DW-3.4: `--selftest` passes offline on the Pi.
+- [ ] DW-3.5: `stackchan_voice.tools` imports with no `mcp` package installed (test asserts it).
+
+**Difficulty:** MEDIUM
+**Uncertainty:** how an MCP server reads and writes Hermes memory (Assumptions).
+
+### Phase 4: Robot-tools MCP server
+**Skills:** code-foundations:cc-defensive-programming, code-foundations:aposd-designing-deep-modules
+**Model:** sonnet
+**Gate:** Standard
+**Depends on:** Phase 2 | **Unlocks:** Phase 6
+**File scope:** `hermes-mcp/robot/**`, `hermes-profile/mcp/robot.yaml`, `hermes-profile/soul/robot.md`
+**Security-sensitive:** yes -- the LLM drives physical actuators and the camera
+
+**Goal:** Give Hermes an allow-listed set of robot tools, built only on commands in `docs/stock-firmware-tools.json`, reached through Dotty's admin routes.
+
+**Scope:**
+- IN: candidates `robot_face`, `robot_lights`, `robot_look`, `robot_what_do_you_see`, `robot_status`. Each one is included only if the manifest supports it; otherwise it's listed as unsupported. SOUL snippet `hermes-profile/soul/robot.md`, which `install.sh` appends.
+- OUT: dances, music modes, radio, memes; any generic pass-through.
+
+**Constraints:** shaped like Nous-Girl's `stackchan_mcp.py` (clamps, refusals, no pass-through), but calls Dotty's `/xiaozhi/admin/*` routes, not the hg bridge.
+**Edge cases:** out-of-range values are clamped. Robot offline. A manifest tool fails on the device. Photo rate limit.
+
+**Produces:**
+- MCP server `stackchan-robot`, a subset of:
+  - `robot_face(emotion: Literal[smile, laugh, sad, surprise, thinking, angry, neutral, love, sleepy])`
+  - `robot_lights(color: str | None, brightness: int 0–80, off: bool)`
+  - `robot_look(yaw: int −90..90, pitch: int 3..85)`
+  - `robot_what_do_you_see(question: str ≤ 300)`
+  - `robot_status()`
+- Each tool returns `{"ok": bool, "say": str}`.
+- The supported/unsupported table is in `hermes-mcp/robot/README.md`.
+
+**Done when:**
+- [ ] DW-4.1: every included tool maps to a manifest command, and every excluded candidate is listed with a reason.
+- [ ] DW-4.2: unit tests cover clamping (below/at/above), unknown-value refusal, offline robot, device-side failure and rate limit, against a fake admin route.
+- [ ] DW-4.3: `hermes -p stackchan mcp test stackchan-robot` lists exactly the included tools.
+
+**Difficulty:** MEDIUM
+**Uncertainty:** the stock firmware may expose few robot commands.
+
+### Phase 5: `HermesVoiceLLM` provider
+**Skills:** code-foundations:aposd-designing-deep-modules, code-foundations:cc-defensive-programming, code-foundations:cc-control-flow-quality
+**Model:** sonnet
+**Gate:** Standard
+**Depends on:** Phase 2, Phase 3 | **Unlocks:** Phase 6
+**File scope:** `custom-providers/hermes_voice/**`, `deploy/pi/**`, `docs/pi-bench/**`
+**Security-sensitive:** yes -- untrusted speech input reaches tool dispatch
+
+**Goal:** Add a thin xiaozhi LLM provider. It strips the room-view marker and runs `voice_intents.match_voice_intent`. On a match it calls `stackchan_voice.tools.call` directly; otherwise it streams from Hermes. It keeps Dotty's face, serialisation and filter guarantees.
+
+**Scope:**
+- IN: `custom-providers/hermes_voice/` (provider, README, tests). Imports `voice_intents.py` from the mounted `pi_voice/` dir and `stackchan_voice.tools` from the mounted `hermes-mcp/voice/` dir. Compose gets read-only mounts for both plus `PYTHONPATH`. Also: per-session turn serialisation (newer turn supersedes); `enforce_face_stream`; the switchable output filter (Kid Mode off by default, fail closed on an unreadable state file); one Hermes conversation per device; selection in the Pi overlay; a benchmark run.
+- OUT: removing `pi_voice`; dashboard changes.
+
+**Constraints:** Hermes is reached only over its HTTP API (no Hermes code imported in-process). `voice_intents.py` stays byte-identical.
+**Edge cases:** Hermes down or slow. Tool failure, which is never claimed as success. Barge-in or abort mid-stream. Empty ASR text. `[ROOM_VIEW]` prefix. Superseded turn.
+
+**Produces:** `class LLMProvider(LLMProviderBase)` in `custom-providers/hermes_voice/hermes_voice.py`, with `response(self, session_id, dialogue, **kwargs) -> Iterator[str]`. It's selected by `selected_module.LLM: HermesVoiceLLM`, with config `LLM.HermesVoiceLLM.{type: hermes_voice, base_url, api_key_env, timeout_s, kid_mode_default: false}`.
+
+**Done when:**
+- [ ] DW-5.1: every `ROUTED` case from `test_voice_intents.py` triggers exactly one direct `tools.call` (fake), and non-routed and negated/question text streams from a fake Hermes.
+- [ ] DW-5.2: the first delta starts with a face emoji on the normal, tool, fallback and empty-input paths.
+- [ ] DW-5.3: Hermes connection refused, timeout or HTTP 500 → a spoken fallback within `timeout_s`; a failed tool → an honest failure line.
+- [ ] DW-5.4: filter tests: off by default; on blocks the configured words; an unreadable state file → on (fail closed).
+- [ ] DW-5.5: `make check` passes with coverage including `custom-providers/hermes_voice` and `hermes-mcp`.
+- [ ] DW-5.6: `git diff --exit-code origin/main -- custom-providers/pi_voice/voice_intents.py` is clean.
+- [ ] DW-5.7: a Pi benchmark with `HermesVoiceLLM` shows a median no more than 0.1 s worse than the DW-2.7 baseline, recorded in `docs/pi-bench/`.
+
+**Difficulty:** MEDIUM
+**Uncertainty:** low; the patterns exist in `pi_voice.py` and `openai_compat.py`.
+
+### Phase 6: End-to-end acceptance on the robot
+**Skills:** code-foundations:cc-quality-practices, code-foundations:aposd-verifying-correctness
+**Model:** sonnet
+**Gate:** Standard
+**Depends on:** Phase 4, Phase 5 | **Unlocks:** none
+**File scope:** `docs/standalone-pi.md`, `docs/pi-bench/**`, `README.md`, `scripts/pi-check-docs.sh`
+
+**Goal:** Prove the success criteria on the real robot and the Pi, and document how to reproduce and roll back the setup.
+
+**Scope:**
+- IN: a scripted owner-run session (≥ 10 turns, including remember → reconnect → recall, one robot-tool command, `play_song` and `take_photo` through the real admin routes); a final 40-prompt benchmark; a 30-minute RAM/swap/thermal log; `docs/standalone-pi.md` (install, config, rollback, what data leaves the house, marked AI-drafted); a README pointer; `scripts/pi-check-docs.sh`.
+- OUT: backlog (PWA, Tailscale, homelab, distribution).
+
+**Edge cases:** a failed step is recorded with evidence, not retried until it passes. A latency miss is reported and build stops.
+
+**Produces:** `docs/pi-bench/<date>-acceptance.md`, with pass/fail per success criterion.
+
+**Done when:**
+- [ ] DW-6.1: the robot holds a ≥ 10-turn conversation, with timestamps logged.
+- [ ] DW-6.2: a fact remembered before a reconnect is recalled after it.
+- [ ] DW-6.3: one spoken robot command produces its physical effect (owner confirms), and `play_song`/`take_photo` work on the real routes.
+- [ ] DW-6.4: the final benchmark reports pass/fail against median < 2.5 s and p95 < 4 s.
+- [ ] DW-6.5: steady RAM < 3 GB, no sustained swap and `throttled=0x0` over 30 minutes.
+- [ ] DW-6.6: `scripts/pi-check-docs.sh` passes. It checks that every file the doc names exists, and runs `docker compose -f deploy/pi/compose.yml config` and `systemd-analyze --user verify` on the unit.
+- [ ] DW-6.7: the report states that the robot firmware was not flashed or changed (only its server URL was), and the owner confirms this.
+
+**Difficulty:** MEDIUM
+**Uncertainty:** real on-device VAD timing may differ from the benchmark's constant.
+
+---
+## Test Coverage
+**Level:** 100%. This applies to code-touching phases (unit + integration). Manual items are acceptance evidence and don't count toward coverage.
+
+## Test Plan
+- [ ] Unit: install.sh idempotent (DW-1.6) and toolset allow-list printed (DW-1.2); dirty: missing `DEEPSEEK_API_KEY` → clear error, profile unchanged
+- [ ] Unit: benchmark excludes cache hits and computes p95 correctly (DW-1.3); dirty: malformed SSE line skipped; DeepSeek 401/429 → reported, bounded retries
+- [ ] Integration: `stackchan` reports provider/model/reasoning (DW-1.1); prompt-token readout below baseline (DW-1.2); go/no-go line in the report (DW-1.4); `.env` mode 600 + `git grep` clean (DW-1.5)
+- [ ] Unit: Piper clause chunk — 0 boundaries, boundary at 2 words (below), at 3 (at), at 4 (above); later chunks per sentence (DW-2.4)
+- [ ] Integration: admin 401 with no token or a wrong token (DW-2.5); reboot → healthy < 2 min (DW-2.1); 10-minute idle RAM/swap (DW-2.6); OpenAICompat benchmark (DW-2.7)
+- [ ] Manual: OTA URL accepted or rejected (stop on reject); one exchange (DW-2.2); WebSocket reconnect after the session closes; tool capture (DW-2.3)
+- [ ] Unit: voice tools against fakes (DW-3.3), dirty: 501-char fact, question-fact, empty name, 401, vision timeout, unknown song, second photo < 5 s; `tools` imports without `mcp` (DW-3.5)
+- [ ] Integration: `mcp test stackchan-voice` (DW-3.1); remember → new session → lookup (DW-3.2); `--selftest` on the Pi (DW-3.4)
+- [ ] Unit: robot tools — yaw −91/−90/90/91, pitch 2/3/85/86, brightness 80/81; unknown emotion refused; device failure; offline; rate limit (DW-4.2)
+- [ ] Integration: manifest mapping review (DW-4.1); `mcp test stackchan-robot` (DW-4.3)
+- [ ] Unit: router dispatch for all `ROUTED` cases; negated/question variants not routed (DW-5.1); `[ROOM_VIEW]` stripped before routing
+- [ ] Unit: emoji-first on normal/tool/fallback/empty-ASR paths; whitespace-only first delta (DW-5.2)
+- [ ] Unit: Hermes refused/timeout/500 → fallback; failed tool → honest line; superseded turn stops yielding; abort mid-stream (DW-5.3)
+- [ ] Unit: filter off by default / on blocks / unreadable state → on (DW-5.4)
+- [ ] Integration: `make check` green (DW-5.5); `voice_intents.py` unchanged (DW-5.6); HermesVoiceLLM benchmark versus baseline (DW-5.7)
+- [ ] Manual: ≥ 10 turns (DW-6.1); recall across a reconnect (DW-6.2); robot effect + real `play_song`/`take_photo` (DW-6.3); final benchmark (DW-6.4); 30-minute log (DW-6.5); firmware untouched (DW-6.7)
+- [ ] Integration: `scripts/pi-check-docs.sh` (DW-6.6)
+
+## Assumptions
+| Assumption | Confidence | Verify Before Phase | Fallback If Wrong |
+|---|---|---|---|
+| Hermes profiles can restrict toolsets enough to shrink the prompt substantially | MED | Phase 1 | Report the no-go with numbers; the owner decides on approach C |
+| Stock M5 firmware accepts a custom OTA/WebSocket server URL without flashing | MED | Phase 2 | Stop; report options to the owner (never flash) |
+| Stock firmware exposes device MCP tools (camera, LEDs, head) through xiaozhi | LOW–MED | Phase 2 (capture) | Phase 4 ships only the supported subset |
+| An MCP server can read and write Hermes memory (or Hermes exposes a memory API) | MED | Phase 3 | Store facts in a profile-local file that Hermes indexes as memory; record it in the Decision Log |
+| Dotty's admin-route patches work against stock firmware sessions | MED | Phase 2 | Use the generic `mcp-call` route only |
+| Hermes's API keeps one conversation per device (session id / header) across turns | MED | Phase 5 | The provider sends the recent dialogue window itself; Hermes memory still persists facts |
+| The leading emoji maps to faces on stock xiaozhi firmware (upstream emotion protocol) | HIGH | Phase 2 | Use the face tool in Phase 4 |
+
+## Decision Log
+| Decision | Alternatives Considered | Rationale | Phase |
+|---|---|---|---|
+| Approach A (thin provider + router + MCP tools) | B stock OpenAICompat; C xiaozhi loop | Keeps Dotty's tested safety and parity behaviour with Hermes as the brain | all |
+| DeepSeek direct `deepseek-flash`, reasoning `low` | OpenRouter; `high`; Haiku 5.5 | Owner's choice; lowest measured model latency (1.37 s first sentence) | 1 |
+| Hermes as a systemd user service, voice server in compose | Both in compose | Hermes's installer is native; less image weight on 4 GB | 2 |
+| Remember and recall on Hermes memory | Port brain.db | Owner's choice: one memory system | 3 |
+| Robot tools limited to the stock-firmware manifest | Dotty fork tool set | Robot is not flashed | 4 |
+| Kid Mode off by default, filter switchable | On by default | Owner decision (research D6) | 5 |
+
+---
+## Notes
+- The Hermes gateway is currently running with `nohup` on the **default** profile (DeepSeek direct, `low`). Phase 1 moves it to `stackchan`, and Phase 2 makes it a service. Stop the nohup process when the service takes over.
+- `~/stack-test/` on the Pi holds Phase 0 artifacts and the config backups (`config.yaml.orig`, `config.yaml.openrouter`).
+- Sudo on the Pi needs the owner's password (for linger, apt packages). Hand those steps to the owner as exact commands.
+- `play_song` needs fluidsynth and a soundfont in the image (+141 MB). If disk or RAM is tight, record it as unsupported rather than trimming silently.
+- The VAD silence in the benchmark is a constant (0.7 s). Phase 2 should read the real `min_silence_duration_ms` from the overlay and Phase 6 measures on-device.
+- Privacy: every turn's text plus Hermes memory context goes to DeepSeek's API. Document this in `docs/standalone-pi.md`.
+---
+## Decided During Build
+_Filled by /code-foundations:build — one row per decision an agent made or question it raised:_
+| # | Phase | Decision or question | Source | Status |
+|---|---|---|---|---|
+| 1 | 1 | Reasoning override key is `agent.reasoning_overrides` (not `model.*`) | `hermes config get` on Pi | assumed |
+| 2 | 1 | Allow-list = `platform_toolsets.api_server: [memory]`; Phases 3–4 add MCP servers on top | Hermes `api_server.py` | assumed |
+| 3 | 1 | Profile created with `--no-skills --no-credentials`; only `DEEPSEEK_API_KEY` copied from default `.env` | `--help` + experiment | assumed |
+| 4 | 1 | Named-profile gateway needs `hermes -p stackchan gateway run --force`; Phase 2's systemd unit must use `--force` (not `migrate --multiplex`) | experiment | assumed |
+| 5 | 1 | `profile create` adds `gateway.multiplex_profiles: true` to the default config; removed to keep default untouched (reappears on a fresh create) | observed | assumed |
+| 6 | 1 | Bench feeds the real ASR transcript + Phase 0 suffix "Answer in one short spoken sentence." | Phase 0 comparability | assumed |
+---
+## Execution Log
+_To be filled during /code-foundations:build_

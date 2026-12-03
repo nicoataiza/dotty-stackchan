@@ -83,8 +83,11 @@ help: ## Show this help
 # Assumes a venv with `pytest pytest-cov ruff` available on PATH. If
 # you use a project venv, run e.g.  `source .venv/bin/activate && make check`.
 # ─────────────────────────────────────────────────────────────────────
+# Extra test dirs are optional (later phases add them); wildcard skips the ones that don't exist yet.
+EXTRA_TEST_DIRS := $(wildcard hermes-mcp/*/tests custom-providers/hermes_voice/tests)
+
 test: ## Run Python unit tests with coverage gate
-	pytest tests/ custom-providers/pi_voice/tests/ \
+	pytest tests/ custom-providers/pi_voice/tests/ $(EXTRA_TEST_DIRS) \
 		--cov --cov-report=term --cov-fail-under=56
 
 lint: ## Run ruff lint over the repo

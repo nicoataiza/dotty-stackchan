@@ -1,0 +1,371 @@
+"""hermes-profile/: overlay application, idempotency (DW-1.6), toolset allow-list (DW-1.2),
+secrets hygiene (DW-1.5) and the install.sh flow against a fake `hermes` CLI."""
+import importlib.util
+import os
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "hermes-profile"
+spec = importlib.util.spec_from_file_location("apply_overlay", SRC / "apply_overlay.py")
+ao = importlib.util.module_from_spec(spec)
+sys.modules["apply_overlay"] = ao
+spec.loader.exec_module(ao)
+
+OVERLAY = SRC / "stackchan" / "config.overlay.yaml"
+
+
+def make_src(tmp_path, mcp=None, soul=None):
+    src = tmp_path / "src"
+    (src / "stackchan").mkdir(parents=True)
+    (src / "mcp").mkdir()
+    (src / "soul").mkdir()
+    (src / "stackchan" / "config.overlay.yaml").write_text(OVERLAY.read_text())
+    (src / "stackchan" / "SOUL.md").write_text("base soul\n")
+    for k, v in (mcp or {}).items():
+        (src / "mcp" / f"{k}.yaml").write_text(v)
+    for k, v in (soul or {}).items():
+        (src / "soul" / f"{k}.md").write_text(v)
+    return src
+
+
+def mode(p):
+    return stat.S_IMODE(p.stat().st_mode)
+
+
+# ---- template content ---------------------------------------------------------
+
+def test_DW_1_1_overlay_pins_provider_model_and_low_reasoning():
+    cfg = yaml.safe_load(OVERLAY.read_text())
+    assert cfg["model"]["provider"] == "deepseek"
+    assert cfg["model"]["default"] == "deepseek-flash"
+    assert cfg["agent"]["reasoning_overrides"] == {"deepseek-flash": "low"}
+
+
+def test_DW_1_2_allow_list_is_explicit_and_small():
+    tools = ao.allow_list(yaml.safe_load(OVERLAY.read_text()))
+    assert tools == ["memory"]
+
+
+def test_soul_has_emoji_first_face_rule():
+    soul = (SRC / "stackchan" / "SOUL.md").read_text()
+    assert "begin EVERY reply with exactly one emoji" in soul
+    for emoji in "😊😆😢😮🤔😠😐😴😍":
+        assert emoji in soul
+
+
+def test_DW_1_5_env_example_has_names_only():
+    for line in (SRC / "stackchan" / ".env.example").read_text().splitlines():
+        if "=" in line and not line.startswith("#"):
+            name, val = line.split("=", 1)
+            assert re.fullmatch(r"[A-Z_]+", name)
+            assert val in {"true", "127.0.0.1", "8650"} or val.startswith("<")
+
+
+def test_DW_1_5_no_key_values_in_new_files():
+    pat = re.compile(r"sk-[A-Za-z0-9_-]{16,}|(?:API_SERVER_KEY|DEEPSEEK_API_KEY|OPENROUTER_API_KEY)=[A-Za-z0-9_-]{16,}")
+    files = [p for d in ("hermes-profile", "scripts/pi-bench", "docs/pi-bench") for p in (ROOT / d).rglob("*")
+             if p.is_file() and "__pycache__" not in p.parts]
+    assert files
+    assert [str(p) for p in files if pat.search(p.read_text(errors="ignore"))] == []
+
+
+def test_api_server_binds_loopback_by_default():
+    assert ao.ENV_DEFAULTS["API_SERVER_HOST"] == "127.0.0.1"
+    assert ao.ENV_DEFAULTS["API_SERVER_PORT"] == "8650"
+
+
+# ---- merge primitives ---------------------------------------------------------
+
+def test_deep_merge_nested_and_replaces_lists_without_mutating():
+    base = {"a": {"x": 1, "y": 2}, "l": [1, 2], "keep": True}
+    out = ao.deep_merge(base, {"a": {"y": 3}, "l": [9]})
+    assert out == {"a": {"x": 1, "y": 3}, "l": [9], "keep": True}
+    assert base["a"]["y"] == 2
+
+
+def test_allow_list_validation():
+    for bad in ({}, {"platform_toolsets": {"api_server": "memory"}}, {"platform_toolsets": {"api_server": [1]}},
+                {"platform_toolsets": {"api_server": [""]}}):
+        with pytest.raises(ao.OverlayError):
+            ao.allow_list(bad)
+
+
+def test_build_config_replaces_allow_list_and_keeps_foreign_keys():
+    existing = {"platform_toolsets": {"api_server": ["web", "terminal"], "cli": ["x"]}, "other": 1}
+    out = ao.build_config(existing, yaml.safe_load(OVERLAY.read_text()), {})
+    assert out["platform_toolsets"]["api_server"] == ["memory"]
+    assert out["platform_toolsets"]["cli"] == ["x"] and out["other"] == 1
+
+
+def test_mcp_overlays_merge_into_mcp_servers(tmp_path):
+    src = make_src(tmp_path, mcp={"voice": "command: uv\nargs: [run]\n", "robot": "command: python\n"})
+    mcp = ao.load_mcp_overlays(src / "mcp")
+    assert sorted(mcp) == ["robot", "voice"]
+    out = ao.build_config({"mcp_servers": {"old": {"command": "x"}, "voice": {"command": "stale"}}},
+                          yaml.safe_load(OVERLAY.read_text()), mcp)
+    assert out["mcp_servers"]["voice"] == {"command": "uv", "args": ["run"]}
+    assert set(out["mcp_servers"]) == {"old", "voice", "robot"}
+
+
+def test_mcp_overlay_errors(tmp_path):
+    src = make_src(tmp_path, mcp={"empty": "", "listy": "- a\n"})
+    with pytest.raises(ao.OverlayError, match="empty MCP"):
+        ao.load_mcp_overlays(src / "mcp")
+    (src / "mcp" / "empty.yaml").unlink()
+    with pytest.raises(ao.OverlayError, match="mapping"):
+        ao.load_mcp_overlays(src / "mcp")
+    (src / "mcp" / "listy.yaml").unlink()
+    (src / "mcp" / "bad name.yaml").write_text("a: 1\n")
+    with pytest.raises(ao.OverlayError, match="plain server name"):
+        ao.load_mcp_overlays(src / "mcp")
+    assert ao.load_mcp_overlays(tmp_path / "missing") == {}
+
+
+def test_load_yaml_mapping_reports_bad_yaml(tmp_path):
+    f = tmp_path / "x.yaml"
+    f.write_text("a: [unclosed\n")
+    with pytest.raises(ao.OverlayError, match="cannot read"):
+        ao.load_yaml_mapping(f)
+    with pytest.raises(ao.OverlayError):
+        ao.load_yaml_mapping(tmp_path / "nope.yaml")
+
+
+def test_soul_snippets_appended_between_markers_idempotently(tmp_path):
+    src = make_src(tmp_path, soul={"robot": "Robot rules.\n", "a": "First.\n"})
+    once = ao.render_soul("base\n", src / "soul")
+    assert once.startswith("base\n")
+    assert once.index("soul:a:begin") < once.index("soul:robot:begin")  # sorted
+    assert "<!-- stackchan:soul:robot:begin -->\nRobot rules.\n<!-- stackchan:soul:robot:end -->" in once
+    assert ao.render_soul(once, src / "soul") == once
+    (src / "soul" / "robot.md").write_text("Changed.\n")
+    updated = ao.render_soul(once, src / "soul")
+    assert "Changed." in updated and "Robot rules." not in updated
+    (src / "soul" / "robot.md").unlink()
+    (src / "soul" / "a.md").unlink()
+    assert ao.render_soul(once, src / "soul") == "base\n"
+
+
+def test_soul_snippet_bad_name(tmp_path):
+    src = make_src(tmp_path)
+    (src / "soul" / "bad name.md").write_text("x")
+    with pytest.raises(ao.OverlayError):
+        ao.render_soul("b", src / "soul")
+
+
+# ---- apply (DW-1.6 idempotency) -----------------------------------------------
+
+def test_DW_1_6_apply_config_and_soul_twice_leaves_files_unchanged(tmp_path):
+    src = make_src(tmp_path, mcp={"voice": "command: uv\n"}, soul={"robot": "R.\n"})
+    prof = tmp_path / "prof"
+    prof.mkdir()
+    first = (ao.apply_config(prof, src / "stackchan" / "config.overlay.yaml", src / "mcp"),
+             ao.apply_soul(prof, src / "stackchan" / "SOUL.md", src / "soul"))
+    assert first == (True, True)
+    snap = {n: (prof / n).read_bytes() for n in ("config.yaml", "SOUL.md")}
+    second = (ao.apply_config(prof, src / "stackchan" / "config.overlay.yaml", src / "mcp"),
+              ao.apply_soul(prof, src / "stackchan" / "SOUL.md", src / "soul"))
+    assert second == (False, False)
+    assert {n: (prof / n).read_bytes() for n in snap} == snap
+    assert mode(prof / "config.yaml") == 0o600
+
+
+def test_apply_config_preserves_hermes_written_keys(tmp_path):
+    src = make_src(tmp_path)
+    prof = tmp_path / "prof"
+    prof.mkdir()
+    (prof / "config.yaml").write_text("_config_version: 56\nmodel:\n  default: old\n")
+    assert ao.apply_config(prof, src / "stackchan" / "config.overlay.yaml", src / "mcp")
+    cfg = yaml.safe_load((prof / "config.yaml").read_text())
+    assert cfg["_config_version"] == 56 and cfg["model"]["default"] == "deepseek-flash"
+
+
+def test_apply_env_generates_key_copies_donor_and_is_stable(tmp_path):
+    prof = tmp_path / "prof"
+    prof.mkdir()
+    (prof / ".env").write_text("# header\nAPI_SERVER_KEY=\nCUSTOM=1\n")
+    donor = tmp_path / "donor.env"
+    donor.write_text("DEEPSEEK_API_KEY=donor-secret-value\nOTHER_KEY=nope\n")
+    added = ao.apply_env(prof, donor)
+    assert added == ["API_SERVER_ENABLED", "API_SERVER_HOST", "API_SERVER_KEY", "API_SERVER_PORT", "DEEPSEEK_API_KEY"]
+    env = ao.parse_env((prof / ".env").read_text())
+    assert len(env["API_SERVER_KEY"]) >= 32 and env["DEEPSEEK_API_KEY"] == "donor-secret-value"
+    assert env["CUSTOM"] == "1" and "OTHER_KEY" not in env
+    assert (prof / ".env").read_text().count("API_SERVER_KEY=") == 1
+    assert mode(prof / ".env") == 0o600
+    before = (prof / ".env").read_text()
+    assert ao.apply_env(prof, donor) == []
+    assert (prof / ".env").read_text() == before
+
+
+def test_apply_env_fails_closed_when_provider_key_missing(tmp_path):
+    prof = tmp_path / "prof"
+    prof.mkdir()
+    with pytest.raises(ao.OverlayError, match="DEEPSEEK_API_KEY"):
+        ao.apply_env(prof, tmp_path / "no-donor.env")
+    assert not (prof / ".env").exists() or "DEEPSEEK" not in (prof / ".env").read_text()
+
+
+def test_apply_env_tightens_loose_mode(tmp_path):
+    prof = tmp_path / "prof"
+    prof.mkdir()
+    (prof / ".env").write_text("API_SERVER_ENABLED=true\nAPI_SERVER_HOST=127.0.0.1\nAPI_SERVER_PORT=8650\n"
+                               "API_SERVER_KEY=abc\nDEEPSEEK_API_KEY=def\n")
+    os.chmod(prof / ".env", 0o664)
+    assert ao.apply_env(prof, None) == []
+    assert mode(prof / ".env") == 0o600
+
+
+# ---- CLI + install.sh ---------------------------------------------------------
+
+def test_main_missing_profile_dir_exits_2(tmp_path, capsys):
+    assert ao.main(["--profile-dir", str(tmp_path / "none"), "--src", str(SRC)]) == 2
+
+
+def test_main_reports_failure_without_traceback(tmp_path, capsys):
+    prof = tmp_path / "prof"
+    prof.mkdir()
+    assert ao.main(["--profile-dir", str(prof), "--src", str(SRC), "--default-env", str(tmp_path / "x")]) == 1
+    assert "install failed" in capsys.readouterr().err
+
+
+def test_main_applies_and_prints_allow_list(tmp_path, capsys):
+    prof = tmp_path / "prof"
+    prof.mkdir()
+    donor = tmp_path / "d.env"
+    donor.write_text("DEEPSEEK_API_KEY=zzz\n")
+    assert ao.main(["--profile-dir", str(prof), "--src", str(SRC), "--default-env", str(donor)]) == 0
+    out = capsys.readouterr().out
+    assert "config.yaml: updated" in out and "allow-list: memory" in out
+    assert "zzz" not in out  # secrets never printed
+
+
+@pytest.fixture
+def fake_home(tmp_path):
+    """HOME with a fake `hermes` CLI: profile create makes the dir, tools list prints toolsets."""
+    home = tmp_path / "home"
+    (home / ".local" / "bin").mkdir(parents=True)
+    (home / ".hermes").mkdir()
+    (home / ".hermes" / ".env").write_text("DEEPSEEK_API_KEY=fake-donor-key\n")
+    cli = home / ".local" / "bin" / "hermes"
+    cli.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = profile ] && [ "$2" = create ]; then mkdir -p "$HOME/.hermes/profiles/$3"; exit 0; fi\n'
+        'if [ "$1" = -p ] && [ "$3" = tools ]; then\n'
+        '  printf "Built-in toolsets (api_server):\\n"\n'
+        '  for t in ${FAKE_TOOLSETS:-memory}; do printf "  ✓ enabled  %s  💾 label\\n" "$t"; done\n'
+        '  printf "  ✗ disabled  web  🔍 Web\\n"; exit 0; fi\n'
+        "exit 1\n")
+    cli.chmod(0o755)
+    return home
+
+
+def run_install(home, **env):
+    e = {**os.environ, "HOME": str(home), "PATH": f"{home}/.local/bin:{os.environ['PATH']}", **env}
+    return subprocess.run(["bash", str(SRC / "install.sh")], env=e, capture_output=True, text=True)
+
+
+def test_install_script_is_valid_bash():
+    assert subprocess.run(["bash", "-n", str(SRC / "install.sh")]).returncode == 0
+    assert subprocess.run(["bash", "-n", str(SRC / "verify.sh")]).returncode == 0
+
+
+def test_DW_1_6_install_sh_twice_diff_empty_and_DW_1_2_prints_allow_list(fake_home):
+    prof = fake_home / ".hermes" / "profiles" / "stackchan"
+    r1 = run_install(fake_home)
+    assert r1.returncode == 0, r1.stderr
+    assert "allow-list : memory" in r1.stdout and "enabled    : memory" in r1.stdout
+    snap = {n: (prof / n).read_bytes() for n in ("config.yaml", "SOUL.md", ".env")}
+    r2 = run_install(fake_home)
+    assert r2.returncode == 0, r2.stderr
+    assert {n: (prof / n).read_bytes() for n in snap} == snap
+    assert "unchanged" in r2.stdout
+    assert "fake-donor-key" not in r1.stdout + r1.stderr + r2.stdout + r2.stderr
+
+
+def test_DW_1_5_install_sh_leaves_every_env_mode_600(fake_home):
+    (fake_home / ".hermes" / ".env").chmod(0o664)
+    assert run_install(fake_home).returncode == 0
+    envs = [p for p in (fake_home / ".hermes").rglob(".env")]
+    assert len(envs) == 2 and all(mode(p) == 0o600 for p in envs)
+
+
+def test_DW_1_2_install_sh_fails_when_enabled_toolsets_differ(fake_home):
+    r = run_install(fake_home, FAKE_TOOLSETS="memory terminal")
+    assert r.returncode == 1 and "MISMATCH" in r.stderr
+
+
+def test_install_sh_rejects_bad_profile_name(fake_home):
+    r = run_install(fake_home, PROFILE="Bad Name")
+    assert r.returncode == 1 and "lowercase alphanumeric" in r.stderr
+
+
+def test_install_sh_requires_hermes_cli(tmp_path):
+    e = {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}
+    r = subprocess.run(["/bin/bash", str(SRC / "install.sh")], env=e, capture_output=True, text=True)
+    assert r.returncode == 1 and "hermes CLI not found" in r.stderr
+
+
+# ---- test wiring for the new code dirs ----------------------------------------
+
+def test_make_test_and_coverage_cover_new_dirs_tolerating_missing_ones():
+    mk = (ROOT / "Makefile").read_text()
+    assert "hermes-mcp/*/tests" in mk and "custom-providers/hermes_voice/tests" in mk
+    assert "$(wildcard" in mk  # missing dirs must not break `make test`
+    out = subprocess.run(["make", "-n", "test"], cwd=ROOT, capture_output=True, text=True).stdout
+    assert "pytest tests/ custom-providers/pi_voice/tests/" in out
+    src = (ROOT / "pyproject.toml").read_text()
+    assert '"hermes-mcp"' in src and '"custom-providers/hermes_voice"' in src
+
+
+# ---- verify.sh ------------------------------------------------------------------
+
+@pytest.fixture
+def verify_home(fake_home):
+    """fake_home whose fake `hermes` also answers `config get`, with the profile installed."""
+    cli = fake_home / ".local" / "bin" / "hermes"
+    body = cli.read_text().replace(
+        'if [ "$1" = -p ] && [ "$3" = tools ]; then',
+        'if [ "$1" = -p ] && [ "$3" = config ] && [ "$4" = get ]; then\n'
+        '  case "$5" in model.provider) echo deepseek;; model.default) echo deepseek-flash;;\n'
+        '    agent.reasoning_overrides) echo "deepseek-flash: ${FAKE_REASONING:-low}";; esac; exit 0; fi\n'
+        'if [ "$1" = -p ] && [ "$3" = tools ]; then')
+    cli.write_text(body)
+    assert run_install(fake_home).returncode == 0
+    return fake_home
+
+
+def run_verify(home, **env):
+    e = {**os.environ, "HOME": str(home), "PATH": f"{home}/.local/bin:{os.environ['PATH']}", **env}
+    return subprocess.run(["bash", str(SRC / "verify.sh")], env=e, capture_output=True, text=True)
+
+
+def test_DW_1_1_verify_sh_passes_on_a_correct_profile(verify_home):
+    r = run_verify(verify_home)
+    assert r.returncode == 0, r.stdout
+    assert "ok   model.provider = deepseek" in r.stdout
+    assert "ok   agent.reasoning_overrides = deepseek-flash: low" in r.stdout
+    assert "FAIL" not in r.stdout
+
+
+def test_DW_1_5_verify_sh_fails_on_loose_env_mode(verify_home):
+    (verify_home / ".hermes" / "profiles" / "stackchan" / ".env").chmod(0o644)
+    r = run_verify(verify_home)
+    assert r.returncode == 1
+    assert "FAIL mode of" in r.stdout and "got '644'" in r.stdout
+
+
+def test_DW_1_2_verify_sh_fails_on_toolset_mismatch(verify_home):
+    r = run_verify(verify_home, FAKE_TOOLSETS="memory terminal")
+    assert r.returncode == 1 and "FAIL api_server toolsets" in r.stdout
+
+
+def test_DW_1_1_verify_sh_fails_on_wrong_reasoning(verify_home):
+    r = run_verify(verify_home, FAKE_REASONING="high")
+    assert r.returncode == 1 and "FAIL agent.reasoning_overrides" in r.stdout

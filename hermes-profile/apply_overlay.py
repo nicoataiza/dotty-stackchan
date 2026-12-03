@@ -1,0 +1,210 @@
+"""Idempotently apply the StackChan overlay to a Hermes profile directory.
+
+Called by ``install.sh`` on the Pi. Managed pieces:
+
+* ``config.yaml``  = existing file deep-merged with ``stackchan/config.overlay.yaml``,
+  plus every ``mcp/<name>.yaml`` as ``mcp_servers.<name>``. Written only when the
+  parsed result differs, so a second run leaves the file byte-identical.
+* ``SOUL.md``      = ``stackchan/SOUL.md`` followed by one marked block per
+  ``soul/<name>.md`` (sorted by name).
+* ``.env``         = required names present (API key generated, DeepSeek key copied
+  from the default profile), mode 600. Values are never printed.
+
+Needs PyYAML (present on the Pi's system Python).
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import os
+import re
+import secrets
+import sys
+from pathlib import Path
+
+import yaml
+
+MARK_BEGIN = "<!-- stackchan:soul:{name}:begin -->"
+MARK_END = "<!-- stackchan:soul:{name}:end -->"
+_BLOCK_RE = re.compile(r"\n*<!-- stackchan:soul:([\w.-]+):begin -->.*?<!-- stackchan:soul:\1:end -->\n?", re.S)
+_NAME_RE = re.compile(r"^[A-Za-z0-9][\w.-]*$")
+_ENV_KEY_RE = re.compile(r"^([A-Z][A-Z0-9_]*)=(.*)$")
+
+ENV_DEFAULTS = {
+    "API_SERVER_ENABLED": "true",
+    "API_SERVER_HOST": "127.0.0.1",  # loopback only; consumers use host networking
+    "API_SERVER_PORT": "8650",
+}
+# Provider keys copied from the default profile's .env when the profile lacks them.
+ENV_COPIED = ("DEEPSEEK_API_KEY",)
+
+
+class OverlayError(ValueError):
+    """Bad overlay input; the message names the file and the fix."""
+
+
+def load_yaml_mapping(path: Path) -> dict:
+    """Read a YAML file that must hold a mapping (empty file = {})."""
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise OverlayError(f"{path}: cannot read as YAML ({exc})") from exc
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise OverlayError(f"{path}: top level must be a mapping, got {type(data).__name__}")
+    return data
+
+
+def deep_merge(base: dict, overlay: dict) -> dict:
+    """Return base with overlay merged in: dicts merge recursively, all else is replaced."""
+    out = copy.deepcopy(base)
+    for key, val in overlay.items():
+        if isinstance(val, dict) and isinstance(out.get(key), dict):
+            out[key] = deep_merge(out[key], val)
+        else:
+            out[key] = copy.deepcopy(val)
+    return out
+
+
+def load_mcp_overlays(mcp_dir: Path) -> dict:
+    """``mcp/<name>.yaml`` -> ``{name: server_config}``; each file is one server's config."""
+    servers = {}
+    for path in sorted(mcp_dir.glob("*.yaml")) if mcp_dir.is_dir() else []:
+        if not _NAME_RE.match(path.stem):
+            raise OverlayError(f"{path}: file name must be a plain server name")
+        cfg = load_yaml_mapping(path)
+        if not cfg:
+            raise OverlayError(f"{path}: empty MCP server config")
+        servers[path.stem] = cfg
+    return servers
+
+
+def allow_list(overlay: dict) -> list[str]:
+    """The api_server toolset allow-list from the overlay (validated)."""
+    tools = ((overlay.get("platform_toolsets") or {}).get("api_server"))
+    if not isinstance(tools, list) or not all(isinstance(t, str) and t for t in tools):
+        raise OverlayError("overlay: platform_toolsets.api_server must be a list of toolset names")
+    return list(tools)
+
+
+def build_config(existing: dict, overlay: dict, mcp: dict) -> dict:
+    """Merge overlay and MCP server configs into the existing profile config."""
+    allow_list(overlay)  # fail early on a bad allow-list
+    merged = deep_merge(existing, overlay)
+    # Overlaid lists replace (deep_merge), so the allow-list is exact, never a union.
+    if mcp:
+        servers = dict(merged.get("mcp_servers") or {})
+        servers.update(copy.deepcopy(mcp))
+        merged["mcp_servers"] = servers
+    return merged
+
+
+def render_soul(base: str, soul_dir: Path) -> str:
+    """Base SOUL text plus one marked block per soul/*.md; stable under repeated runs."""
+    text = _BLOCK_RE.sub("", base).rstrip("\n") + "\n"
+    for path in sorted(soul_dir.glob("*.md")) if soul_dir.is_dir() else []:
+        if not _NAME_RE.match(path.stem):
+            raise OverlayError(f"{path}: file name must be a plain snippet name")
+        body = path.read_text(encoding="utf-8").strip("\n")
+        text += f"\n{MARK_BEGIN.format(name=path.stem)}\n{body}\n{MARK_END.format(name=path.stem)}\n"
+    return text
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Atomic write with mode 600 (config and .env may reference secrets)."""
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+
+
+def write_if_changed(path: Path, text: str) -> bool:
+    """Write text unless the file already holds it. Returns True when written."""
+    if path.exists() and path.read_text(encoding="utf-8") == text:
+        return False
+    _write_private(path, text)
+    return True
+
+
+def apply_config(profile_dir: Path, overlay_file: Path, mcp_dir: Path) -> bool:
+    cfg_path = profile_dir / "config.yaml"
+    existing = load_yaml_mapping(cfg_path) if cfg_path.exists() else {}
+    merged = build_config(existing, load_yaml_mapping(overlay_file), load_mcp_overlays(mcp_dir))
+    if merged == existing and cfg_path.exists():
+        return False  # semantically identical: keep Hermes's own formatting/comments
+    return write_if_changed(cfg_path, yaml.safe_dump(merged, sort_keys=False, default_flow_style=False))
+
+
+def apply_soul(profile_dir: Path, soul_file: Path, soul_dir: Path) -> bool:
+    return write_if_changed(profile_dir / "SOUL.md", render_soul(soul_file.read_text(encoding="utf-8"), soul_dir))
+
+
+def parse_env(text: str) -> dict:
+    out = {}
+    for line in text.splitlines():
+        m = _ENV_KEY_RE.match(line.strip())
+        if m:
+            out[m.group(1)] = m.group(2)
+    return out
+
+
+def apply_env(profile_dir: Path, default_env: Path | None) -> list[str]:
+    """Ensure required .env names exist. Returns the names that were added (never values)."""
+    env_path = profile_dir / ".env"
+    text = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
+    have = {k for k, v in parse_env(text).items() if v}
+    donor = parse_env(default_env.read_text(encoding="utf-8")) if default_env and default_env.is_file() else {}
+    add: dict[str, str] = {}
+    for key, val in ENV_DEFAULTS.items():
+        if key not in have:
+            add[key] = val
+    if "API_SERVER_KEY" not in have:
+        add["API_SERVER_KEY"] = secrets.token_urlsafe(32)
+    for key in ENV_COPIED:
+        if key not in have:
+            val = donor.get(key, "")
+            if not val or "\n" in val:
+                raise OverlayError(f"{key} missing: set it in {env_path} (not found in the default profile .env)")
+            add[key] = val
+    if add:
+        # drop empty placeholders for names we are about to define, then append
+        kept = [ln for ln in text.splitlines() if not (_ENV_KEY_RE.match(ln.strip()) and ln.strip().split("=", 1)[0] in add)]
+        text = "\n".join(kept).rstrip("\n") + "\n" + "".join(f"{k}={v}\n" for k, v in add.items())
+        _write_private(env_path, text.lstrip("\n"))
+    os.chmod(env_path, 0o600) if env_path.exists() else None
+    return sorted(add)
+
+
+def main(argv: list[str] | None = None) -> int:
+    here = Path(__file__).resolve().parent
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--profile-dir", required=True, type=Path)
+    ap.add_argument("--src", type=Path, default=here, help="hermes-profile/ directory")
+    ap.add_argument("--default-env", type=Path, default=None, help="default profile .env to copy provider keys from")
+    args = ap.parse_args(argv)
+    if not args.profile_dir.is_dir():
+        print(f"profile dir {args.profile_dir} does not exist; create it with `hermes profile create`", file=sys.stderr)
+        return 2
+    try:
+        overlay_file = args.src / "stackchan" / "config.overlay.yaml"
+        changed = {
+            "config.yaml": apply_config(args.profile_dir, overlay_file, args.src / "mcp"),
+            "SOUL.md": apply_soul(args.profile_dir, args.src / "stackchan" / "SOUL.md", args.src / "soul"),
+        }
+        added = apply_env(args.profile_dir, args.default_env)
+        tools = allow_list(load_yaml_mapping(overlay_file))
+    except (OverlayError, OSError) as exc:
+        print(f"install failed: {exc}", file=sys.stderr)
+        return 1
+    for name, did in changed.items():
+        print(f"{name}: {'updated' if did else 'unchanged'}")
+    print(f".env: {'added ' + ', '.join(added) if added else 'unchanged'}")
+    print("allow-list: " + " ".join(tools))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
