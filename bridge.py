@@ -44,6 +44,7 @@ from textUtils import (  # noqa: F401  (re-exported for downstream tools)
 )
 
 from bridge.csrf import CSRFMiddleware
+from bridge.pi_profile import PI_PROFILE, require_login
 from bridge.devices import candidate_devices, pick_live_device
 from bridge.text import (  # noqa: F401  (used by bridge.dashboard via re-imports)
     CONTENT_FILTER_REPLACEMENT,
@@ -54,6 +55,9 @@ from bridge.text import (  # noqa: F401  (used by bridge.dashboard via re-import
     strip_extra_emojis,
     truncate_sentences,
 )
+
+if PI_PROFILE:
+    require_login()  # raises LoginConfigError: the Pi dashboard never serves without a login
 
 try:
     from bridge.metrics import (
@@ -256,6 +260,8 @@ async def _dispatch_set_state(device_id: str, state: str) -> bool:
 async def _dispatch_set_toggle(device_id: str, name: str, enabled: bool) -> bool:
     """Fire MCP self.robot.set_toggle via /xiaozhi/admin/set-toggle.
     Toggle name must be one of: kid_mode / smart_mode."""
+    if PI_PROFILE:
+        return False  # the stock firmware has no kid/smart LED pips to push to
     if not _XIAOZHI_HOST:
         log.warning("set_toggle: XIAOZHI_HOST not set")
         return False
@@ -486,7 +492,7 @@ app.add_middleware(CSRFMiddleware)
 # bridge's listener — keep that listener LAN-only (bind 0.0.0.0 on a
 # private network or 127.0.0.1 + a reverse proxy). NEVER expose /metrics
 # to the public internet; it leaks operational details about the host.
-if _METRICS_AVAILABLE and metrics_app is not None:
+if _METRICS_AVAILABLE and metrics_app is not None and not PI_PROFILE:  # unauthenticated: not on the LAN-facing Pi
     try:
         app.mount("/metrics", metrics_app())
         log.info("Prometheus /metrics mounted")
@@ -499,6 +505,11 @@ try:
 except Exception:
     log.exception("dashboard mount failed — admin UI at /ui will be unavailable")
     _configure_dashboard = None  # type: ignore[assignment]
+
+if PI_PROFILE:
+    # Not in the try block above: a Pi dashboard without its Pi cards must fail loudly, not half-load.
+    from bridge.pi_dashboard import router as _pi_router
+    app.include_router(_pi_router)
 
 # Vendored JS/CSS + PWA icons for the dashboard. Served same-origin so we
 # can attach SRI to the <script>/<link> tags and drop the third-party
@@ -572,6 +583,8 @@ def _dotty_behaviour_get(path: str, params: dict | None, fallback: Any) -> Any:
     the dashboard renders with empty data rather than blocking the whole
     page on a slow or dead dotty-behaviour.
     """
+    if not DOTTY_BEHAVIOUR_URL:
+        return fallback  # no dotty-behaviour in this deploy (the Pi): nothing to fetch, nothing to log
     cache_key = path + "?" + json.dumps(params or {}, sort_keys=True)
     now = time.monotonic()
     cached = _dotty_behaviour_cache.get(cache_key)
@@ -775,7 +788,7 @@ if _configure_dashboard is not None:
         # session-scoped); receiveAudioHandle repaints it on reconnect.
         pushed = await _dispatch_set_toggle("", "kid_mode", enabled)
         result: dict = {"ok": True, "device_pushed": pushed}
-        if not pushed:
+        if not pushed and not PI_PROFILE:
             result["note"] = (
                 "saved and in force; the robot's LED pip updates when it "
                 "next connects"
@@ -954,7 +967,8 @@ async def _voice_filter_hit(payload: _VoiceFilterHitIn) -> dict:
     return {"ok": True}
 
 
-app.include_router(_voice_router)
+if not PI_PROFILE:  # the Pi has no voice-provider reporting, and no business exposing these
+    app.include_router(_voice_router)
 
 
 # ---------------------------------------------------------------------------
@@ -1130,7 +1144,8 @@ async def _admin_safety(payload: _AdminSafetyIn) -> dict:
     }
 
 
-app.include_router(_admin_router)
+if not PI_PROFILE:  # /admin/safety rewrites bridge.py itself; never on the Pi
+    app.include_router(_admin_router)
 
 
 if __name__ == "__main__":

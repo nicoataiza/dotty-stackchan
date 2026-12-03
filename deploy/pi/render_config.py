@@ -126,6 +126,20 @@ def render_voice_env(values: dict[str, str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def render_dashboard_env(values: dict[str, str], previous: dict[str, str]) -> str:
+    """KEY=VALUE lines for the dashboard container: the Hermes API key (memory compress asks Hermes) and a
+    CSRF secret generated once and kept, so form tokens survive a dashboard restart."""
+    key = values.get("API_SERVER_KEY", "")
+    if not key:
+        raise ConfigError("API_SERVER_KEY missing (expected in the Hermes stackchan profile .env)")
+    if not ENV_VALUE_RE.fullmatch(key):
+        raise ConfigError("API_SERVER_KEY contains characters that cannot be written to dashboard.env safely")
+    secret = previous.get("DOTTY_CSRF_SECRET", "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{32,}", secret):
+        secret = secrets.token_urlsafe(32)
+    return f"API_SERVER_KEY={key}\nDOTTY_CSRF_SECRET={secret}\n"
+
+
 def write_private(path: Path, text: str) -> None:
     """Atomic write with mode 600 from the first byte."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -180,6 +194,7 @@ def main(argv=None) -> int:
     ap.add_argument("--template", type=Path, default=HERE / "config.template.yaml")
     ap.add_argument("--out", type=Path, default=HERE / "data" / ".config.yaml")
     ap.add_argument("--voice-env-out", type=Path, default=HERE / "data" / "voice.env")
+    ap.add_argument("--dashboard-env-out", type=Path, default=HERE / "data" / "dashboard.env")
     ap.add_argument("--hermes-env", type=Path,
                     default=Path.home() / ".hermes" / "profiles" / "stackchan" / ".env")
     ap.add_argument("--init-env", action="store_true", help="create .env if missing, then exit")
@@ -192,11 +207,13 @@ def main(argv=None) -> int:
         values = build_values(args.env, args.hermes_env)
         text = render(args.template.read_text(encoding="utf-8"), values)
         voice_env = render_voice_env(values)
+        dashboard_env = render_dashboard_env(values, parse_env_file(args.dashboard_env_out))
     except ConfigError as exc:
         print(f"render_config: {exc}", file=sys.stderr)
         return 2
     write_private(args.out, text)
     write_private(args.voice_env_out, voice_env)
+    write_private(args.dashboard_env_out, dashboard_env)
     if not values.get("DEEPSEEK_API_KEY"):
         print("render_config: DEEPSEEK_API_KEY not found; think_hard will say it cannot reason", file=sys.stderr)
     print(f"rendered {args.out} and {args.voice_env_out} (mode 600), LLM={values['LLM_PROVIDER']}")

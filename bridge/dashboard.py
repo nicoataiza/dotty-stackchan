@@ -20,6 +20,7 @@ import socket
 import threading
 import time
 import requests
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingRes
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.templating import Jinja2Templates
 
+from bridge.pi_profile import PI_PROFILE as _PI_PROFILE
 from bridge.devices import (
     candidate_devices,
     is_probe_device,
@@ -271,14 +273,37 @@ def _read_bridge_version() -> str:
 
 BRIDGE_VERSION = _read_bridge_version()
 
-# Opt-in HTTP Basic auth. If both env vars are set, every /ui route requires
-# them. Unset → no auth (preserves current LAN-only behaviour).
+# HTTP Basic auth. If both env vars are set, every /ui route requires them. Unset -> no auth
+# (preserves the LAN-only behaviour of the original deploy); the Pi profile refuses to start
+# without them (bridge/pi_dashboard.py:require_login).
 _DASHBOARD_USER = os.environ.get("DOTTY_DASHBOARD_USER", "")
 _DASHBOARD_PASS = os.environ.get("DOTTY_DASHBOARD_PASS", "")
 _basic = HTTPBasic(auto_error=False)
 
+# The Pi deploy: a different page (cards that work on stock firmware + Hermes memory) behind the same
+# router. See bridge/pi_dashboard.py. Set by DOTTY_DASHBOARD_PROFILE=pi.
+PI_PROFILE = _PI_PROFILE
+
+# Wrong-password throttle: Basic auth on a LAN port is guessable without one. After AUTH_MAX_FAILURES
+# bad attempts from one address inside AUTH_WINDOW_S that address gets 429 until the oldest ages out.
+AUTH_MAX_FAILURES = 10
+AUTH_WINDOW_S = 300.0
+_auth_failures: dict[str, "deque[float]"] = {}
+
+
+def _auth_blocked_for(client: str, now: float) -> float:
+    """Seconds this client must still wait, 0 when it may try."""
+    recent = _auth_failures.get(client)
+    while recent and now - recent[0] >= AUTH_WINDOW_S:
+        recent.popleft()
+    if not recent:
+        _auth_failures.pop(client, None)
+        return 0.0
+    return AUTH_WINDOW_S - (now - recent[0]) if len(recent) >= AUTH_MAX_FAILURES else 0.0
+
 
 def _verify_dashboard_auth(
+    request: Request,
     credentials: HTTPBasicCredentials | None = Depends(_basic),
 ) -> None:
     if not _DASHBOARD_USER or not _DASHBOARD_PASS:
@@ -289,9 +314,19 @@ def _verify_dashboard_auth(
             detail="Authentication required",
             headers={"WWW-Authenticate": 'Basic realm="dotty"'},
         )
-    user_ok = secrets.compare_digest(credentials.username, _DASHBOARD_USER)
-    pass_ok = secrets.compare_digest(credentials.password, _DASHBOARD_PASS)
+    client = request.client.host if request.client else "?"
+    now = time.monotonic()
+    wait = _auth_blocked_for(client, now)
+    if wait:
+        raise HTTPException(
+            status_code=429, detail="Too many failed logins; try again later",
+            headers={"Retry-After": str(int(wait) + 1)},
+        )
+    # Compare as bytes: compare_digest raises TypeError on a non-ASCII str (a 500 instead of a 401).
+    user_ok = secrets.compare_digest(credentials.username.encode(), _DASHBOARD_USER.encode())
+    pass_ok = secrets.compare_digest(credentials.password.encode(), _DASHBOARD_PASS.encode())
     if not (user_ok and pass_ok):
+        _auth_failures.setdefault(client, deque()).append(now)
         raise HTTPException(
             status_code=401,
             detail="Invalid credentials",
@@ -438,7 +473,7 @@ def _last_turn_ts() -> float | None:
 @router.get("", response_class=HTMLResponse, include_in_schema=False)
 async def dashboard(request: Request) -> Any:
     return templates.TemplateResponse(
-        request, "dashboard.html",
+        request, "dashboard_pi.html" if PI_PROFILE else "dashboard.html",
         {
             "version": BRIDGE_VERSION,
             "csrf_token": getattr(request.state, "csrf_token", ""),
@@ -931,7 +966,7 @@ async def kid_mode_partial(request: Request) -> Any:
         saved = False
     return templates.TemplateResponse(
         request, "kid_mode.html",
-        {"enabled": enabled, "available": getter is not None, "saved": saved},
+        {"enabled": enabled, "available": getter is not None, "saved": saved, "pi": PI_PROFILE},
     )
 
 
@@ -1684,6 +1719,13 @@ async def status_strip(request: Request, placement: str = "header") -> Any:
             sc_status = "ok"
             sc_tip = f"Dotty: active {_humanize_age(age)} ago"
 
+        if PI_PROFILE:
+            # No dotty-behaviour here: the robot is "up" when it holds a WebSocket to the server.
+            connected = await _xiaozhi_connected_devices()
+            sc_status = "ok" if connected else "unknown"
+            sc_tip = (f"Dotty: connected ({len(connected)} device)" if connected
+                      else "Dotty: not connected")
+
         # Perception bus liveness — kept as a warn-only signal because a
         # stale bus genuinely indicates a hung firmware perception path
         # (face/sound events stopped flowing past PERCEPTION_STALE_THRESHOLD_S
@@ -1694,7 +1736,7 @@ async def status_strip(request: Request, placement: str = "header") -> Any:
         # and (when xiaozhi answers) hold a live WS are judged — test
         # probes, the "unknown" fallback id, devices restored from disk and
         # a robot that is simply offline/asleep must not raise the warning.
-        psg = _state.get("perception_state_getter")
+        psg = None if PI_PROFILE else _state.get("perception_state_getter")
         if psg is not None:
             try:
                 pstate = psg() or {}
@@ -1737,6 +1779,9 @@ async def status_strip(request: Request, placement: str = "header") -> Any:
             {"slug": "robot",  "label": "robot",
              "status": sc_status, "title": sc_tip.replace("Dotty:", "robot:")},
         ]
+        if PI_PROFILE:  # the host-detail modals read dotty-behaviour; the Pi page has no modal for them
+            for dot in ctx["dots"]:
+                dot["clickable"] = False
     else:
         cpu_c = _cpu_temp_c()
         mem = _read_memory_mb()

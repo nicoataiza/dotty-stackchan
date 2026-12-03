@@ -141,6 +141,42 @@ mismatched backup, a different partition table, encryption, or a failed read-bac
 
 If the robot cannot reach the Pi it keeps trying the new URL; `--restore` returns it to the original server. If several serial ports are present, pass `--port /dev/ttyACMn`.
 
+## Dashboard (Phase 6): `http://<PI_IP>:8081/ui`
+
+Dotty's FastAPI + HTMX dashboard, run as the `dashboard` compose service in a Pi profile (`DOTTY_DASHBOARD_PROFILE=pi`). It
+shows the Kid Mode switch, robot controls (say, songs, head, LED, take a photo), the last photo, the **Hermes memory manager**,
+a Pi health card, recent voice turns, the tool inventory, and the avatar. Dotty's perception, security, smart-mode, story, dance
+and mood cards are not shown (no `dotty-behaviour` on the Pi), and `/admin/*`, `/api/voice/*` and `/metrics` are not served.
+
+**Login is required.** The container refuses to start unless `DASHBOARD_USER` and `DASHBOARD_PASS` are set (password at least 12
+characters, no placeholder words). The service is in the compose profile `dashboard`, so `docker compose up -d` never starts it
+without them. After 10 wrong attempts in 5 minutes a client address gets HTTP 429. The page is plain HTTP on the LAN: use a
+password you use nowhere else.
+
+Owner steps:
+
+1. Add two lines to `~/stackchan-repo/deploy/pi/.env` (you choose both; do not paste the password anywhere else):
+   `DASHBOARD_USER=<name>` and `DASHBOARD_PASS=<12+ characters>`.
+2. `cd ~/stackchan-repo/deploy/pi && ./install.sh` (or only `docker compose --profile dashboard up -d --build dashboard`).
+3. Open `http://<PI_IP>:8081/ui` and sign in.
+4. Optional avatar: `./install-avatar.sh /path/to/picture.gif` (copied to the gitignored `data/avatar/`; never commit it). Without
+   one the page shows Dotty's icon.
+
+| Piece | How |
+|---|---|
+| Memory manager | Edits `MEMORY.md`, `USER.md`, `PEOPLE.md` in Hermes's `§` format under `flock`, atomic replace, mode 600. Every write carries the content hash it was loaded with; a changed file is refused ("changed since you loaded it") and the card reloads. **Compress** backs the file up, asks Hermes through its API to merge duplicates, and shows a diff (if the file grew the original is put back); **Restore** returns the backup byte for byte. The last 20 backups are kept in `deploy/pi/data/memory-backups` (700/600). PEOPLE is not compressible. The container runs as uid 1000 so Hermes can still read what it writes. |
+| Photo sink | xiaozhi keeps the robot's latest photo in memory (never on disk) and serves `GET /mcp/vision/latest[?since=]` on loopback only: 204 until a newer photo exists, then the image. `hermes-profile/install.sh` puts `DOTTY_VISION_LATEST_URL` in the profile `.env` for Hermes's robot tool. A xiaozhi restart forgets the photo. |
+| Kid Mode | The dashboard switch writes `deploy/pi/data/state/kid-mode`, mounted into both containers; HermesVoiceLLM's reply filter reads it. On the Pi the switch changes the reply filter and denies the camera; it does not push to the robot. |
+| Health card | CPU temperature, fan RPM, RAM and swap are read from `/sys` and `/proc`. Throttle flags come from `pi-health.sh`, a user unit (`stackchan-pi-health`, created by `install.sh`) that writes `vcgencmd get_throttled` to `data/health/throttled` every 10 s; no file or one older than 2 minutes shows `n/a`. |
+| Voice turns | Parsed from the tail of Hermes's `logs/agent.log` (mounted read-only): what was heard, tool count, time. Hermes does not log replies. |
+| Active tool chip | Hook for Phase 7: the page shows a chip while `data/state/active-tool.json` (`{"tool": "...", "ts": <epoch>}`, fresh within 30 s) exists. Nothing writes it yet. |
+
+Hardening: uid 1000, read-only root filesystem, all capabilities dropped, `no-new-privileges`, no docker socket, `/tmp` tmpfs.
+
+Photos: voice `take_photo` and the robot tool `robot_what_do_you_see` both follow the sink contract (decision #29: poll until a photo newer than `since` exists, then ask DeepSeek `deepseek-flash` about the image; the image is never stored or logged).
+
+Hermes admin env: `hermes-profile/install.sh` copies `DOTTY_ADMIN_TOKEN` from `deploy/pi/.env` into the profile `.env` (mode 600, a rotated token is updated on the next run) and sets `DOTTY_ADMIN_URL=http://127.0.0.1:8003`. Restart the gateway afterwards (`systemctl --user restart hermes-gateway-stackchan`) so the MCP servers see it.
+
 ## Reboot behaviour (DW-2.1)
 
 Docker is enabled at boot and the container is `restart: unless-stopped`; the Hermes-generated gateway service (`Restart=always`) is enabled and linger is on, so after a

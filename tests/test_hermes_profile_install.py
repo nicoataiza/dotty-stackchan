@@ -3,6 +3,7 @@ secrets hygiene (DW-1.5) and the install.sh flow against a fake `hermes` CLI."""
 import importlib.util
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -80,6 +81,14 @@ def test_DW_1_5_no_key_values_in_new_files():
              if p.is_file() and "__pycache__" not in p.parts]
     assert files
     assert [str(p) for p in files if pat.search(p.read_text(errors="ignore"))] == []
+
+
+def test_DW_6_photo_sink_url_is_a_loopback_env_default():
+    assert ao.ENV_DEFAULTS["DOTTY_VISION_LATEST_URL"] == "http://127.0.0.1:8003/mcp/vision/latest"
+
+
+def test_admin_url_default_is_the_local_xiaozhi_base_the_tools_expect():
+    assert ao.ENV_DEFAULTS["DOTTY_ADMIN_URL"] == "http://127.0.0.1:8003"  # tools append /xiaozhi/admin/...
 
 
 def test_api_server_binds_loopback_by_default():
@@ -199,7 +208,7 @@ def test_apply_env_generates_key_copies_donor_and_is_stable(tmp_path):
     donor = tmp_path / "donor.env"
     donor.write_text("DEEPSEEK_API_KEY=donor-secret-value\nOTHER_KEY=nope\n")
     added = ao.apply_env(prof, donor)
-    assert added == ["API_SERVER_ENABLED", "API_SERVER_HOST", "API_SERVER_KEY", "API_SERVER_PORT", "DEEPSEEK_API_KEY"]
+    assert added == ["API_SERVER_ENABLED", "API_SERVER_HOST", "API_SERVER_KEY", "API_SERVER_PORT", "DEEPSEEK_API_KEY", "DOTTY_ADMIN_URL", "DOTTY_VISION_LATEST_URL"]
     env = ao.parse_env((prof / ".env").read_text())
     assert len(env["API_SERVER_KEY"]) >= 32 and env["DEEPSEEK_API_KEY"] == "donor-secret-value"
     assert env["CUSTOM"] == "1" and "OTHER_KEY" not in env
@@ -222,7 +231,8 @@ def test_apply_env_tightens_loose_mode(tmp_path):
     prof = tmp_path / "prof"
     prof.mkdir()
     (prof / ".env").write_text("API_SERVER_ENABLED=true\nAPI_SERVER_HOST=127.0.0.1\nAPI_SERVER_PORT=8650\n"
-                               "API_SERVER_KEY=abc\nDEEPSEEK_API_KEY=def\n")
+                               "API_SERVER_KEY=abc\nDEEPSEEK_API_KEY=def\n"
+                               "DOTTY_VISION_LATEST_URL=http://127.0.0.1:8003/mcp/vision/latest\nDOTTY_ADMIN_URL=http://127.0.0.1:8003\n")
     os.chmod(prof / ".env", 0o664)
     assert ao.apply_env(prof, None) == []
     assert mode(prof / ".env") == 0o600
@@ -375,3 +385,92 @@ def test_DW_1_2_verify_sh_fails_on_toolset_mismatch(verify_home):
 def test_DW_1_1_verify_sh_fails_on_wrong_reasoning(verify_home):
     r = run_verify(verify_home, FAKE_REASONING="high")
     assert r.returncode == 1 and "FAIL agent.reasoning_overrides" in r.stdout
+
+
+# ---- admin env (DOTTY_ADMIN_URL / DOTTY_ADMIN_TOKEN) -------------------------------------
+
+TOKEN = "t0ken-" + "x" * 30
+
+
+def _profile(tmp_path, body="API_SERVER_ENABLED=true\nAPI_SERVER_HOST=127.0.0.1\nAPI_SERVER_PORT=8650\n"
+                            "API_SERVER_KEY=abc\nDEEPSEEK_API_KEY=def\nDOTTY_VISION_LATEST_URL=http://127.0.0.1:8003/mcp/vision/latest\n"):
+    prof = tmp_path / "prof"
+    prof.mkdir()
+    (prof / ".env").write_text(body)
+    return prof
+
+
+def _deploy_env(tmp_path, token=TOKEN, name="deploy.env"):
+    path = tmp_path / name
+    path.write_text(f"PI_IP=1.2.3.4\nDOTTY_ADMIN_TOKEN={token}\n")
+    return path
+
+
+def test_admin_env_adds_url_and_copies_token_mode_600_and_prints_no_value(tmp_path, capsys):
+    prof = _profile(tmp_path)
+    os.chmod(prof / ".env", 0o664)
+    added = ao.apply_env(prof, None, _deploy_env(tmp_path))
+    assert added == ["DOTTY_ADMIN_TOKEN", "DOTTY_ADMIN_URL"]
+    env = ao.parse_env((prof / ".env").read_text())
+    assert env["DOTTY_ADMIN_URL"] == "http://127.0.0.1:8003" and env["DOTTY_ADMIN_TOKEN"] == TOKEN
+    assert mode(prof / ".env") == 0o600
+    assert TOKEN not in capsys.readouterr().out + str(added)
+
+
+def test_admin_env_is_idempotent_and_a_rotated_token_replaces_in_place(tmp_path):
+    prof = _profile(tmp_path)
+    src = _deploy_env(tmp_path)
+    ao.apply_env(prof, None, src)
+    before = (prof / ".env").read_bytes()
+    assert ao.apply_env(prof, None, src) == [] and (prof / ".env").read_bytes() == before
+    new = "rotated-" + "y" * 30
+    assert ao.apply_env(prof, None, _deploy_env(tmp_path, new)) == ["DOTTY_ADMIN_TOKEN"]
+    text = (prof / ".env").read_text()
+    assert text.count("DOTTY_ADMIN_TOKEN=") == 1 and new in text and TOKEN not in text
+    assert ao.parse_env(text)["API_SERVER_KEY"] == "abc" and mode(prof / ".env") == 0o600
+
+
+def test_admin_env_keeps_an_owner_chosen_url_and_survives_a_blank_token_line(tmp_path):
+    prof = _profile(tmp_path, "API_SERVER_ENABLED=true\nAPI_SERVER_HOST=127.0.0.1\nAPI_SERVER_PORT=8650\nAPI_SERVER_KEY=abc\n"
+                              "DEEPSEEK_API_KEY=def\nDOTTY_VISION_LATEST_URL=http://127.0.0.1:8003/mcp/vision/latest\n"
+                              "DOTTY_ADMIN_URL=http://127.0.0.1:9999\nDOTTY_ADMIN_TOKEN=\n")
+    assert ao.apply_env(prof, None, _deploy_env(tmp_path)) == ["DOTTY_ADMIN_TOKEN"]
+    env = ao.parse_env((prof / ".env").read_text())
+    assert env["DOTTY_ADMIN_URL"] == "http://127.0.0.1:9999" and env["DOTTY_ADMIN_TOKEN"] == TOKEN
+    assert (prof / ".env").read_text().count("DOTTY_ADMIN_TOKEN=") == 1
+
+
+@pytest.mark.parametrize("body", ["", "DOTTY_ADMIN_TOKEN=short\n", "DOTTY_ADMIN_TOKEN=has space in it 123456789012345\n", "PI_IP=1\n"])
+def test_admin_env_fails_closed_on_missing_or_unusable_token_without_echoing_it(tmp_path, body):
+    prof = _profile(tmp_path)
+    src = tmp_path / "bad.env"
+    src.write_text(body)
+    before = (prof / ".env").read_bytes()
+    with pytest.raises(ao.OverlayError) as e:
+        ao.apply_env(prof, None, src)
+    assert "DOTTY_ADMIN_TOKEN" in str(e.value) and "has space" not in str(e.value) and "=short" not in str(e.value)
+    assert (prof / ".env").read_bytes() == before
+    with pytest.raises(ao.OverlayError):
+        ao.apply_env(prof, None, tmp_path / "does-not-exist.env")
+
+
+def test_main_passes_admin_env_and_install_sh_wires_it_when_the_file_exists(fake_home, tmp_path, monkeypatch):
+    prof = fake_home / ".hermes" / "profiles" / "stackchan"
+    prof.mkdir(parents=True)
+    # install.sh looks for deploy/pi/.env next to hermes-profile/; point it at a temp copy of the layout
+    layout = tmp_path / "repo"
+    (layout / "deploy" / "pi").mkdir(parents=True)
+    shutil.copytree(SRC, layout / "hermes-profile", ignore=shutil.ignore_patterns("__pycache__"))
+    (layout / "deploy" / "pi" / ".env").write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\n")
+    e = {**os.environ, "HOME": str(fake_home), "PATH": f"{fake_home}/.local/bin:{os.environ['PATH']}"}
+    run = lambda: subprocess.run(["bash", str(layout / "hermes-profile" / "install.sh")], env=e, capture_output=True, text=True)
+    r = run()
+    assert r.returncode == 0, r.stderr
+    env_file = prof / ".env"
+    assert ao.parse_env(env_file.read_text())["DOTTY_ADMIN_TOKEN"] == TOKEN and mode(env_file) == 0o600
+    assert TOKEN not in r.stdout + r.stderr and "DOTTY_ADMIN_TOKEN" in r.stdout  # names only
+    (layout / "deploy" / "pi" / ".env").write_text("DOTTY_ADMIN_TOKEN=" + "z" * 30 + "\n")
+    assert run().returncode == 0 and ao.parse_env(env_file.read_text())["DOTTY_ADMIN_TOKEN"] == "z" * 30
+    (layout / "deploy" / "pi" / ".env").unlink()
+    r = run()
+    assert r.returncode == 0 and "OWNER STEP" in r.stderr and ao.parse_env(env_file.read_text())["DOTTY_ADMIN_TOKEN"] == "z" * 30

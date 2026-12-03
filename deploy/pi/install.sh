@@ -35,7 +35,41 @@ systemctl --user is-active --quiet "$UNIT" || systemctl --user enable --now "$UN
 # Hermes memory is bind-mounted into the container; create it as the Pi user so docker does not make it as root.
 mkdir -p -m 700 "${HERMES_MEMORY_DIR:-$HOME/.hermes/profiles/stackchan/memories}"
 
+# Dashboard directories: created as the Pi user (the dashboard runs as uid 1000 and writes state/backups).
+mkdir -p -m 700 data/memory-backups
+mkdir -p data/state data/health data/avatar
+
+# Host helper for the dashboard's health card: `vcgencmd get_throttled` -> data/health/throttled every 10 s.
+UNIT_DIR="$HOME/.config/systemd/user"
+if [[ ! -f "$UNIT_DIR/stackchan-pi-health.service" ]]; then
+  mkdir -p "$UNIT_DIR"
+  cat > "$UNIT_DIR/stackchan-pi-health.service" <<UNITEOF
+[Unit]
+Description=StackChan Pi health helper (writes vcgencmd get_throttled for the dashboard)
+[Service]
+ExecStart=$HERE/pi-health.sh $HERE/data/health
+Restart=always
+[Install]
+WantedBy=default.target
+UNITEOF
+  systemctl --user daemon-reload
+fi
+systemctl --user enable --now stackchan-pi-health.service >/dev/null 2>&1 || echo "health helper not started (needs a user systemd session); the health card shows throttling as n/a" >&2
+
 docker compose up -d --build
+
+# The dashboard needs a login you choose (DASHBOARD_USER / DASHBOARD_PASS in .env); it is not started without one.
+if python3 - <<'PYEOF'
+import sys
+from render_config import parse_env_file
+v = parse_env_file(__import__("pathlib").Path(".env"))
+sys.exit(0 if v.get("DASHBOARD_USER") and len(v.get("DASHBOARD_PASS", "")) >= 12 else 1)
+PYEOF
+then
+  docker compose --profile dashboard up -d --build dashboard
+else
+  echo "OWNER STEP: dashboard not started. Add DASHBOARD_USER and DASHBOARD_PASS (12+ characters) to $HERE/.env, then rerun install.sh" >&2
+fi
 
 linger="$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || echo unknown)"
 if [[ "$linger" != "yes" ]]; then

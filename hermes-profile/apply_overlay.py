@@ -34,7 +34,13 @@ ENV_DEFAULTS = {
     "API_SERVER_ENABLED": "true",
     "API_SERVER_HOST": "127.0.0.1",  # loopback only; consumers use host networking
     "API_SERVER_PORT": "8650",
+    # Phase 6 photo sink (xiaozhi, loopback only): robot_what_do_you_see polls it for the robot's photo.
+    "DOTTY_VISION_LATEST_URL": "http://127.0.0.1:8003/mcp/vision/latest",
+    # xiaozhi's admin base (the tools append /xiaozhi/admin/...); host networking puts it on loopback.
+    "DOTTY_ADMIN_URL": "http://127.0.0.1:8003",
 }
+ADMIN_TOKEN_KEY = "DOTTY_ADMIN_TOKEN"
+_TOKEN_RE = re.compile(r"[\x21-\x7e]{24,}")  # printable, no spaces or newlines (same floor as render_config.py)
 # Provider keys copied from the default profile's .env when the profile lacks them.
 ENV_COPIED = ("DEEPSEEK_API_KEY",)
 
@@ -151,8 +157,20 @@ def parse_env(text: str) -> dict:
     return out
 
 
-def apply_env(profile_dir: Path, default_env: Path | None) -> list[str]:
-    """Ensure required .env names exist. Returns the names that were added (never values)."""
+def read_admin_token(admin_env: Path) -> str:
+    """The admin token from deploy/pi/.env; refuses a missing or unsafe one without echoing it."""
+    token = parse_env(admin_env.read_text(encoding="utf-8")).get(ADMIN_TOKEN_KEY, "").strip() if admin_env.is_file() else ""
+    if not _TOKEN_RE.fullmatch(token):
+        raise OverlayError(f"{ADMIN_TOKEN_KEY} missing or unusable in {admin_env} (24+ printable characters, no spaces)")
+    return token
+
+
+def apply_env(profile_dir: Path, default_env: Path | None, admin_env: Path | None = None) -> list[str]:
+    """Ensure required .env names exist. Returns the names added or changed (never values).
+
+    With ``admin_env`` (deploy/pi/.env) the profile's ``DOTTY_ADMIN_TOKEN`` is kept equal to the one there,
+    so a rotated token reaches the MCP servers on the next install run.
+    """
     env_path = profile_dir / ".env"
     text = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
     have = {k for k, v in parse_env(text).items() if v}
@@ -169,13 +187,24 @@ def apply_env(profile_dir: Path, default_env: Path | None) -> list[str]:
             if not val or "\n" in val:
                 raise OverlayError(f"{key} missing: set it in {env_path} (not found in the default profile .env)")
             add[key] = val
-    if add:
+    changed: set[str] = set()
+    if admin_env is not None:
+        token = read_admin_token(admin_env)
+        current = parse_env(text).get(ADMIN_TOKEN_KEY, "")
+        if current != token:
+            if current:  # rotated: replace the line in place
+                text = "\n".join(f"{ADMIN_TOKEN_KEY}={token}" if ln.strip().startswith(ADMIN_TOKEN_KEY + "=") else ln
+                                 for ln in text.splitlines()) + "\n"
+                changed.add(ADMIN_TOKEN_KEY)
+            else:
+                add[ADMIN_TOKEN_KEY] = token
+    if add or changed:
         # drop empty placeholders for names we are about to define, then append
         kept = [ln for ln in text.splitlines() if not (_ENV_KEY_RE.match(ln.strip()) and ln.strip().split("=", 1)[0] in add)]
         text = "\n".join(kept).rstrip("\n") + "\n" + "".join(f"{k}={v}\n" for k, v in add.items())
         _write_private(env_path, text.lstrip("\n"))
     os.chmod(env_path, 0o600) if env_path.exists() else None
-    return sorted(add)
+    return sorted(set(add) | changed)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -183,6 +212,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--profile-dir", required=True, type=Path)
     ap.add_argument("--src", type=Path, default=here, help="hermes-profile/ directory")
+    ap.add_argument("--admin-env", type=Path, default=None, help="deploy/pi/.env to copy DOTTY_ADMIN_TOKEN from")
     ap.add_argument("--default-env", type=Path, default=None, help="default profile .env to copy provider keys from")
     args = ap.parse_args(argv)
     if not args.profile_dir.is_dir():
@@ -194,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
             "config.yaml": apply_config(args.profile_dir, overlay_file, args.src / "mcp"),
             "SOUL.md": apply_soul(args.profile_dir, args.src / "stackchan" / "SOUL.md", args.src / "soul"),
         }
-        added = apply_env(args.profile_dir, args.default_env)
+        added = apply_env(args.profile_dir, args.default_env, args.admin_env)
         tools = allow_list(load_yaml_mapping(overlay_file))
     except (OverlayError, OSError) as exc:
         print(f"install failed: {exc}", file=sys.stderr)

@@ -22,6 +22,7 @@ AI-drafted (Claude Sonnet 5.5); human review pending.
 """
 from __future__ import annotations
 
+import base64
 import fcntl
 import logging
 import os
@@ -50,6 +51,8 @@ RECALL_FACTS = 5
 THINK_REPLY_MAX = 500
 PHOTO_REPLY_MAX = 300
 PHOTO_MIN_GAP_S = 5.0
+PHOTO_POLL_S = 1.0
+IMAGE_MAX_BYTES = 4 * 1024 * 1024
 SONG_CATALOG_TTL_S = 60.0
 
 ENTRY_DELIMITER = "\n§\n"  # Hermes memory_tool_store.ENTRY_DELIMITER
@@ -117,6 +120,10 @@ TOOLS: dict[str, dict[str, Any]] = {
     },
 }
 
+_VISION_SYSTEM = (  # same wording as hermes-mcp/robot, so both photo tools sound alike
+    "You are the eyes of a small talking robot. Answer the question about the photo in one or two "
+    "short plain sentences that sound natural when spoken aloud. Describe only what is visible."
+)
 _THINK_SYSTEM = "Answer the user's question concisely in 1-2 sentences. Be precise."
 
 # Memory is injected into Hermes's system prompt, and its text comes from speech: refuse
@@ -505,23 +512,76 @@ def _take_photo(args: dict[str, Any], deadline: _Deadline) -> dict[str, Any]:
     if resp.status_code != 200:
         return _fail("I couldn't take a photo.", error=f"http_{resp.status_code}")
     vision = os.environ.get("DOTTY_VISION_LATEST_URL", "").strip()
-    if not vision:
+    key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if not vision or not key:
         return _fail("I took a photo but I can't see it yet.", error="vision_not_configured")
-    try:
-        got = requests.get(vision, params={"since": f"{since:.3f}"}, timeout=deadline.remaining())
-    except requests.Timeout:
-        return _fail("I can't see anything fresh right now.", error="timeout")
-    except requests.RequestException:
-        return _fail("I can't see anything right now.", error="vision_unreachable")
-    if got.status_code != 200:
-        return _fail("I can't see anything fresh right now.", error=f"http_{got.status_code}")
-    try:
-        text = _clean(got.json().get("description"), "description", 10**6, truncate=True)[:PHOTO_REPLY_MAX]
-    except (ValueError, AttributeError, _ToolError):
-        text = ""
+    seen = _fetch_latest_photo(vision, since, deadline)
+    text = seen if isinstance(seen, str) else _describe(seen[0], seen[1], question, key, deadline)
+    text = text[:PHOTO_REPLY_MAX]
     if not text:
         return _fail("I can't see anything fresh right now.", error="empty_description")
     return _ok(text)
+
+
+def _fetch_latest_photo(vision_url: str, since: float, deadline: _Deadline) -> tuple[bytes, str] | str:
+    """Poll the photo sink (decision #29: 204 until a photo newer than ``since`` exists, then the image).
+
+    Returns ``(image_bytes, mime)``, or the description text for a sink that already describes the photo
+    (``{"description": ...}``). Same logic as ``stackchan_robot.tools``: the two packages ship separately.
+    """
+    while True:
+        try:
+            got = requests.get(vision_url, params={"since": f"{since:.3f}"}, timeout=deadline.remaining())
+        except requests.Timeout:
+            raise _ToolError("I can't see anything fresh right now.", error="timeout") from None
+        except requests.RequestException:
+            raise _ToolError("I can't see anything right now.", error="vision_unreachable") from None
+        if got.status_code in (204, 404):
+            time.sleep(min(PHOTO_POLL_S, max(0.0, deadline.end - time.monotonic())))  # still being taken or uploaded
+            continue
+        if got.status_code != 200:
+            raise _ToolError("I can't see anything fresh right now.", error=f"http_{got.status_code}")
+        kind = got.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        if kind in ("image/jpeg", "image/png"):
+            if len(got.content) > IMAGE_MAX_BYTES:
+                raise _ToolError("That photo was too big for me to look at.", error="image_too_large")
+            return got.content, kind
+        try:
+            return _clean(got.json().get("description"), "description", 10**6, truncate=True)
+        except (ValueError, AttributeError, _ToolError):
+            raise _ToolError("I can't see anything fresh right now.", error="bad_photo") from None
+
+
+def _describe(image: bytes, mime: str, question: str, key: str, deadline: _Deadline) -> str:
+    """Ask DeepSeek about the photo. The image lives only in this request, never stored or logged."""
+    base = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
+    data_url = f"data:{mime};base64,{base64.b64encode(image).decode()}"
+    body = {
+        "model": os.environ.get("STACKCHAN_VISION_MODEL", "deepseek-flash"),
+        "messages": [
+            {"role": "system", "content": _VISION_SYSTEM},
+            {"role": "user", "content": [
+                {"type": "text", "text": question},
+                {"type": "image_url", "image_url": {"url": data_url}},
+            ]},
+        ],
+        "max_tokens": 200,
+        "stream": False,
+    }
+    try:
+        resp = requests.post(base + "/chat/completions", json=body, timeout=deadline.remaining(),
+                             headers={"Authorization": f"Bearer {key}"})
+    except requests.Timeout:
+        raise _ToolError("I'm slow today, try again in a moment.", error="timeout") from None
+    except requests.RequestException:
+        raise _ToolError("I couldn't make out the picture.", error="vision_model_unreachable") from None
+    if resp.status_code != 200:
+        log.warning("take_photo: vision provider HTTP %s", resp.status_code)
+        raise _ToolError("I couldn't make out the picture.", error=f"vision_model_http_{resp.status_code}")
+    try:
+        return _clean(resp.json()["choices"][0]["message"]["content"], "answer", 10**6, truncate=True)
+    except (ValueError, KeyError, IndexError, TypeError, _ToolError):
+        return ""
 
 
 # --- public entry point -------------------------------------------------------------------

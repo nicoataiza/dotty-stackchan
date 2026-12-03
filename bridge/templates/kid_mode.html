@@ -5,7 +5,7 @@
     <div class="min-w-0">
       <div class="font-semibold text-sm">Kid Mode</div>
       <div class="text-xs text-base-content/60">
-        {% if enabled %}content sandwich, camera denied, kid persona{% else %}guardrails off{% endif %}
+        {% if enabled %}{% if pi %}blocked-word reply filter on, camera denied{% else %}content sandwich, camera denied, kid persona{% endif %}{% else %}guardrails off{% endif %}
         {% if not saved %}<span class="text-warning" title="No saved policy file yet: the voice path uses its startup default and the camera stays denied. Toggle once to save it.">· default, not saved</span>{% endif %}
       </div>
     </div>

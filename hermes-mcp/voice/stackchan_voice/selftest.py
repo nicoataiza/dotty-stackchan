@@ -41,6 +41,14 @@ class FakeBackend:
         self.songs_raw: Any = None  # replaces the songs JSON body when set
         self.think_raw: bytes | None = None  # replaces the chat JSON body when set
         self.vision_delay = 0.0
+        # The photo sink (decision #29): 204 for the first `sink_204s` polls, then the image bytes.
+        # Set `photo_image = None` to fall back to a sink that answers {"description": ...} itself.
+        self.photo_image: bytes | None = b"\xff\xd8\xff\xe0fake-jpeg\xff\xd9"
+        self.photo_mime = "image/jpeg"
+        self.sink_204s = 1
+        self.sink_polls = 0
+        self.vision_reply = "A tidy desk with a plant."
+        self.vision_status = 200
         self.calls: list[dict[str, Any]] = []
         backend = self
 
@@ -60,7 +68,7 @@ class FakeBackend:
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length) or b"{}") if length else {}
                 path = self.path.split("?")[0]
-                backend.calls.append({"method": method, "path": path, "body": body,
+                backend.calls.append({"method": method, "path": path, "body": body, "query": self.path.partition("?")[2],
                                       "token": self.headers.get("X-Admin-Token"),
                                       "auth": self.headers.get("Authorization")})
                 if backend.delay:
@@ -76,14 +84,26 @@ class FakeBackend:
                     return self._send(backend.photo_status, {"ok": backend.photo_status == 200})
                 if path == "/vision/latest":
                     time.sleep(backend.vision_delay)
+                    backend.sink_polls += 1
+                    if backend.photo_image is not None:
+                        if backend.sink_polls <= backend.sink_204s:
+                            return self._send(204, None, b"")
+                        self.send_response(200)
+                        self.send_header("Content-Type", backend.photo_mime)
+                        self.send_header("Content-Length", str(len(backend.photo_image)))
+                        self.end_headers()
+                        self.wfile.write(backend.photo_image)
+                        return
                     if backend.description is None:
                         return self._send(404, {"error": "no vision result in time"})
                     return self._send(200, {"description": backend.description})
                 if path == "/v1/chat/completions":
                     if self.headers.get("Authorization") != f"Bearer {FAKE_KEY}":
                         return self._send(401, {"error": "bad key"})
-                    reply = {"choices": [{"message": {"content": backend.think_reply}}]}
-                    return self._send(backend.think_status, reply, backend.think_raw)
+                    asks_vision = isinstance(body.get("messages", [{}, {}])[-1].get("content"), list)
+                    reply = {"choices": [{"message": {"content": backend.vision_reply if asks_vision else backend.think_reply}}]}
+                    status = backend.vision_status if asks_vision else backend.think_status
+                    return self._send(status, reply, None if asks_vision else backend.think_raw)
                 self._send(404, {"error": "not found"})
 
             def do_GET(self) -> None:  # noqa: N802
@@ -116,9 +136,12 @@ def fake_environment(backend: FakeBackend, memory_dir: str) -> Iterator[None]:
     os.environ.pop("STACKCHAN_REVIEW_NAMES", None)
     os.environ.pop("STACKCHAN_MEMORY_CHAR_LIMIT", None)
     tools._reset_state()
+    poll = tools.PHOTO_POLL_S
+    tools.PHOTO_POLL_S = 0.05  # the fake sink answers 204 once; do not wait a real second
     try:
         yield
     finally:
+        tools.PHOTO_POLL_S = poll
         for k, v in saved.items():
             if v is None:
                 os.environ.pop(k, None)

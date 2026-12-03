@@ -1,0 +1,19 @@
+<div class="card-body p-3">
+  <div class="text-xs text-base-content/60 mb-2 px-1">Tools</div>
+  <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+    <div data-tools="hermes">
+      <div class="text-xs font-semibold mb-1">Hermes can call ({{ hermes|length }})</div>
+      <ul class="divide-y divide-base-300">
+        {% for t in hermes %}<li class="py-1"><span class="text-sm font-mono">{{ t.name }}</span> <span class="text-xs text-base-content/60">{{ t.about }}</span></li>
+        {% else %}<li class="text-xs text-base-content/50">unavailable</li>{% endfor %}
+      </ul>
+    </div>
+    <div data-tools="device">
+      <div class="text-xs font-semibold mb-1">The robot's own tools, stock firmware ({{ device|length }})</div>
+      <ul class="divide-y divide-base-300">
+        {% for t in device %}<li class="py-1"><span class="text-sm font-mono">{{ t.name }}</span> <span class="text-xs text-base-content/60">{{ t.about }}</span></li>
+        {% else %}<li class="text-xs text-base-content/50">unavailable</li>{% endfor %}
+      </ul>
+    </div>
+  </div>
+</div>

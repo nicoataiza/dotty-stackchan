@@ -26,8 +26,18 @@ if [[ ! -d "$PROFILE_DIR" ]]; then
     --description "StackChan robot voice brain" >/dev/null
 fi
 
+# The Hermes MCP servers reach xiaozhi's admin routes with the token from deploy/pi/.env; copy it into the
+# profile .env (rotations included). Without that file the install still runs and says what to do.
+ADMIN_ENV="$HERE/../deploy/pi/.env"
+ADMIN_ARGS=()
+if [[ -f "$ADMIN_ENV" ]]; then
+  ADMIN_ARGS=(--admin-env "$ADMIN_ENV")
+else
+  echo "OWNER STEP: $ADMIN_ENV not found; run deploy/pi/install.sh first, then rerun this so the robot tools get DOTTY_ADMIN_TOKEN" >&2
+fi
+
 python3 "$HERE/apply_overlay.py" --profile-dir "$PROFILE_DIR" --src "$HERE" \
-  --default-env "$HERMES_HOME/.env"
+  --default-env "$HERMES_HOME/.env" ${ADMIN_ARGS[@]+"${ADMIN_ARGS[@]}"}
 
 chmod 600 "$PROFILE_DIR/.env" "$PROFILE_DIR/config.yaml"
 find "$HERMES_HOME" -name .env -not -path '*/hermes-agent/*' -exec chmod 600 {} +

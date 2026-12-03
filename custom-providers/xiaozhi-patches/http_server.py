@@ -190,12 +190,21 @@ async def _dotty_set_state_then_maybe_end(conn, state: str, end_session: bool) -
         )
 
 
+def _dotty_make_vision_handler(config: dict):
+    """DOTTY-PATCH: the Pi keeps the robot's latest photo in memory (vision_sink.py) instead of
+    running upstream's VLM handler. Opt-in via DOTTY_VISION_SINK so other deploys are unchanged."""
+    if _os_mod.environ.get("DOTTY_VISION_SINK", "").strip().lower() in ("1", "true", "yes"):
+        from core.api.vision_sink import VisionSinkHandler
+        return VisionSinkHandler(config)
+    return VisionHandler(config)
+
+
 class SimpleHttpServer:
     def __init__(self, config: dict):
         self.config = config
         self.logger = setup_logging()
         self.ota_handler = OTAHandler(config)
-        self.vision_handler = VisionHandler(config)
+        self.vision_handler = _dotty_make_vision_handler(config)
 
     # DOTTY-PATCH ------------------------------------------------------------
     async def _dotty_inject_text(self, request: "web.Request") -> "web.Response":
@@ -875,6 +884,10 @@ class SimpleHttpServer:
                         ),
                     ]
                 )
+
+                if hasattr(self.vision_handler, "handle_latest"):
+                    # DOTTY-PATCH: loopback-only read side of the photo sink (see vision_sink.py).
+                    app.add_routes([web.get("/mcp/vision/latest", self.vision_handler.handle_latest)])
 
                 runner = web.AppRunner(app)
                 await runner.setup()

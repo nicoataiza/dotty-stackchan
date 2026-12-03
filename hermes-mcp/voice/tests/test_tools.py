@@ -338,6 +338,123 @@ class TestTakePhoto(Base):
         self.assertEqual(post["token"], "fake-admin-token")
         self.assertTrue(post["body"]["question"])
 
+    def test_photo_follows_the_sink_contract_then_asks_deepseek_flash_about_the_image(self):
+        self.call("take_photo")
+        polls = [c for c in self.backend.calls if c["path"] == "/vision/latest"]
+        self.assertEqual(len(polls), 2)  # 204 first, then the image
+        self.assertTrue(all(c["query"].startswith("since=") for c in polls))
+        ask = next(c for c in self.backend.calls if c["path"] == "/v1/chat/completions")
+        self.assertEqual(ask["auth"], "Bearer fake-deepseek-key")
+        self.assertEqual(ask["body"]["model"], "deepseek-flash")
+        parts = ask["body"]["messages"][1]["content"]
+        self.assertTrue(parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+        self.assertTrue(parts[0]["text"])
+
+    def test_photo_png_goes_to_the_model_and_the_pixels_never_reach_the_logs(self):
+        self.backend.photo_mime = "image/png; charset=binary"
+        self.backend.photo_image = b"\x89PNG\r\n\x1a\nSECRETPIXELS"
+        self.backend.vision_status = 500  # the failure path is the one that logs
+        with self.assertLogs("stackchan_voice", level="WARNING") as logs:
+            self.assertEqual(self.call("take_photo")["data"]["error"], "vision_model_http_500")
+        joined = " ".join(logs.output)
+        self.assertNotIn("SECRETPIXELS", joined)
+        self.assertNotIn("U0VDUkVUUElYRUxT", joined)  # base64 of the pixels
+        ask = next(c for c in self.backend.calls if c["path"] == "/v1/chat/completions")
+        self.assertTrue(ask["body"]["messages"][1]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+    def test_photo_model_reply_that_is_not_json_is_empty_description(self):
+        class R:
+            status_code = 200
+
+            @staticmethod
+            def json():
+                raise ValueError("garbage")
+        real = tools.requests.post
+        tools.requests.post = lambda *a, **k: R()
+        self.addCleanup(setattr, tools.requests, "post", real)
+        self.assertEqual(self.call("take_photo")["data"]["error"], "empty_description")
+
+    def test_fake_backend_unknown_path_and_environment_restore(self):
+        import urllib.error
+        import urllib.request
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(self.backend.url + "/nope")
+        self.assertEqual(e.exception.code, 404)
+        os.environ["STACKCHAN_MEMORY_CHAR_LIMIT"] = "77"
+        from stackchan_voice.selftest import fake_environment as fe
+        with fe(self.backend, self.tmp.name):
+            self.assertNotIn("STACKCHAN_MEMORY_CHAR_LIMIT", os.environ)
+        self.assertEqual(os.environ["STACKCHAN_MEMORY_CHAR_LIMIT"], "77")
+
+    def test_photo_from_a_sink_that_describes_itself_still_works(self):
+        self.backend.photo_image = None
+        self.backend.description = "A sink-made description."
+        r = self.call("take_photo")
+        self.assertEqual(r["say"], "A sink-made description.")
+        self.assertFalse([c for c in self.backend.calls if c["path"] == "/v1/chat/completions"])
+
+    def test_photo_sink_json_without_a_description_is_bad_photo(self):
+        self.backend.photo_image = None
+        self.backend.description = ""
+        os.environ["DOTTY_VISION_LATEST_URL"] = self.backend.url + "/xiaozhi/admin/songs"
+        self.backend.songs_raw = {"x": 1}
+        self.backend.token = "fake-admin-token"
+        # the songs route needs the admin header the sink poll does not send -> 401 handled as http_401
+        self.assertEqual(self.call("take_photo")["data"]["error"], "http_401")
+
+    def test_photo_non_json_non_image_is_bad_photo(self):
+        class R:
+            status_code = 200
+            headers = {"Content-Type": "text/html"}
+            content = b"<html>"
+
+            @staticmethod
+            def json():
+                raise ValueError("not json")
+        real = tools.requests.get
+        tools.requests.get = lambda *a, **k: R()
+        self.addCleanup(setattr, tools.requests, "get", real)
+        self.assertEqual(self.call("take_photo")["data"]["error"], "bad_photo")
+
+    def test_photo_larger_than_4_mib_is_refused_not_sent_to_the_model(self):
+        self.backend.photo_image = b"\xff\xd8" + b"0" * tools.IMAGE_MAX_BYTES
+        self.assertEqual(self.call("take_photo")["data"]["error"], "image_too_large")
+        self.assertFalse([c for c in self.backend.calls if c["path"] == "/v1/chat/completions"])
+        tools._reset_state()
+        self.backend.sink_polls = 0
+        self.backend.photo_image = b"\xff\xd8" + b"0" * (tools.IMAGE_MAX_BYTES - 2)  # exactly at the limit is fine
+        self.assertTrue(self.call("take_photo")["ok"])
+
+    def test_photo_vision_model_failures_are_spoken_not_raised(self):
+        self.backend.vision_status = 500
+        self.assertEqual(self.call("take_photo")["data"]["error"], "vision_model_http_500")
+        tools._reset_state()
+        self.backend.sink_polls = 0
+        self.backend.vision_status = 200
+        os.environ["DEEPSEEK_BASE_URL"] = "http://127.0.0.1:1/v1"
+        self.assertEqual(self.call("take_photo")["data"]["error"], "vision_model_unreachable")
+        tools._reset_state()
+        self.backend.sink_polls = 0
+        os.environ["DEEPSEEK_BASE_URL"] = self.backend.url + "/v1"
+        self.backend.delay = 0.0
+        self.backend.vision_reply = None  # content null -> nothing to say
+        self.assertEqual(self.call("take_photo")["data"]["error"], "empty_description")
+
+    def test_photo_model_timeout(self):
+        orig = self.backend.vision_delay
+        self.backend.delay = 0.0
+        real = tools._fetch_latest_photo
+        tools._fetch_latest_photo = lambda *a, **k: (b"\xff\xd8", "image/jpeg")
+        self.addCleanup(setattr, tools, "_fetch_latest_photo", real)
+        self.backend.vision_delay = orig
+        self.backend.delay = 0.7
+        self.assertEqual(self.call("take_photo", timeout_s=0.9)["data"]["error"], "timeout")
+
+    def test_photo_without_deepseek_key_says_it_cannot_see(self):
+        del os.environ["DEEPSEEK_API_KEY"]
+        r = self.call("take_photo")
+        self.assertEqual(r["data"]["error"], "vision_not_configured")
+
     def test_DW_3_3_rate_limit_second_photo_within_5s(self):
         self.assertTrue(self.call("take_photo")["ok"])
         n = len(self.backend.calls)
@@ -367,8 +484,12 @@ class TestTakePhoto(Base):
         self.assertEqual(self.call("take_photo", timeout_s=0.3)["data"]["error"], "timeout")
         tools._reset_state()
         self.backend.delay = 0
-        self.backend.description = None
-        self.assertEqual(self.call("take_photo")["data"]["error"], "http_404")
+        self.backend.sink_204s = 10**6  # the photo never arrives: 204s until the deadline
+        self.assertEqual(self.call("take_photo", timeout_s=0.5)["data"]["error"], "timeout")
+        tools._reset_state()
+        self.backend.photo_image = None
+        self.backend.description = None  # a sink that answers 404 for "not yet" is polled the same way
+        self.assertEqual(self.call("take_photo", timeout_s=0.5)["data"]["error"], "timeout")
 
     def test_vision_not_configured_unreachable_and_empty(self):
         del os.environ["DOTTY_VISION_LATEST_URL"]
@@ -378,7 +499,7 @@ class TestTakePhoto(Base):
         self.assertEqual(self.call("take_photo")["data"]["error"], "vision_unreachable")
         tools._reset_state()
         os.environ["DOTTY_VISION_LATEST_URL"] = self.backend.url + "/vision/latest"
-        self.backend.description = "  "
+        self.backend.vision_reply = "  "
         self.assertEqual(self.call("take_photo")["data"]["error"], "empty_description")
 
     def test_unconfigured_admin_does_not_burn_rate_limit(self):
@@ -388,7 +509,7 @@ class TestTakePhoto(Base):
         self.assertTrue(self.call("take_photo")["ok"])
 
     def test_description_capped_at_300(self):
-        self.backend.description = "d" * 900
+        self.backend.vision_reply = "d" * 900
         self.assertEqual(len(self.call("take_photo")["say"]), 300)
 
 
