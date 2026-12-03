@@ -65,12 +65,16 @@ class AdminAuthMiddlewareTests(unittest.TestCase):
 
     def setUp(self):
         self._prev = os.environ.get("DOTTY_ADMIN_TOKEN")
+        self._prev_req = os.environ.pop("DOTTY_ADMIN_AUTH_REQUIRED", None)
 
     def tearDown(self):
         if self._prev is None:
             os.environ.pop("DOTTY_ADMIN_TOKEN", None)
         else:
             os.environ["DOTTY_ADMIN_TOKEN"] = self._prev
+        os.environ.pop("DOTTY_ADMIN_AUTH_REQUIRED", None)
+        if self._prev_req is not None:
+            os.environ["DOTTY_ADMIN_AUTH_REQUIRED"] = self._prev_req
 
     # ── token unset → enforcement off (backward compatible) ──────────────────
 
@@ -78,9 +82,33 @@ class AdminAuthMiddlewareTests(unittest.TestCase):
         os.environ.pop("DOTTY_ADMIN_TOKEN", None)
         self.assertIs(_run(_Req("/xiaozhi/admin/say")), _SENTINEL)
 
-    def test_blank_token_passes_admin_route(self):
-        os.environ["DOTTY_ADMIN_TOKEN"] = "   "
+    def test_empty_token_without_required_flag_stays_permissive(self):
+        # Legacy / non-Pi deploys: compose passes DOTTY_ADMIN_TOKEN= (empty) when no token is provisioned.
+        os.environ["DOTTY_ADMIN_TOKEN"] = ""
+        os.environ.pop("DOTTY_ADMIN_AUTH_REQUIRED", None)
         self.assertIs(_run(_Req("/xiaozhi/admin/say")), _SENTINEL)
+
+    def test_whitespace_only_token_fails_closed_503(self):
+        # Behaviour change: a whitespace-only secret used to strip to empty and open every admin route.
+        for blank in ("   ", "\n", "\t "):
+            os.environ["DOTTY_ADMIN_TOKEN"] = blank
+            self.assertEqual(_run(_Req("/xiaozhi/admin/say")).status, 503)
+            self.assertEqual(_run(_Req("/xiaozhi/admin/say", token_header="")).status, 503)
+
+    def test_required_flag_fails_closed_for_unset_and_empty_token(self):
+        os.environ["DOTTY_ADMIN_AUTH_REQUIRED"] = "1"
+        os.environ.pop("DOTTY_ADMIN_TOKEN", None)
+        self.assertEqual(_run(_Req("/xiaozhi/admin/say")).status, 503)
+        os.environ["DOTTY_ADMIN_TOKEN"] = ""
+        self.assertEqual(_run(_Req("/xiaozhi/admin/say", token_header="x")).status, 503)
+
+    def test_required_flag_does_not_gate_non_admin_paths_or_a_valid_token(self):
+        os.environ["DOTTY_ADMIN_AUTH_REQUIRED"] = "true"
+        os.environ["DOTTY_ADMIN_TOKEN"] = "   "
+        self.assertIs(_run(_Req("/xiaozhi/ota/")), _SENTINEL)
+        os.environ["DOTTY_ADMIN_TOKEN"] = "s3cret"
+        self.assertIs(_run(_Req("/xiaozhi/admin/say", token_header="s3cret")), _SENTINEL)
+        self.assertEqual(_run(_Req("/xiaozhi/admin/say")).status, 401)
 
     # ── token set → enforced on admin routes ─────────────────────────────────
 

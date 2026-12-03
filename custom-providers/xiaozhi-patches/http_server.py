@@ -112,7 +112,7 @@ async def _wait_for_turn_end(conn) -> bool:
 # take-photo, play-asset, say all fire with no auth). Gate it behind a shared
 # secret: when DOTTY_ADMIN_TOKEN is set, every /xiaozhi/admin/* request must
 # carry a matching X-Admin-Token header (401 otherwise). When the env var is
-# UNSET, enforcement is off so this stays backward-compatible with deployments
+# UNSET (or exactly empty) and DOTTY_ADMIN_AUTH_REQUIRED is off, enforcement is off so this stays backward-compatible with deployments
 # that haven't provisioned a token yet — turn it on by setting the same secret
 # here AND in every caller (bridge, dotty-behaviour, dotty-pi-ext). OTA / WS /
 # vision paths are never gated (device-facing / separately authed).
@@ -123,7 +123,15 @@ _ADMIN_PREFIX = "/xiaozhi/admin/"
 
 @web.middleware
 async def _dotty_admin_auth_middleware(request, handler):
-    token = _os_mod.environ.get("DOTTY_ADMIN_TOKEN", "").strip()
+    raw_token = _os_mod.environ.get("DOTTY_ADMIN_TOKEN")
+    token = (raw_token or "").strip()
+    if request.path.startswith(_ADMIN_PREFIX) and not token:
+        # Fail closed on a misconfigured secret: a whitespace-only value (set, but strips to empty) or any
+        # empty value when DOTTY_ADMIN_AUTH_REQUIRED is on (the Pi deploy sets it). A completely unset or
+        # exactly-empty token without that flag stays the documented legacy "permissive" mode.
+        required = _os_mod.environ.get("DOTTY_ADMIN_AUTH_REQUIRED", "").strip().lower() in ("1", "true", "yes")
+        if required or raw_token not in (None, ""):
+            return web.json_response({"error": "admin auth misconfigured"}, status=503)
     if token and request.path.startswith(_ADMIN_PREFIX):
         provided = request.headers.get("X-Admin-Token", "").strip()
         # Compare on bytes: compare_digest raises TypeError on a non-ASCII str,

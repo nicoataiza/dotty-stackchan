@@ -77,3 +77,6 @@ package-lock.json
 
 # Local UAT evidence can contain private webcam video and room audio.
 /uat-sessions/
+
+# Pi deploy: rendered config holds the Hermes API key
+deploy/pi/data/

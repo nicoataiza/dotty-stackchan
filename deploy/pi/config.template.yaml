@@ -1,0 +1,66 @@
+# Pi overlay for xiaozhi-esp32-server (rendered to deploy/pi/data/.config.yaml by render_config.py).
+# ${NAME} placeholders are filled from deploy/pi/.env (and API_SERVER_KEY from the Hermes profile
+# .env); the rendered file holds a secret, so it is mode 600 and gitignored.
+# AI-drafted (Claude Sonnet 5.5); human review pending.
+server:
+  ip: 0.0.0.0
+  port: 8000
+  http_port: 8003
+  websocket: ws://${PI_IP}:8000/xiaozhi/v1/
+  vision_explain: http://${PI_IP}:8003/mcp/vision/explain
+  timezone_offset: ${TZ_OFFSET}
+
+log:
+  log_level: INFO   # INFO keeps the device's MCP tools/list reply in `docker logs` (capture_tools.py)
+
+delete_audio: true
+
+selected_module:
+  VAD: SileroVAD
+  ASR: SenseVoiceOnnx
+  LLM: OpenAICompat      # Phase 5 swaps this for HermesVoiceLLM
+  TTS: LocalPiper
+  Memory: nomem
+  Intent: nointent
+
+# Persona and memory live in the Hermes `stackchan` profile (SOUL.md); this prompt only
+# frames the spoken channel. The per-turn suffix from openai_compat adds the face-emoji rule.
+prompt: |
+  You are the voice of a small desktop robot. Your reply is spoken aloud: plain sentences, no markdown.
+
+VAD:
+  SileroVAD:
+    type: silero
+    threshold: 0.5
+    threshold_low: 0.3
+    model_dir: models/snakers4_silero-vad
+    min_silence_duration_ms: 600
+    min_speech_duration_ms: 250
+
+ASR:
+  SenseVoiceOnnx:
+    type: sensevoice_onnx
+    model_dir: models/SenseVoiceSmall-onnx
+    output_dir: tmp/
+    language: en
+    num_threads: 2
+    use_itn: true
+
+TTS:
+  LocalPiper:
+    type: piper_local
+    voice: en_GB-cori-medium
+    model_path: /opt/xiaozhi-esp32-server/models/piper/en_GB-cori-medium.onnx
+    config_path: /opt/xiaozhi-esp32-server/models/piper/en_GB-cori-medium.onnx.json
+    output_dir: tmp/
+
+LLM:
+  OpenAICompat:
+    type: openai_compat
+    # Hermes `stackchan` gateway; the container shares the host network namespace.
+    url: http://127.0.0.1:8650/v1
+    api_key: ${API_SERVER_KEY}
+    model: hermes-agent
+    max_tokens: 256
+    temperature: 0.7
+    timeout: 60

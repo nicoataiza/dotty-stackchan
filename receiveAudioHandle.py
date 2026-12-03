@@ -15,9 +15,29 @@ from core.handle.sendAudioHandle import send_stt_message, SentenceType
 # DOTTY-PATCH: DeviceCommand seam — monotonic MCP request ids + the envelope
 # + per-conn serialized sends, shared with the admin routes in http_server.py
 # (mounted at core/utils/device_command.py).
-from core.utils.device_command import call_tool as _mcp_call_tool
+from core.utils.device_command import call_tool as _raw_mcp_call_tool
 
 TAG = __name__
+
+
+def _advertised_tools(conn):
+    """Original names of the tools the device listed in its MCP tools/list, or None while unknown
+    (no MCP client on the connection, or the list has not arrived yet)."""
+    client = getattr(conn, "mcp_client", None)
+    mapping = getattr(client, "name_mapping", None)
+    if not isinstance(mapping, dict) or not mapping:
+        return None
+    return set(mapping.values()) | set(mapping)
+
+
+async def _mcp_call_tool(conn, tool, arguments=None, *args, **kwargs):
+    """Call a device MCP tool only if the device advertised it. Stock M5 firmware lacks the Dotty-fork
+    tools (set_toggle, set_state, set_led_multi, ...); calling them only produces "Unknown tool" errors,
+    so they are skipped silently (returns None). Unknown tool list -> call as before."""
+    names = _advertised_tools(conn)
+    if names is not None and tool not in names:
+        return None
+    return await _raw_mcp_call_tool(conn, tool, arguments, *args, **kwargs)
 
 VISION_BRIDGE_URL = os.environ.get("VISION_BRIDGE_URL", "")
 MIN_UTTERANCE_CHARS = int(os.environ.get("MIN_UTTERANCE_CHARS", "2"))
@@ -408,7 +428,12 @@ async def _sync_toggles_once(conn: "ConnectionHandler") -> None:
     is dashboard-only by design."""
     if getattr(conn, "_dotty_toggles_synced", False):
         return
+    names = _advertised_tools(conn)
+    if getattr(conn, "mcp_client", None) is not None and names is None:
+        return                      # tools/list not received yet: retry on the next turn
     conn._dotty_toggles_synced = True
+    if names is not None and "self.robot.set_toggle" not in names:
+        return                      # stock firmware: no toggle pips to paint; stay silent
     kid_on = _read_kid_mode_state()
     smart_on = _read_smart_mode_state()
     await _send_set_toggle(conn, "kid_mode", kid_on)

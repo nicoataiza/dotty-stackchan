@@ -1,0 +1,52 @@
+# Pi voice server: Dotty's xiaozhi-esp32-server on arm64, host networking so it reaches the
+# Hermes gateway on 127.0.0.1:8650. Run from this directory: `docker compose up -d --build`.
+# Ports (0.0.0.0, LAN): 8000 WebSocket, 8003 OTA + /xiaozhi/admin/* (X-Admin-Token required).
+# AI-drafted (Claude Sonnet 5.5); human review pending.
+name: stackchan-pi
+services:
+  xiaozhi:
+    build:
+      context: ../..
+      dockerfile: deploy/pi/Dockerfile
+    image: stackchan-xiaozhi-pi:local
+    container_name: xiaozhi-esp32-server
+    restart: unless-stopped
+    network_mode: host
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - TZ=${TZ:-UTC}
+      # Fail closed: compose refuses to start without a token (the check does not catch a
+      # whitespace-only value; the server and render_config.py do).
+      - DOTTY_ADMIN_TOKEN=${DOTTY_ADMIN_TOKEN:?set DOTTY_ADMIN_TOKEN in deploy/pi/.env}
+      # The patched server also fails closed (503) on an empty/whitespace token when this is set.
+      - DOTTY_ADMIN_AUTH_REQUIRED=1
+      - DOTTY_KID_MODE=${DOTTY_KID_MODE:-false}
+      - PERSONA=default
+    healthcheck:
+      # OTA GET answers 200 once the HTTP server is up.
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8003/xiaozhi/ota/', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+    volumes:
+      - ./data/.config.yaml:/opt/xiaozhi-esp32-server/data/.config.yaml:ro
+      - ${MODELS_DIR:?set MODELS_DIR}/sv:/opt/xiaozhi-esp32-server/models/SenseVoiceSmall-onnx:ro
+      - ${MODELS_DIR}/piper:/opt/xiaozhi-esp32-server/models/piper:ro
+      # providers
+      - ../../custom-providers/openai_compat:/opt/xiaozhi-esp32-server/core/providers/llm/openai_compat:ro
+      - ../../custom-providers/piper_local/piper_local.py:/opt/xiaozhi-esp32-server/core/providers/tts/piper_local.py:ro
+      - ../../custom-providers/piper_local/clause_chunker.py:/opt/xiaozhi-esp32-server/core/providers/tts/piper_clause_chunker.py:ro
+      - ../../custom-providers/asr/sensevoice_onnx.py:/opt/xiaozhi-esp32-server/core/providers/asr/sensevoice_onnx.py:ro
+      - ../../custom-providers/textUtils.py:/opt/xiaozhi-esp32-server/core/utils/textUtils.py:ro
+      # Dotty patches (admin routes, device command seam, connection registry, OTA)
+      - ../../receiveAudioHandle.py:/opt/xiaozhi-esp32-server/core/handle/receiveAudioHandle.py:ro
+      - ../../dances.py:/opt/xiaozhi-esp32-server/core/handle/dances.py:ro
+      - ../../custom-providers/xiaozhi-patches/device_command.py:/opt/xiaozhi-esp32-server/core/utils/device_command.py:ro
+      - ../../custom-providers/xiaozhi-patches/portal_bridge.py:/opt/xiaozhi-esp32-server/core/portal_bridge.py:ro
+      - ../../custom-providers/xiaozhi-patches/websocket_server.py:/opt/xiaozhi-esp32-server/core/websocket_server.py:ro
+      - ../../custom-providers/xiaozhi-patches/http_server.py:/opt/xiaozhi-esp32-server/core/http_server.py:ro
+      - ../../custom-providers/xiaozhi-patches/textMessageHandlerRegistry.py:/opt/xiaozhi-esp32-server/core/handle/textMessageHandlerRegistry.py:ro
+      - ../../custom-providers/xiaozhi-patches/ota_handler.py:/opt/xiaozhi-esp32-server/core/api/ota_handler.py:ro
+      - ../../songs:/opt/xiaozhi-esp32-server/config/assets/songs:ro

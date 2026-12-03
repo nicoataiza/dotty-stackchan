@@ -1,4 +1,5 @@
 import json
+import math
 import time
 import base64
 import hashlib
@@ -10,11 +11,13 @@ from typing import Dict, List, Tuple
 from urllib.parse import urlparse
 from aiohttp import web
 
+from config.logger import setup_logging
 from core.auth import AuthManager
 from core.utils.util import get_local_ip
 from core.api.base_handler import BaseHandler
 
 TAG = __name__
+logger = setup_logging()
 
 
 def _download_host(config: dict, fallback: str) -> str:
@@ -25,6 +28,22 @@ def _download_host(config: dict, fallback: str) -> str:
         if hostname:
             return hostname
     return fallback
+
+
+def _timezone_offset_minutes(server_config: dict) -> int:
+    """OTA `server_time.timezone_offset` is an integer number of MINUTES. The config value is hours
+    (upstream default 8). A string such as "+10" (a templating artefact) used to be multiplied as a
+    string and produced "+10+10+10..."; parse it (fractions such as 5.5 or "+10.5" are valid), and fall
+    back to the default with a warning on non-numeric input."""
+    raw = server_config.get("timezone_offset", 8)
+    try:
+        hours = float(str(raw).strip())
+        if not math.isfinite(hours):
+            raise ValueError(raw)
+    except (TypeError, ValueError):
+        logger.bind(tag=TAG).warning(f"invalid server.timezone_offset {raw!r}; using 8 hours")
+        hours = 8
+    return int(round(hours * 60))
 
 
 def _safe_basename(filename: str) -> str:
@@ -243,7 +262,7 @@ class OTAHandler(BaseHandler):
             return_json = {
                 "server_time": {
                     "timestamp": int(round(time.time() * 1000)),
-                    "timezone_offset": server_config.get("timezone_offset", 8) * 60,
+                    "timezone_offset": _timezone_offset_minutes(server_config),
                 },
                 "firmware": {
                     "version": device_version,

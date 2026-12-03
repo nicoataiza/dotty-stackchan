@@ -10,6 +10,7 @@ from scipy import signal
 from config.logger import setup_logging
 from core.providers.tts.base import TTSProviderBase
 from core.providers.tts.dto.dto import ContentType, InterfaceType, SentenceType
+from core.providers.tts.piper_clause_chunker import next_segment_end
 from core.utils import opus_encoder_utils, textUtils
 from core.utils.tts import MarkdownCleaner
 
@@ -87,6 +88,7 @@ class TTSProvider(TTSProviderBase):
                     self.tts_stop_request = False
                     self.processed_chars = 0
                     self.tts_text_buff = []
+                    self.is_first_sentence = True  # base class resets this; this override did not
                     self.before_stop_play_files.clear()
                 elif ContentType.TEXT == message.content_type:
                     self.tts_text_buff.append(message.content_detail)
@@ -110,6 +112,21 @@ class TTSProvider(TTSProviderBase):
                 logger.bind(tag=TAG).error(
                     f"Piper TTS text thread error: {e}\n{traceback.format_exc()}"
                 )
+
+    def _get_segment_text(self):
+        """Next chunk to synthesise: the first clause of a reply, then sentence by sentence.
+
+        Replaces the base class chooser (see clause_chunker.py for the rules)."""
+        current_text = "".join(self.tts_text_buff)[self.processed_chars :]
+        end = next_segment_end(current_text, self.is_first_sentence)
+        if end:
+            self.processed_chars += end
+            self.is_first_sentence = False
+            return textUtils.get_string_no_punctuation_or_emoji(current_text[:end])
+        if self.tts_stop_request and current_text:
+            self.is_first_sentence = True
+            return current_text
+        return None
 
     def _process_remaining_text_stream(self, is_last=False):
         full_text = "".join(self.tts_text_buff)
