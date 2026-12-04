@@ -207,10 +207,61 @@ static void TestPollCadenceAndBackoff() {
     CHECK(t.NextPollDelayMs(0) == kPollIdleMs);
 }
 
+static bool Split(const char* r, std::string* body) {
+    const char* b = nullptr; size_t n = 0;
+    const std::string raw(r);
+    if (!SplitHttpReply(raw.data(), raw.size(), &b, &n)) return false;
+    *body = std::string(b, n);
+    return true;
+}
+
+static void TestBootSettle() {
+    CHECK(!BootSettled(0, true) && !BootSettled(kBootSettleMs - 1, true));       // never during boot / audio init
+    CHECK(BootSettled(kBootSettleMs, true) && BootSettled(10 * kBootSettleMs, true));
+    CHECK(!BootSettled(10 * kBootSettleMs, false));                               // and never mid-conversation
+    CHECK(kBootSettleMs >= 20000);                                                // well past the ~10 s AFE / codec init
+}
+
+static void TestSplitAndRequest() {
+    std::string h, p; int port = 0;
+    CHECK(SplitHttpUrl("http://192.0.2.10:8003/xiaozhi/apps/focus-timer", &h, &port, &p));
+    CHECK(h == "192.0.2.10" && port == 8003 && p == "/xiaozhi/apps/focus-timer");
+    CHECK(SplitHttpUrl("http://pi.local/x", &h, &port, &p) && h == "pi.local" && port == 80 && p == "/x");
+    CHECK(SplitHttpUrl("http://pi.local", &h, &port, &p) && p == "/");
+    CHECK(!SplitHttpUrl("https://pi.local/x", &h, &port, &p) && !SplitHttpUrl("http://", &h, &port, &p));
+    CHECK(!SplitHttpUrl("http://pi:0/x", &h, &port, &p) && !SplitHttpUrl("http://pi:99999/x", &h, &port, &p));
+    CHECK(!SplitHttpUrl("http://:80/x", &h, &port, &p));
+    const std::string r = BuildRequest("pi.local", 8003, "/a", "AA:BB");
+    CHECK(r == "GET /a HTTP/1.0\r\nHost: pi.local:8003\r\nAccept: application/json\r\nConnection: close\r\nDevice-Id: AA:BB\r\n\r\n");
+    CHECK(BuildRequest("pi.local", 80, "/a", "").find("Host: pi.local\r\n") != std::string::npos);
+    CHECK(BuildRequest("pi.local", 80, "/a", "").find("Device-Id") == std::string::npos);
+}
+
+static void TestSplitHttpReply() {
+    std::string b;
+    CHECK(Split("HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}", &b) && b == "{}");
+    CHECK(Split("HTTP/1.1 200 OK\r\ncontent-length: 2\r\nContent-Type: application/json\r\n\r\n{}", &b) && b == "{}");
+    CHECK(Split("HTTP/1.0 200 OK\r\nServer: x\r\n\r\n{\"a\":1}", &b) && b == "{\"a\":1}");     // no length: EOF ends it
+    CHECK(Split("HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n", &b) && b.empty());
+    CHECK(!Split("HTTP/1.0 200 OK\r\nContent-Length: 10\r\n\r\n{}", &b));                     // truncated
+    CHECK(!Split("HTTP/1.0 200 OK\r\nContent-Length: 1\r\n\r\n{}", &b));                      // trailing junk
+    CHECK(!Split("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n", &b));
+    CHECK(!Split("HTTP/1.0 404 Not Found\r\nContent-Length: 2\r\n\r\n{}", &b));
+    CHECK(!Split("HTTP/1.0 500 x\r\n\r\n", &b) && !Split("HTTP/1.0 2000 x\r\n\r\n", &b));
+    CHECK(!Split("HTTP/1.0 200 OK\r\nContent-Length: 2\r\n{}", &b));                          // no blank line
+    CHECK(!Split("", &b) && !Split("HTTP/1.0 200", &b) && !Split("garbage garbage garbage", &b));
+    CHECK(!Split("HTTP/1.0 200 OK\r\nContent-Length: -5\r\n\r\n{}", &b));
+    const std::string json = "{\"state\":\"running\",\"remaining_s\":90,\"duration_s\":100,\"id\":3}";
+    Snapshot s;
+    CHECK(Split(("HTTP/1.0 200 OK\r\nContent-Length: " + std::to_string(json.size()) + "\r\n\r\n" + json).c_str(), &b));
+    CHECK(Parse(b, &s) && s.state == State::kRunning && s.remaining_s == 90);
+}
+
 int main() {
     TestBaseFromOtaUrl(); TestParse(); TestFormat(); TestCountdownAndAlertOnce(); TestAlertFromFinishedSnapshot();
     TestRebootDoesNotRepeat(); TestStopAndReplace(); TestAlertDismissAndReplacement(); TestIdentityGuards();
     TestClearWhenNoServer(); TestPollCadenceAndBackoff();
+    TestBootSettle(); TestSplitAndRequest(); TestSplitHttpReply();
     std::printf("%d checks, %d failed\n", g_run, g_fail);
     return g_fail ? 1 : 0;
 }

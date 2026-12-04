@@ -1,9 +1,9 @@
 diff --git a/main/boards/m5stack/core-s3/hg_timer_logic.h b/main/boards/m5stack/core-s3/hg_timer_logic.h
 new file mode 100644
-index 0000000..bec9a39
+index 0000000..c1398cf
 --- /dev/null
 +++ b/main/boards/m5stack/core-s3/hg_timer_logic.h
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,376 @@
 +// Focus-timer overlay, pure logic (no ESP-IDF, no LVGL): the URL she polls, the reply parser, the clock text,
 +// and the Tracker that decides what to show and when to alert. Host-tested (deploy/robot/nous-girl-build/host-tests).
 +// AI-drafted (Claude Sonnet 5.5); human review pending.
@@ -75,6 +75,64 @@ index 0000000..bec9a39
 +}
 +
 +inline std::string FocusUrl(const std::string& base) { return base + "/xiaozhi/apps/focus-timer"; }
++
++// Boot settle: the overlay does nothing (no poll, no LVGL object, no NVS, no chime) until the robot has been up this
++// long AND is idle. Activation, the AFE / wake-word init and the codec bring-up all finish in the first ~10 s; the
++// first build of this overlay ran during them and crashed (docs/nous-girl-firmware.md section 10).
++constexpr int64_t kBootSettleMs = 30000;
++inline bool BootSettled(int64_t uptime_ms, bool idle) { return idle && uptime_ms >= kBootSettleMs; }
++
++// "http://host[:port]/path" (already vetted by BaseFromOtaUrl) -> host, port, path. false for anything else.
++inline bool SplitHttpUrl(const std::string& url, std::string* host, int* port, std::string* path) {
++    static const char kScheme[] = "http://";
++    const size_t n = sizeof(kScheme) - 1;
++    if (url.size() <= n || url.compare(0, n, kScheme) != 0) return false;
++    size_t slash = url.find('/', n);
++    if (slash == std::string::npos) slash = url.size();
++    const std::string auth = url.substr(n, slash - n);
++    const size_t colon = auth.find(':');
++    *host = auth.substr(0, colon);
++    *port = 80;
++    if (colon != std::string::npos) {
++        const long p = std::strtol(auth.c_str() + colon + 1, nullptr, 10);
++        if (p < 1 || p > 65535) return false;
++        *port = static_cast<int>(p);
++    }
++    *path = slash < url.size() ? url.substr(slash) : "/";
++    return !host->empty();
++}
++
++// The request she sends on a plain socket. HTTP/1.0 + Connection: close: the Pi answers with a Content-Length body
++// (never chunked) and closes, so "read until EOF" is the whole protocol.
++inline std::string BuildRequest(const std::string& host, int port, const std::string& path, const std::string& device_id) {
++    std::string r = "GET " + path + " HTTP/1.0\r\nHost: " + host;
++    if (port != 80) r += ":" + std::to_string(port);
++    r += "\r\nAccept: application/json\r\nConnection: close\r\n";
++    if (!device_id.empty()) r += "Device-Id: " + device_id + "\r\n";
++    return r + "\r\n";
++}
++
++// A raw HTTP/1.x reply (status line, headers, body) -> the body, only for a 200 whose body is complete.
++inline bool SplitHttpReply(const char* raw, size_t n, const char** body, size_t* body_len) {
++    if (n < 13 || std::memcmp(raw, "HTTP/", 5) != 0 || std::memcmp(raw + 8, " 200", 4) != 0 ||
++        (raw[12] != ' ' && raw[12] != '\r')) return false;
++    size_t end = 0;
++    for (size_t i = 0; i + 3 < n && i < 1024; ++i) {
++        if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n') { end = i + 4; break; }
++    }
++    if (end == 0) return false;
++    std::string lower;
++    for (size_t i = 0; i < end; ++i) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(raw[i])));
++    if (lower.find("transfer-encoding") != std::string::npos) return false;   // we asked for 1.0; never decode chunks
++    const size_t cl = lower.find("\r\ncontent-length:");
++    if (cl != std::string::npos) {
++        const long want = std::strtol(lower.c_str() + cl + 17, nullptr, 10);
++        if (want < 0 || static_cast<size_t>(want) != n - end) return false;   // truncated (or trailing junk)
++    }
++    *body = raw + end;
++    *body_len = n - end;
++    return true;
++}
 +
 +namespace detail {
 +
@@ -322,44 +380,12 @@ index 0000000..bec9a39
 +};
 +
 +}  // namespace hg_timer
-diff --git a/main/boards/m5stack/core-s3/hg_timer_overlay.h b/main/boards/m5stack/core-s3/hg_timer_overlay.h
-new file mode 100644
-index 0000000..e46a2a2
---- /dev/null
-+++ b/main/boards/m5stack/core-s3/hg_timer_overlay.h
-@@ -0,0 +1,26 @@
-+// Focus-timer overlay: a countdown badge over her face while the Pi's focus timer runs, and a local alert
-+// (chime, "Time's up", LED pulse) when it ends. Polls GET <Pi>/xiaozhi/apps/focus-timer over plain HTTP.
-+// The decisions live in hg_timer_logic.h (host-tested); this file is the ESP-IDF / LVGL glue.
-+// AI-drafted (Claude Sonnet 5.5); human review pending.
-+#pragma once
-+
-+#include <functional>
-+
-+class Display;
-+
-+namespace hg_timer {
-+
-+struct Hooks {
-+    std::function<void(bool on)> led_alert;   // pulse her LEDs (on) / give them back to the state colours (off)
-+};
-+
-+// Start the low-priority poll task. Call once after the display exists. Shows nothing until a plain-http
-+// server URL is saved (the stock https cloud default is never polled).
-+void Start(Display* display, Hooks hooks);
-+
-+// True while "Time's up" is on screen.
-+bool AlertShown();
-+// A tap: hide the alert now (and stop its chimes / LED). Safe from any task; no-op when none is shown.
-+void DismissAlert();
-+
-+}  // namespace hg_timer
 diff --git a/main/boards/m5stack/core-s3/hg_timer_overlay.cc b/main/boards/m5stack/core-s3/hg_timer_overlay.cc
 new file mode 100644
-index 0000000..7f8d7f9
+index 0000000..ed2bae7
 --- /dev/null
 +++ b/main/boards/m5stack/core-s3/hg_timer_overlay.cc
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,290 @@
 +// Focus-timer overlay (see hg_timer_overlay.h). One low-priority task does everything once a second:
 +//   * about every 5 s (every 1 s in the last 10 s of a countdown, backing off while the Pi is silent) one short
 +//     plain-HTTP GET, only while she is idle, so it never competes with a conversation or the wake word;
@@ -381,9 +407,15 @@ index 0000000..7f8d7f9
 +#include <string>
 +#include <utility>
 +
++#include <errno.h>
++#include <fcntl.h>
++#include <netdb.h>
++#include <sys/select.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
 +#include "application.h"
 +#include "assets/lang_config.h"
-+#include "board.h"
 +#include "display/display.h"
 +#include "settings.h"
 +#include "system_info.h"
@@ -405,6 +437,8 @@ index 0000000..7f8d7f9
 +lv_obj_t* g_badge_bar = nullptr;
 +lv_obj_t* g_alert = nullptr;
 +lv_obj_t* g_alert_sub = nullptr;
++
++constexpr int kIoTimeoutMs = 2500;
 +
 +int64_t NowMs() { return esp_timer_get_time() / 1000; }
 +
@@ -466,19 +500,21 @@ index 0000000..7f8d7f9
 +    const bool settings = hg_settings::IsOpen();
 +    if (f.view == View::kRunning && !settings) {
 +        if (g_alert) { lv_obj_delete(g_alert); g_alert = g_alert_sub = nullptr; }
-+        if (!g_badge) MakeBadge();
++        if (!g_badge) {   // created once; later frames touch only the label and the bar (the small badge area)
++            MakeBadge();
++            lv_obj_move_foreground(g_badge);
++        }
 +        char text[16];
 +        FormatClock(f.remaining_s, text, sizeof(text));
 +        if (std::string(lv_label_get_text(g_badge_text)) != text) lv_label_set_text(g_badge_text, text);
 +        lv_bar_set_value(g_badge_bar, PercentLeft(f.remaining_s, f.duration_s), LV_ANIM_OFF);
-+        lv_obj_move_foreground(g_badge);
 +    } else if (f.view == View::kAlert && !settings) {
 +        if (g_badge) { lv_obj_delete(g_badge); g_badge = g_badge_text = g_badge_bar = nullptr; }
 +        if (!g_alert) {
 +            MakeAlert();
 +            lv_label_set_text(g_alert_sub, f.label.empty() ? "Your focus timer is done" : f.label.c_str());
++            lv_obj_move_foreground(g_alert);
 +        }
-+        lv_obj_move_foreground(g_alert);
 +    } else {
 +        DeleteAll();
 +    }
@@ -492,27 +528,56 @@ index 0000000..7f8d7f9
 +    return true;
 +}
 +
-+// One short GET. true and *snap filled on a good answer.
++// One short GET on a plain lwIP socket, in this task: no helper task, no callbacks, nothing that outlives the call.
++// (The first build used the ml307 HttpClient, whose receive task can still be running a callback into the client when
++// the caller destroys it: a use-after-free that crash-looped the robot. See docs/nous-girl-firmware.md section 10.)
++// true and *snap filled on a good answer.
 +bool Poll(const std::string& url, Snapshot* snap) {
-+    auto network = Board::GetInstance().GetNetwork();
-+    if (!network) return false;
-+    auto http = network->CreateHttp(3);
-+    http->SetTimeout(2500);
-+    http->SetKeepAlive(false);
-+    http->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
-+    http->SetHeader("Accept", "application/json");
-+    if (!http->Open("GET", url)) return false;
-+    auto status = http->GetStatusCode();
-+    if (!status || *status != 200) { http->Close(); return false; }
-+    std::string body;
-+    char buf[256];
-+    while (body.size() <= kMaxBody) {
-+        auto n = http->Read(buf, sizeof(buf));
-+        if (!n || *n <= 0) break;
-+        body.append(buf, static_cast<size_t>(*n));
-+    }
-+    http->Close();
-+    return ParseSnapshot(body.data(), body.size(), snap);
++    std::string host, path;
++    int port = 0;
++    if (!SplitHttpUrl(url, &host, &port, &path)) return false;
++    struct addrinfo hints = {};
++    hints.ai_family = AF_INET;
++    hints.ai_socktype = SOCK_STREAM;
++    struct addrinfo* res = nullptr;
++    if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0 || res == nullptr) return false;
++    const int fd = socket(res->ai_family, res->ai_socktype, 0);
++    if (fd < 0) { freeaddrinfo(res); return false; }
++    bool ok = false;
++    std::string raw;
++    do {
++        struct timeval tv = {kIoTimeoutMs / 1000, (kIoTimeoutMs % 1000) * 1000};
++        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++        // connect with a bound: non-blocking connect, then wait for writable
++        const int fl = fcntl(fd, F_GETFL, 0);
++        fcntl(fd, F_SETFL, fl | O_NONBLOCK);
++        if (connect(fd, res->ai_addr, res->ai_addrlen) != 0 && errno != EINPROGRESS) break;
++        fd_set wset;
++        FD_ZERO(&wset);
++        FD_SET(fd, &wset);
++        if (select(fd + 1, nullptr, &wset, nullptr, &tv) <= 0) break;
++        int err = 0;
++        socklen_t el = sizeof(err);
++        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) != 0 || err != 0) break;
++        fcntl(fd, F_SETFL, fl);
++        const std::string req = BuildRequest(host, port, path, SystemInfo::GetMacAddress());
++        if (send(fd, req.data(), req.size(), 0) != static_cast<int>(req.size())) break;
++        char buf[512];
++        const int64_t deadline = NowMs() + 2 * kIoTimeoutMs;
++        while (raw.size() <= kMaxBody + 1024 && NowMs() < deadline) {
++            const int n = recv(fd, buf, sizeof(buf), 0);
++            if (n < 0) break;           // timeout or error: a partial reply is never used
++            if (n == 0) { ok = true; break; }   // the Pi closed: that is the end of the reply
++            raw.append(buf, static_cast<size_t>(n));
++        }
++    } while (false);
++    close(fd);
++    freeaddrinfo(res);
++    const char* body = nullptr;
++    size_t body_len = 0;
++    return ok && SplitHttpReply(raw.data(), raw.size(), &body, &body_len) && body_len <= kMaxBody &&
++           ParseSnapshot(body, body_len, snap);
 +}
 +
 +void Chime() {
@@ -524,6 +589,14 @@ index 0000000..7f8d7f9
 +}
 +
 +void Task(void*) {
++    // Boot settle: touch nothing (network, NVS, LVGL, audio) until activation, the AFE / wake-word init and the codec
++    // bring-up are long done and she is idle. From then on a conversation only pauses the polling, never the guard.
++    // (Uptime first, so Application::GetInstance() is not even touched while the board is still being constructed.)
++    while (NowMs() < kBootSettleMs ||
++           !BootSettled(NowMs(), Application::GetInstance().GetDeviceState() == kDeviceStateIdle))
++        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
++    ESP_LOGI(TAG, "boot settled, overlay running (stack high water %u bytes free)",
++             (unsigned)uxTaskGetStackHighWaterMark(nullptr));
 +    Tracker tracker;
 +    {
 +        Settings hg("hg", false);
@@ -594,12 +667,46 @@ index 0000000..7f8d7f9
 +    if (g_task != nullptr) return;
 +    g_display = display;
 +    g_hooks = std::move(hooks);
-+    // Lowest app priority, internal-RAM stack (the task reads NVS and does network I/O).
++    // Lowest app priority. The stack must be internal RAM: the task reads/writes NVS, and a flash operation disables the
++    // cache, which makes a PSRAM stack unreachable. The HTTP client and its 4 KB receive task are gone, which is the real saving.
 +    if (xTaskCreate(Task, "hg_timer", 6144, nullptr, 1, &g_task) != pdPASS) {
 +        ESP_LOGE(TAG, "could not start the timer task");
 +        g_task = nullptr;
 +    }
 +}
++
++}  // namespace hg_timer
+diff --git a/main/boards/m5stack/core-s3/hg_timer_overlay.h b/main/boards/m5stack/core-s3/hg_timer_overlay.h
+new file mode 100644
+index 0000000..22df57f
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_timer_overlay.h
+@@ -0,0 +1,27 @@
++// Focus-timer overlay: a countdown badge over her face while the Pi's focus timer runs, and a local alert
++// (chime, "Time's up", LED pulse) when it ends. Polls GET <Pi>/xiaozhi/apps/focus-timer over plain HTTP (a plain lwIP socket in the overlay task).
++// The decisions live in hg_timer_logic.h (host-tested); this file is the ESP-IDF / LVGL glue.
++// AI-drafted (Claude Sonnet 5.5); human review pending.
++#pragma once
++
++#include <functional>
++
++class Display;
++
++namespace hg_timer {
++
++struct Hooks {
++    std::function<void(bool on)> led_alert;   // pulse her LEDs (on) / give them back to the state colours (off)
++};
++
++// Create the low-priority poll task. Call once after the display exists. The task idles (no network, NVS, LVGL or
++// audio) until the robot has been up kBootSettleMs and is idle, so it can never run during boot or audio init. Shows nothing until a plain-http
++// server URL is saved (the stock https cloud default is never polled).
++void Start(Display* display, Hooks hooks);
++
++// True while "Time's up" is on screen.
++bool AlertShown();
++// A tap: hide the alert now (and stop its chimes / LED). Safe from any task; no-op when none is shown.
++void DismissAlert();
 +
 +}  // namespace hg_timer
 diff --git a/main/boards/m5stack/core-s3/m5stack_core_s3.cc b/main/boards/m5stack/core-s3/m5stack_core_s3.cc

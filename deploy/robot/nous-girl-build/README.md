@@ -57,9 +57,11 @@ To check the spelling before a build: `pip install g2p_en pandas numpy`, then `p
 
 `focus-timer-overlay.patch` (also `patch -p1` from the tree root, applied by `build.sh` after the wake-word patch; the two touch different files) adds three files under `main/boards/m5stack/core-s3/` and wires them into `m5stack_core_s3.cc`:
 
-* `hg_timer_logic.h`: pure C++ (no ESP-IDF, no LVGL): derives the Pi URL from the saved `wifi.ota_url` (plain `http://host[:port]` only), parses the Pi's reply, formats the clock, and the `Tracker` that decides what to show and when to alert (exactly once per timer, keyed on the timer's `id`, never for one that ended over 2 minutes ago). Host-tested.
-* `hg_timer_overlay.h/.cc`: a priority-1 task that polls `GET <Pi>/xiaozhi/apps/focus-timer` (about every 5 s while idle, backing off on errors), draws the badge and the "Time's up" card on LVGL's top layer, plays the existing `success` chime, and keeps the last alerted id in NVS.
+* `hg_timer_logic.h`: pure C++ (no ESP-IDF, no LVGL): derives the Pi URL from the saved `wifi.ota_url` (plain `http://host[:port]` only), builds the request and splits the reply, parses the Pi's reply, formats the clock, and the `Tracker` that decides what to show and when to alert (exactly once per timer, keyed on the timer's `id`, never for one that ended over 2 minutes ago). Host-tested.
+* `hg_timer_overlay.h/.cc`: a priority-1 task that stays idle for the first 30 s after boot, then polls `GET <Pi>/xiaozhi/apps/focus-timer` on a plain socket (about every 5 s while idle, backing off on errors), draws the badge and the "Time's up" card on LVGL's top layer, plays the existing `success` chime, and keeps the last alerted id in NVS.
 * `m5stack_core_s3.cc`: starts the task (with the LED hook), and a tap dismisses the alert.
+
+**History: `jenny-timer-run1` crash-looped on the robot** (use-after-free in the ml307 `HttpClient` the first version polled with: its receive task outlived the client); it was rolled back to `jenny-run1`. This patch is the fixed version, built as `jenny-timer-run2` (plain socket, 30 s boot settle). Root cause and evidence: `docs/nous-girl-firmware.md` section 10. Not yet verified on the robot.
 
 No sound, picture or model is added, so the assets image does not change and `flash_firmware.py --update` writes the app only. Design, limits and the owner's check list: `docs/nous-girl-firmware.md` section 10. Run the host test alone: extract the header (`tests/test_focus_timer_firmware_patch.py` does it from the patch) and `g++ -std=c++17 -fsanitize=address,undefined -I <dir> host-tests/test_hg_timer.cc`.
 
