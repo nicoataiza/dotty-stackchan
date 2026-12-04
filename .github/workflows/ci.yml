@@ -83,11 +83,12 @@ jobs:
             'requests>=2.31,<3' \
             'httpx>=0.27,<1' \
             'icalendar>=6,<8' \
-            'recurring-ical-events>=3,<4'
+            'recurring-ical-events>=3,<4' \
+            'anki>=25,<27'
       - name: Run bridge + provider + hermes-mcp unit tests
         run: |
           pytest tests/ custom-providers/pi_voice/tests/ custom-providers/hermes_voice/tests/ \
-            hermes-mcp/voice/tests/ hermes-mcp/robot/tests/ hermes-mcp/calendar/tests/ -v --tb=short \
+            hermes-mcp/voice/tests/ hermes-mcp/robot/tests/ hermes-mcp/calendar/tests/ hermes-mcp/anki/tests/ -v --tb=short \
             --cov --cov-report=
       - name: Run dotty-behaviour unit tests + combined coverage gate
         # Separate pytest process on purpose: dotty-behaviour/conftest.py puts

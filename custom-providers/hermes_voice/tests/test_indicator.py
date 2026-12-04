@@ -315,7 +315,9 @@ def test_calendar_tool_triggers_the_filler(tmp_path):
     assert run(make(client, tmp_path)[0], "what is on my calendar")[0] == hv.FILLER_SAY
 
 
-@pytest.mark.parametrize("tool", ["mcp__voice__memory_lookup", "memory", "tool_describe", "tool_search", "mcp__robot__robot_look"])
+@pytest.mark.parametrize("tool", ["mcp__voice__memory_lookup", "memory", "tool_describe", "tool_search", "mcp__robot__robot_look",
+                                  "mcp__anki__anki_start", "mcp__anki__anki_check", "mcp__anki__anki_grade",
+                                  "mcp__anki__anki_regrade_last", "mcp__anki__anki_skip", "mcp__anki__anki_stop"])
 def test_fast_tools_have_no_filler(tmp_path, tool):
     client = FakeClient([ToolProgress(tool, "running"), Text("\U0001F60A ok")])
     assert run(make(client, tmp_path)[0], "do the thing please") == ["\U0001F60A ok"]

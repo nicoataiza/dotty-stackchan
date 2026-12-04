@@ -8,9 +8,10 @@ Called by ``install.sh`` on the Pi. Managed pieces:
 * Optional tools (Phase 7) are offered only while their secret is in the profile ``.env``:
   the built-in ``web`` toolset needs one search-provider key (``OPTIONAL_TOOLSETS``) or the explicit
   ``STACKCHAN_WEB_KEYLESS=1`` opt-in (Hermes's keyless free tier), and an MCP
-  file may list ``stackchan_requires_env`` names (calendar: the ICS URLs). Without them the
+  file may list ``stackchan_requires_env`` names (calendar: the ICS URLs; anki: the sync key written by
+  ``deploy/pi/anki-login.sh``). Without them the
   toolset is not in the allow-list, the MCP server is removed from ``config.yaml`` and the
-  matching SOUL block (``soul/web.md``, ``soul/calendar.md``) is left out, so a rerun after the
+  matching SOUL block (``soul/web.md``, ``soul/calendar.md``, ``soul/anki.md``) is left out, so a rerun after the
   owner adds or removes a key is all it takes.
 * ``SOUL.md``      = ``stackchan/SOUL.md`` followed by one marked block per
   ``soul/<name>.md`` (sorted by name).
@@ -63,7 +64,7 @@ OPTIONAL_TOOLSETS = {
 KEYLESS_OPT_IN = "STACKCHAN_WEB_KEYLESS"
 MCP_REQUIRES_KEY = "stackchan_requires_env"  # marker inside mcp/<name>.yaml; never written to Hermes's config
 # soul/<name>.md blocks that describe an optional feature: included only while the feature is on.
-OPTIONAL_SOUL = ("web", "calendar")
+OPTIONAL_SOUL = ("web", "calendar", "anki")
 _TOKEN_RE = re.compile(r"[\x21-\x7e]{24,}")  # printable, no spaces or newlines (same floor as render_config.py)
 # Provider keys copied from the default profile's .env when the profile lacks them.
 ENV_COPIED = ("DEEPSEEK_API_KEY",)

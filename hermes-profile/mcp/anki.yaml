@@ -1,0 +1,34 @@
+# stackchan-anki: Anki flashcard review by voice (hermes-mcp/anki): anki_decks, anki_start, anki_check, anki_grade,
+# anki_regrade_last, anki_skip, anki_status, anki_stop. Merged into mcp_servers.anki by hermes-profile/install.sh,
+# but ONLY while the profile .env has a non-empty STACKCHAN_ANKI_HKEY (see stackchan_requires_env), which
+# deploy/pi/anki-login.sh writes after the owner logs in to AnkiWeb (the sync key only, never the password).
+# Without it the server is removed from config.yaml and the model is never offered Anki. install.sh strips that
+# marker key. ${VAR} values come from the profile's .env (mode 600). Repo location on the Pi: ~/stackchan-repo.
+# Python is pinned to 3.13 (the Pi's system Python): the anki wheel is abi3 for aarch64 and about 60 MB resident.
+stackchan_requires_env:
+  - STACKCHAN_ANKI_HKEY
+command: uv
+args:
+  - run
+  - --no-project
+  - --quiet
+  - --python
+  - "3.13"
+  - --with
+  - mcp>=1.2,<2
+  - --with
+  - anki>=25,<27
+  - python
+  - ${userHome}/stackchan-repo/hermes-mcp/anki/stackchan_anki/server.py
+env:
+  # The sync key (a secret, never logged or spoken). Not the AnkiWeb password, which is never stored.
+  STACKCHAN_ANKI_HKEY: ${STACKCHAN_ANKI_HKEY}
+  # Set in the profile .env only for a local test server; empty means AnkiWeb.
+  STACKCHAN_ANKI_ENDPOINT: ${STACKCHAN_ANKI_ENDPOINT}
+connect_timeout: 120
+# anki_start may sync first (a few seconds on a first download of a big collection).
+timeout: 60
+# Only the Anki tools: no generated resource/prompt utility tools (saves prompt tokens).
+tools:
+  resources: false
+  prompts: false

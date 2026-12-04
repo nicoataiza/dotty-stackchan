@@ -1,0 +1,412 @@
+"""The review session: one local collection, one card at a time, graded with Anki's own scheduler.
+
+``Reviewer`` is the only owner of the open collection. Every public method is serialised behind one
+process-wide mutex (Hermes may call tools concurrently) and returns ``{"ok", "say", ...}``; ``say`` is
+speakable, extra keys (``compare``, ``left``, ...) are for the model.
+
+Flow: ``start`` (syncs first when the last sync is over 5 minutes old) -> ``check(answer)`` (reveals the back
+and returns a comparison aid; the model judges) -> ``grade(ease)`` (records it with the real scheduler and
+returns the next front) ... ``stop`` (syncs, summarises). ``regrade_last`` replaces the last grade with
+Anki's undo, never doubling it. ``skip`` buries the card until tomorrow (Anki's own skip).
+
+Syncs: before the first use, when the last one is over 5 minutes old at ``start``, every 10 graded cards or
+5 minutes during a session (done just before a grade is recorded, so the previous card's undo is not needed
+any more), and at ``stop``. A failed sync never stops the review; the reviews stay local until the next one.
+Sync rules (download-only full syncs) live in ``syncer``. The collection closes after 30 idle minutes.
+AI-drafted (Claude Sonnet 5.5); human review pending.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+import time
+from functools import wraps
+from typing import Any, Callable
+
+from . import syncer
+from .cardtext import CardText, render_card
+from .compare import compare, normalize
+from .config import Config
+from .store import CollectionBusy, CollectionLock, open_collection, read_state, write_state
+
+log = logging.getLogger("stackchan_anki")
+
+EASES = {"again": 1, "hard": 2, "good": 3, "easy": 4}
+SYNC_STALE_S = 300
+SYNC_EVERY_CARDS = 10
+SYNC_EVERY_S = 300
+SYNC_RETRY_S = 120   # after a failed sync, wait this long before trying again
+IDLE_CLOSE_S = 1800
+MUTEX_WAIT_S = 30
+IO_TIMEOUT_S = 30
+MAX_DECKS_SPOKEN = 8
+
+
+class Busy(Exception):
+    """Another tool call (or process) holds the collection."""
+
+
+def _serial(fn: Callable) -> Callable:
+    @wraps(fn)
+    def inner(self: "Reviewer", *args: Any, **kw: Any) -> dict:
+        if not self._mutex.acquire(timeout=MUTEX_WAIT_S):
+            raise Busy("Anki is busy with another request.")
+        try:
+            self._expire_if_idle()
+            try:
+                return fn(self, *args, **kw)
+            finally:
+                self._touch()
+        finally:
+            self._mutex.release()
+    return inner
+
+
+def _n(count: int, noun: str = "card") -> str:
+    return f"{count} {noun}{'' if count == 1 else 's'}"
+
+
+def make_auth(cfg: Config) -> Any:
+    from anki.sync import SyncAuth
+
+    return SyncAuth(hkey=cfg.hkey, endpoint=cfg.endpoint or None, io_timeout_secs=IO_TIMEOUT_S)
+
+
+class Reviewer:
+    def __init__(self, cfg: Config, *, clock: Callable[[], float] = time.time,
+                 auth_factory: Callable[[Config], Any] = make_auth,
+                 opener: Callable[[Config, CollectionLock], Any] = open_collection) -> None:
+        self.cfg, self._clock, self._auth_factory, self._opener = cfg, clock, auth_factory, opener
+        self._mutex = threading.Lock()
+        self._flock = CollectionLock(cfg.lock_path)
+        self._col: Any = None
+        self._auth: Any = None
+        self._reaper: threading.Timer | None = None
+        self._state = read_state(cfg)
+        self._last_active = clock()
+        self._retry_at = 0.0
+        self._reset_session()
+
+    # -- session state -----------------------------------------------------------------------
+    def _reset_session(self) -> None:
+        self.active = False
+        self._deck_id = 0
+        self._deck_name = ""
+        self._card: Any = None
+        self._text: CardText | None = None
+        self._checked = False
+        self._attempt: dict = {}
+        self._skipped = 0
+        self._results: list[tuple[int, int]] = []   # (card id, ease) for each graded card, last grade wins
+        self._since_sync = 0
+        self._last_graded: tuple[int, int] | None = None
+        self._last_attempt: dict = {}
+        self._answer_step = -1   # Anki's undo step right after our last answer: regrade only while it is still the last
+
+    @property
+    def _last_sync(self) -> float:
+        return float(self._state.get("last_sync", 0) or 0)
+
+    # -- opening, idling ---------------------------------------------------------------------
+    def _open(self) -> Any:
+        if self._col is None:
+            try:
+                self._col = self._opener(self.cfg, self._flock)
+            except CollectionBusy as exc:
+                raise Busy("Anki is open in another program on the Pi.") from exc
+        return self._col
+
+    def _close(self) -> None:
+        if self._col is not None:
+            try:
+                self._col.close()
+            finally:
+                self._col = None
+                self._flock.release()
+
+    def _touch(self) -> None:
+        self._last_active = self._clock()
+        if self._reaper:
+            self._reaper.cancel()
+        self._reaper = None
+        if self._col is not None:
+            self._reaper = threading.Timer(IDLE_CLOSE_S + 1, self._reap)
+            self._reaper.daemon = True
+            self._reaper.start()
+
+    def _expire_if_idle(self) -> None:
+        if self._col is not None and self._clock() - self._last_active > IDLE_CLOSE_S:
+            self._finish_quietly()
+
+    def _finish_quietly(self) -> None:
+        """Sync what was reviewed, then release the collection (idle expiry)."""
+        try:
+            if self._results or self._since_sync:
+                self._sync()
+        except syncer.SyncRefused:
+            log.warning("idle sync skipped")
+        finally:
+            self._close()
+            self._reset_session()
+
+    def _reap(self) -> None:
+        if self._mutex.acquire(blocking=False):
+            try:
+                if self._col is not None and self._clock() - self._last_active > IDLE_CLOSE_S:
+                    self._finish_quietly()
+            finally:
+                self._mutex.release()
+
+    # -- sync --------------------------------------------------------------------------------
+    def _sync(self) -> str:
+        """Sync now. Returns "synced" or "downloaded"; raises ``syncer.SyncRefused`` (speakable)."""
+        col = self._open()
+        if self._auth is None:
+            self._auth = self._auth_factory(self.cfg)
+            learned = self._state.get("endpoint")
+            if learned and not self.cfg.endpoint:
+                self._auth.endpoint = learned
+        result, endpoint = syncer.sync(col, self._auth, backup_dir=self.cfg.backup_dir)
+        self._state["last_sync"] = self._clock()
+        if endpoint and not self.cfg.endpoint:
+            self._state["endpoint"] = endpoint
+        write_state(self.cfg, self._state)
+        self._since_sync = 0
+        if result == "downloaded":
+            self._reset_session()  # the cards we held are gone: the place in the queue is lost
+        return result
+
+    def _try_sync(self) -> str:
+        """Sync; return "" on success or a sentence saying it did not (the review carries on)."""
+        if self._clock() < self._retry_at:
+            return ""
+        try:
+            return "I refreshed my copy from AnkiWeb." if self._sync() == "downloaded" else ""
+        except syncer.SyncRefused as exc:
+            self._retry_at = self._clock() + SYNC_RETRY_S
+            return f"{exc} I'll carry on with what's on the Pi."
+
+    @_serial
+    def sync_now(self) -> dict:
+        """Sync immediately (the login script's first sync). Download-only for full syncs, like every sync."""
+        try:
+            result = self._sync()
+        except syncer.SyncRefused as exc:
+            return {"ok": False, "say": str(exc)}
+        return {"ok": True, "result": result, "say": "Synced."}
+
+    # -- decks -------------------------------------------------------------------------------
+    def _deck_rows(self) -> list[dict]:
+        col, rows = self._open(), []
+
+        def walk(node: Any, prefix: str) -> None:
+            for child in node.children:
+                name = f"{prefix}{child.name}"
+                due = child.new_count + child.learn_count + child.review_count
+                rows.append({"id": child.deck_id, "name": name, "due": due, "new": child.new_count,
+                             "learning": child.learn_count, "review": child.review_count})
+                walk(child, name + "::")
+
+        walk(col.sched.deck_due_tree(), "")
+        return rows
+
+    def _find_deck(self, wanted: str, rows: list[dict]) -> tuple[dict | None, str]:
+        """Match a spoken deck name (case-insensitive, then unique substring, ignoring ``::`` parents)."""
+        want = normalize(wanted)
+        if not want:
+            return None, ""
+        for test in (lambda r: normalize(r["name"]) == want,
+                     lambda r: normalize(r["name"].rsplit("::", 1)[-1]) == want,
+                     lambda r: want in normalize(r["name"])):
+            hits = [r for r in rows if test(r)]
+            if len(hits) == 1:
+                return hits[0], ""
+            if hits:
+                return None, "Which one: " + ", ".join(r["name"].replace("::", " then ") for r in hits[:5]) + "?"
+        return None, f"I couldn't find a deck called {wanted}."
+
+    @_serial
+    def decks(self) -> dict:
+        note = "" if self._last_sync else self._try_sync()
+        rows = [r for r in self._deck_rows() if r["name"] != "Default" or r["due"]]
+        due = [r for r in rows if r["due"]]
+        if not due:
+            say = "Nothing is due in any deck." if rows else "There are no decks yet."
+        else:
+            shown = [f"{r['name'].replace('::', ' then ')} has {r['due']}" for r in due[:MAX_DECKS_SPOKEN]]
+            more = len(due) - len(shown)
+            say = "; ".join(shown) + (f"; and {_n(more, 'more deck')} with cards due" if more > 0 else "") + "."
+        return {"ok": True, "say": f"{note} {say}".strip(), "decks": rows}
+
+    # -- the review --------------------------------------------------------------------------
+    def _queue(self) -> Any:
+        return self._open().sched.get_queued_cards(fetch_limit=1)
+
+    def _left(self, queued: Any) -> int:
+        return queued.new_count + queued.learning_count + queued.review_count
+
+    def _next_card(self) -> tuple[Any, int]:
+        """Load the next due card (``None`` when finished) and the count still due."""
+        col, queued = self._open(), self._queue()
+        self._card, self._text, self._checked, self._attempt = None, None, False, {}
+        if queued.cards:
+            self._card = col.get_card(queued.cards[0].card.id)
+            self._card.start_timer()
+            self._text = render_card(self._card)
+        return self._card, self._left(queued)
+
+    def _present(self, lead: str = "") -> dict:
+        card, left = self._next_card()
+        if card is None:
+            return {"ok": True, "done": True, "left": left, "say": f"{lead} {self._finished_line()}".strip()}
+        text = self._text
+        say = f"{lead} {text.front}".strip()
+        return {"ok": True, "done": False, "left": left, "say": say, "type_in": text.type_in,
+                "cloze": bool(text.cloze)}
+
+    def _finished_line(self) -> str:
+        skipped = f" {_n(self._skipped)} skipped until tomorrow." if self._skipped else ""
+        return f"That's everything due in {self._deck_name}.{skipped}"
+
+    def _tally(self) -> tuple[int, int, int]:
+        missed = sum(e == 1 for _, e in self._results)
+        return len(self._results), len(self._results) - missed, missed
+
+    @_serial
+    def start(self, deck: str | None = None) -> dict:
+        if not self.cfg.enabled:
+            return {"ok": False, "say": "Anki is not set up yet. The owner needs to run the Anki login script."}
+        if self.active and not deck:
+            return self._present("Carrying on.")
+        stale = self._clock() - self._last_sync > SYNC_STALE_S
+        note = self._try_sync() if stale else ""
+        rows = self._deck_rows()
+        chosen = None
+        if deck:
+            chosen, problem = self._find_deck(deck, rows)
+            if chosen is None:
+                return {"ok": False, "say": f"{note} {problem}".strip()}
+        else:
+            chosen = max(rows, key=lambda r: r["due"], default=None)
+        if chosen is None or not chosen["due"]:
+            where = f"in {chosen['name']}" if deck and chosen else "in any deck"
+            return {"ok": True, "done": True, "say": f"{note} Nothing is due {where}.".strip()}
+        self._open().decks.select(chosen["id"])
+        keep = self._results if self.active else []
+        self._reset_session()
+        self._results, self.active = keep, True
+        self._deck_id, self._deck_name = chosen["id"], chosen["name"]
+        self._since_sync = 0
+        out = self._present(f"{note} {_n(chosen['due'])} due in {chosen['name'].replace('::', ' then ')}.".strip())
+        return out
+
+    @_serial
+    def check(self, user_answer: str = "") -> dict:
+        if self._card is None:
+            return {"ok": False, "say": "There's no card showing. Say start to begin a review."}
+        text = self._text
+        facts = compare(str(user_answer or ""), text.answers)
+        self._checked, self._attempt = True, {"hint": facts["hint"], "similarity": facts["similarity"]}
+        return {"ok": True, "say": text.back, "compare": facts, "cloze": list(text.cloze),
+                "type_in": text.type_in}
+
+    def _record(self, card_id: int, ease: str, via: str, attempt: dict | None = None) -> None:
+        """Append one grade decision to the session log: ids and numbers only, never card text."""
+        entry = {"ts": round(self._clock()), "card": card_id, "ease": ease, "via": via,
+                 **(self._attempt if attempt is None else attempt)}
+        try:
+            fd = os.open(self.cfg.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry) + "\n")
+        except OSError as exc:  # logging must never break a review
+            log.warning("session log not written (%s)", type(exc).__name__)
+
+    def shutdown(self) -> None:
+        """Release the collection now (server exit, tests); unsynced reviews stay local for the next sync."""
+        with self._mutex:
+            if self._reaper:
+                self._reaper.cancel()
+            self._close()
+
+    def _due_for_sync(self) -> bool:
+        return self._since_sync >= SYNC_EVERY_CARDS or self._clock() - self._last_sync >= SYNC_EVERY_S
+
+    @_serial
+    def grade(self, ease: str) -> dict:
+        name = str(ease).strip().lower()
+        level = EASES.get(name)
+        if level is None:
+            return {"ok": False, "say": "The grade must be again, hard, good or easy."}
+        if self._card is None:
+            return {"ok": False, "say": "There's no card to grade. Say start to begin a review."}
+        if not self._checked:
+            return {"ok": False, "say": "Check the answer first, so the user hears the right answer."}
+        note = ""
+        if self._due_for_sync():
+            note = self._try_sync()
+            if not self.active:  # a full download replaced the collection under us
+                return {"ok": False, "say": f"{note} I lost my place, so that grade was not recorded. Say start to carry on."}
+        card = self._card
+        col = self._open()
+        col.sched.answerCard(card, level)
+        self._answer_step = col.undo_status().last_step
+        self._record(card.id, name, "grade")
+        self._results.append((card.id, level))
+        self._last_graded, self._last_attempt = (card.id, level), self._attempt
+        self._since_sync += 1
+        return self._present(f"{note} Marked {name}.".strip())
+
+    @_serial
+    def regrade_last(self, ease: str) -> dict:
+        name = str(ease).strip().lower()
+        level = EASES.get(name)
+        if level is None:
+            return {"ok": False, "say": "The grade must be again, hard, good or easy."}
+        status = self._col.undo_status() if self._col is not None else None
+        if self._last_graded is None or not status or not status.undo or status.last_step != self._answer_step:
+            return {"ok": False, "say": "I can't change that one any more."}  # a sync, a skip or an undo came since
+        card_id, _ = self._last_graded
+        self._col.undo()
+        card = self._col.get_card(card_id)
+        card.start_timer()
+        self._col.sched.answerCard(card, level)
+        self._answer_step = self._col.undo_status().last_step
+        self._results[-1] = (card_id, level)
+        self._last_graded = (card_id, level)
+        self._record(card_id, name, "regrade", self._last_attempt)
+        return {"ok": True, "say": f"Changed to {name}."}
+
+    @_serial
+    def skip(self) -> dict:
+        if self._card is None:
+            return {"ok": False, "say": "There's no card showing."}
+        self._open().sched.bury_cards([self._card.id])  # Anki's own "skip": hidden until tomorrow, on every device
+        self._skipped += 1
+        return self._present("Skipping that one until tomorrow.")
+
+    @_serial
+    def status(self) -> dict:
+        if not self.active:
+            age = self._last_sync
+            when = "never" if not age else f"{max(1, round((self._clock() - age) / 60))} minutes ago"
+            return {"ok": True, "active": False, "say": f"No review is running. Last sync: {when}."}
+        reviewed, right, missed = self._tally()
+        left = self._left(self._queue())
+        return {"ok": True, "active": True, "reviewed": reviewed, "right": right, "missed": missed, "left": left,
+                "say": f"Reviewing {self._deck_name}: {reviewed} done, {right} right, {missed} missed, {left} left."}
+
+    @_serial
+    def stop(self) -> dict:
+        if self._col is None:
+            return {"ok": True, "say": "No review is running."}
+        reviewed, right, missed = self._tally()
+        left = self._left(self._queue()) if self.active else 0
+        note = self._try_sync() if (reviewed or self._since_sync) else ""
+        say = (f"Reviewed {reviewed}: {right} right, {missed} missed. {left} left in {self._deck_name}."
+               if reviewed else "No cards were reviewed.")
+        self._close()
+        self._reset_session()
+        return {"ok": True, "reviewed": reviewed, "right": right, "missed": missed, "left": left,
+                "say": f"{say} {note}".strip()}

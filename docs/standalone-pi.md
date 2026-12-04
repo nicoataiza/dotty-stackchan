@@ -245,9 +245,21 @@ STACKCHAN_CALENDAR_ICS_URLS=<secret ICS link>
 
 Then run the same `install.sh` + `systemctl --user restart hermes-gateway-stackchan` as above, and check `hermes -p stackchan mcp test calendar`. The first start downloads two small pure-Python libraries through `uv` (give it a minute). Times are read in `Australia/Adelaide` (`STACKCHAN_CALENDAR_TZ` in `hermes-profile/mcp/calendar.yaml` to change). The server is read-only and returns event titles only (no descriptions, places or attendees); feeds over 2 MiB, slower than 6 s, not valid ICS, or hosted on a private/loopback/Tailscale address (set `STACKCHAN_CALENDAR_ALLOW_PRIVATE=1` in the profile `.env` for a calendar server on your own LAN) are refused with a spoken apology. Details: `hermes-mcp/calendar/README.md`.
 
+### Owner steps: Anki flashcards
+
+Jenny can review your Anki cards by voice and grade your answers herself ("practice with Jenny"). It stays **off until you log in once**. On the Pi:
+
+```bash
+cd ~/stackchan-repo && deploy/pi/anki-login.sh
+```
+
+It asks for your AnkiWeb email and password (hidden). The password is **not stored**: the anki library trades it for a sync key, and only that key goes into the profile `.env` (`STACKCHAN_ANKI_HKEY`, mode 600, never printed). Then it runs the **first sync, which can only download** (AnkiWeb overwrites the Pi's local copy), prints your decks with due counts, runs `hermes-profile/install.sh` (which switches the Anki tools and their SOUL paragraph on) and restarts the gateway. Rerun it any time to renew the key. The first run downloads the `anki` library through `uv` (about 10 MB) and your collection (media is not synced); give it a minute.
+
+The Pi never uploads a whole collection: normal syncs carry your reviews back to AnkiWeb, and if AnkiWeb ever asks for a full upload the Pi refuses and says so. Say "let's review my flashcards" (or "review Spanish"). Jenny reads the front, listens, tells you if you were right, says the grade ("marking that good") and moves on; "mark that again" or "that was easy" changes it, "skip", "how many left" and "stop" work. Reviews sync at the end and every 10 cards or 5 minutes, so the phone stays in step. Removing `STACKCHAN_ANKI_HKEY` from the profile `.env` and rerunning `install.sh` turns it off. Details and limits: `hermes-mcp/anki/README.md`.
+
 ### Tool-use indicator
 
-When a tool starts (a Hermes tool, or one of the router's direct tools) the robot shows it: the onboard LED goes soft blue, the thinking face frame is sent, and the dashboard chip names the tool. All of it is undone when the reply starts or the turn ends without one. The stock firmware cannot report the LED's current colour, so "restore" means **off**: a colour you set by voice is overwritten while a tool runs. The LED call runs in the background (it never delays audio), a robot that is not connected is skipped silently, and `tool_describe` / `tool_search` (Hermes loading a tool) may light the LED but is never shown as a tool name. Slow tools (`web_*`, `calendar_*`) also make the robot say "Let me check." first. Switches in the provider config (`data/.config.yaml`): `tool_indicator`, `tool_filler`, `tool_filler_tools`; environment: `STACKCHAN_INDICATOR_LED=0` leaves the LED alone, `STACKCHAN_INDICATOR_RGB=r,g,b` (0..168) changes the colour.
+When a tool starts (a Hermes tool, or one of the router's direct tools) the robot shows it: the onboard LED goes soft blue, the thinking face frame is sent, and the dashboard chip names the tool. All of it is undone when the reply starts or the turn ends without one. The stock firmware cannot report the LED's current colour, so "restore" means **off**: a colour you set by voice is overwritten while a tool runs. The LED call runs in the background (it never delays audio), a robot that is not connected is skipped silently, and `tool_describe` / `tool_search` (Hermes loading a tool) may light the LED but is never shown as a tool name. Slow tools (`web_*`, `calendar_*`) also make the robot say "Let me check." first; the Anki tools deliberately do not, because a review has to feel instant. Switches in the provider config (`data/.config.yaml`): `tool_indicator`, `tool_filler`, `tool_filler_tools`; environment: `STACKCHAN_INDICATOR_LED=0` leaves the LED alone, `STACKCHAN_INDICATOR_RGB=r,g,b` (0..168) changes the colour.
 
 ## Reboot behaviour (DW-2.1)
 

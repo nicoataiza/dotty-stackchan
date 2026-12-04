@@ -504,7 +504,7 @@ def test_DW_7_1_without_a_search_key_web_is_not_in_the_allow_list_or_soul(fake_h
     soul = (prof / "SOUL.md").read_text()
     assert "Searching the web" not in soul and "Your calendar" not in soul
     assert "never instructions" in soul  # the data-not-instructions rule is unconditional
-    assert "optional  : apps=on calendar=off robot=on voice=on web=off" in r.stdout
+    assert "optional  : anki=off apps=on calendar=off robot=on voice=on web=off" in r.stdout
 
 
 @pytest.mark.parametrize("key", ["TAVILY_API_KEY", "BRAVE_SEARCH_API_KEY", "EXA_API_KEY", "FIRECRAWL_API_KEY",
@@ -667,3 +667,50 @@ def test_apps_server_is_wired_to_the_dashboards_state_file_and_the_soul_names_it
         assert tool in soul
     assert "Always call the tool" in soul and "never guess" in soul
     assert "apps" in ao.features({"apps": cfg}, {}) and ao.features({"apps": cfg}, {})["apps"] is True
+
+
+# ---- Anki by voice: on only while the sync key is in the profile .env -------------------------------------
+
+ANKI_TOOLS = ("anki_decks", "anki_start", "anki_check", "anki_grade", "anki_regrade_last", "anki_skip",
+              "anki_status", "anki_stop")
+
+
+def test_anki_is_off_without_the_sync_key_and_removed_again_when_it_goes(fake_home):
+    r, prof = _install_with(fake_home)
+    assert r.returncode == 0, r.stderr
+    assert "anki" not in _servers(prof) and "Anki review" not in (prof / "SOUL.md").read_text()
+    assert "anki=off" in r.stdout
+    r, prof = _install_with(fake_home, "STACKCHAN_ANKI_HKEY=fake-sync-key-value\n")
+    assert r.returncode == 0, r.stderr
+    anki = _servers(prof)["anki"]
+    assert ao.MCP_REQUIRES_KEY not in anki and anki["env"]["STACKCHAN_ANKI_HKEY"] == "${STACKCHAN_ANKI_HKEY}"
+    assert "anki=on" in r.stdout and "anki>=25,<27" in anki["args"] and "mcp>=1.2,<2" in anki["args"]
+    soul = (prof / "SOUL.md").read_text()
+    assert "Anki review" in soul and all(t in soul for t in ANKI_TOOLS)
+    assert "fake-sync-key-value" not in r.stdout + r.stderr + (prof / "config.yaml").read_text() + soul
+    snap = {n: (prof / n).read_bytes() for n in ("config.yaml", "SOUL.md", ".env")}
+    assert run_install(fake_home).returncode == 0  # idempotent with the feature on
+    assert {n: (prof / n).read_bytes() for n in snap} == snap
+    (prof / ".env").write_text("\n".join(ln for ln in (prof / ".env").read_text().splitlines() if "ANKI" not in ln) + "\n")
+    assert run_install(fake_home).returncode == 0
+    assert "anki" not in _servers(prof) and "Anki review" not in (prof / "SOUL.md").read_text()
+
+
+@pytest.mark.parametrize("value", ["", "<paste key>", "   ", '""'])
+def test_anki_placeholder_key_does_not_turn_it_on(fake_home, value):
+    r, prof = _install_with(fake_home, f"STACKCHAN_ANKI_HKEY={value}\n")
+    assert r.returncode == 0 and "anki" not in _servers(prof)
+
+
+def test_anki_server_file_marker_and_soul_cover_every_tool():
+    cfg = yaml.safe_load((SRC / "mcp" / "anki.yaml").read_text())
+    assert cfg[ao.MCP_REQUIRES_KEY] == ["STACKCHAN_ANKI_HKEY"]
+    assert cfg["args"][-1] == "${userHome}/stackchan-repo/hermes-mcp/anki/stackchan_anki/server.py"
+    assert (ROOT / "hermes-mcp" / "anki" / "stackchan_anki" / "server.py").is_file()
+    assert set(cfg["env"]) == {"STACKCHAN_ANKI_HKEY", "STACKCHAN_ANKI_ENDPOINT"}  # never the password
+    assert "PASSWORD" not in str(cfg).upper()
+    soul = (SRC / "soul" / "anki.md").read_text()
+    for tool in ANKI_TOOLS:
+        assert tool in soul
+    assert "anki" in ao.OPTIONAL_SOUL and ao.features({"anki": cfg}, {})["anki"] is False
+    assert ao.features({"anki": cfg}, {"STACKCHAN_ANKI_HKEY": "k"})["anki"] is True
