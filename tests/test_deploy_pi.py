@@ -482,12 +482,21 @@ def test_hermes_bench_logs_tools_and_gives_each_turn_its_own_conversation():
             yield "Fine."
 
     provider, lines = ToolProvider(), []
-    stream = hb.tool_logging_stream(provider, FakeChunker, log=lines.append)
-    stream("", "", "check your memory" + bench.SUFFIX)
-    stream("", "", "what is two plus three")
-    assert provider.sessions == ["bench-1", "bench-2"]
+    os.environ["BENCH_SESSION_PREFIX"] = "bench-test"
+    try:
+        stream = hb.tool_logging_stream(provider, FakeChunker, log=lines.append)
+        stream("", "", "check your memory" + bench.SUFFIX)
+        stream("", "", "what is two plus three")
+    finally:
+        del os.environ["BENCH_SESSION_PREFIX"]
+    assert provider.sessions == ["bench-test-1", "bench-test-2"]
+    # without a prefix every run gets its own (Hermes remembers a session id across restarts)
+    first = hb.tool_logging_stream(ToolProvider(), FakeChunker, log=lambda *a: None)
+    ToolProvider.sessions.clear()
+    first("", "", "hello")
+    assert ToolProvider.sessions[0].startswith("bench-") and ToolProvider.sessions[0].endswith("-1") and ToolProvider.sessions[0] != "bench-1"
     assert "mcp__voice__memory_lookup" in lines[0] and "tools=none" in lines[1]
-    assert set(hb.PROMPT_FILES) == {"plain", "direct", "tool"} and all(p.is_file() for p in hb.PROMPT_FILES.values())
+    assert set(hb.PROMPT_FILES) == {"plain", "direct", "tool", "calendar", "search"} and all(p.is_file() for p in hb.PROMPT_FILES.values())
 
 
 # ---- fake_device.py ------------------------------------------------------------------
@@ -543,6 +552,31 @@ def test_fake_device_full_turn_reports_first_audio_and_tools():
     listens = [m for m in ws.sent if m.get("type") == "listen"]
     assert listens == [{"session_id": "sess1", "type": "listen", "state": "detect", "text": "hi"}]
     assert any(m.get("payload", {}).get("result", {}).get("tools") for m in ws.sent)
+
+
+def test_DW_7_3_fake_device_traces_face_led_and_speech_frames_in_order():
+    import asyncio
+    ws = FakeWS([
+        json.dumps({"type": "hello", "session_id": "sess1"}),
+        json.dumps({"type": "mcp", "payload": {"method": "tools/list", "id": 2}}),
+        json.dumps({"type": "llm", "text": "\U0001F914", "emotion": "thinking"}),
+        json.dumps({"type": "mcp", "payload": {"method": "tools/call", "id": 3, "params": {
+            "name": "self.robot.set_led_color", "arguments": {"red": 0, "green": 40, "blue": 140}}}}),
+        json.dumps({"type": "mcp", "payload": {"method": "tools/call", "id": 4, "params": {"name": "self.get_device_status"}}}),
+        json.dumps({"type": "mcp", "payload": {"result": {}}}),
+        json.dumps({"type": "tts", "state": "sentence_start", "text": "Hi"}),
+        json.dumps({"type": "tts", "state": "stop"}),
+    ])
+    stats = asyncio.run(fake.run(lambda: FakeConn(ws), "hi", timeout=5, log=lambda *a: None))
+    notes = [{k: v for k, v in f.items() if k != "t"} for f in stats["frames"]]
+    assert notes == [
+        {"type": "llm", "emotion": "thinking", "text": "\U0001F914"},
+        {"type": "mcp-call", "tool": "self.robot.set_led_color", "rgb": [0, 40, 140]},
+        {"type": "mcp-call", "tool": "self.get_device_status"},
+        {"type": "tts", "state": "sentence_start"},
+        {"type": "tts", "state": "stop"},
+    ]
+    assert all(isinstance(f["t"], float) for f in stats["frames"])
 
 
 def test_fake_device_times_out_without_audio():
@@ -604,11 +638,23 @@ def test_compose_mounts_the_provider_router_tools_and_memory_and_sets_the_paths(
     memory = next(v for v in vols if v.endswith(":/data/hermes-memories"))
     assert ".hermes/profiles/stackchan/memories" in memory and not memory.endswith(":ro")
     env = COMPOSE["environment"]
-    assert "PYTHONPATH=/opt/stackchan/pi_voice:/opt/stackchan/voice" in env
+    assert "PYTHONPATH=/opt/stackchan/pi_voice:/opt/stackchan/voice:/opt/stackchan/robot" in env
     assert "STACKCHAN_MEMORY_DIR=/data/hermes-memories" in env
     assert "STACKCHAN_MEMORY_CHAR_LIMIT=6000" in env      # owner decision #10
     assert "DOTTY_ADMIN_URL=http://127.0.0.1:8003" in env
     assert COMPOSE["env_file"] == ["./data/voice.env"]
+
+
+def test_DW_7_3_compose_wires_the_tool_indicator_to_the_dashboard_chip_and_the_led_helper():
+    """xiaozhi writes the chip file into the shared state dir (rw) that the dashboard reads, and has the
+    robot library (set_led) on its path; both containers name the same file."""
+    vols, env = COMPOSE["volumes"], COMPOSE["environment"]
+    assert "../../hermes-mcp/robot:/opt/stackchan/robot:ro" in vols
+    assert "./data/state:/data/state" in vols                       # read-write: the chip file and Kid Mode
+    assert "STACKCHAN_ACTIVE_TOOL_FILE=/data/state/active-tool.json" in env
+    dashboard = yaml.safe_load((ROOT / "deploy" / "pi" / "compose.yml").read_text())["services"]["dashboard"]
+    assert any(e.startswith("STACKCHAN_ACTIVE_TOOL_FILE=/data/state/active-tool.json") for e in dashboard["environment"])
+    assert "./data/state:/data/state" in dashboard["volumes"]
 
 
 def test_provider_package_is_importable_where_compose_mounts_it():

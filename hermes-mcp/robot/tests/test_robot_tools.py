@@ -300,6 +300,48 @@ class TestPhoto(Base):
         self.backend.status[PHOTO] = 200
         self.assertTrue(self.call("robot_what_do_you_see", {"question": "b"})["ok"])
 
+    def test_carry_over_30_simultaneous_photo_requests_take_exactly_one_photo(self):
+        """The rate-limit check and set are one step: a slow read widens the race window so that, without
+        the lock, every thread would see the old timestamp."""
+        import threading
+        import time as _time
+
+        class SlowList(list):
+            def __getitem__(self, i):
+                value = super().__getitem__(i)
+                _time.sleep(0.05)
+                return value
+
+        slow = SlowList([float("-inf")])
+        orig = tools._last_photo_at
+        tools._last_photo_at = slow
+        self.addCleanup(setattr, tools, "_last_photo_at", orig)
+        results = []
+
+        def go():
+            results.append(self.call("robot_what_do_you_see", {"question": "q"}))
+
+        threads = [threading.Thread(target=go) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual(sum(r["ok"] for r in results), 1, results)
+        self.assertEqual(sum(r["data"].get("error") == "rate_limited" for r in results), 5)
+        self.assertEqual(len(self.sent(PHOTO)), 1)
+
+    def test_carry_over_30_a_failed_request_does_not_erase_a_newer_photo_slot(self):
+        orig = tools._admin_post
+
+        def fail_after_another_photo_took_the_slot(*a, **k):
+            tools._last_photo_at[0] = 12345.0
+            raise tools._ToolError("nope", error="x")
+
+        tools._admin_post = fail_after_another_photo_took_the_slot
+        self.addCleanup(setattr, tools, "_admin_post", orig)
+        self.assertEqual(self.call("robot_what_do_you_see", {"question": "a"})["data"]["error"], "x")
+        self.assertEqual(tools._last_photo_at[0], 12345.0)
+
     def test_not_configured_takes_no_photo(self):
         for var in ("DOTTY_VISION_LATEST_URL", "DEEPSEEK_API_KEY"):
             saved = os.environ.pop(var)

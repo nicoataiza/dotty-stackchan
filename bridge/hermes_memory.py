@@ -14,7 +14,12 @@ only has to call five verbs (``list``, ``edit``, ``delete``, ``compress``, ``res
   under the lock.
 * **Compress** snapshots the file, asks Hermes (its API server) to consolidate with its own memory
   tool, and reports before/after plus a diff. A Hermes failure that left the file untouched leaves
-  no backup behind; a result that grew is put back.
+  no backup behind. The lock cannot be held while Hermes works (its memory tool takes the same lock),
+  so a fact that the voice tools or Hermes itself write meanwhile lands in the file. For that reason
+  a result that grew is never rolled back by overwriting the file with the snapshot (that would drop
+  such a fact): it is kept, flagged ``grew``, and the backup stays one Restore click away.
+* **Threat rules** are Hermes's own: an entry that ``scan_for_threats(scope="strict")`` flags is
+  refused, because Hermes would replace it with ``[BLOCKED: ...]`` when it loads memory.
 * **Backups** are mode-600 copies of the raw bytes in ``backup_dir``; only the newest ``keep`` stay.
 
 The files stay owned by whoever created them, so run this as the Hermes user (uid 1000 on the Pi):
@@ -38,6 +43,8 @@ from typing import Iterator
 
 import requests
 
+from bridge.hermes_threat_patterns import scan_for_threats
+
 ENTRY_DELIMITER = "\n§\n"  # Hermes memory_tool_store.ENTRY_DELIMITER
 
 # dashboard target -> (file, default cap in chars, env var that overrides the cap)
@@ -52,16 +59,6 @@ HERMES_TARGET = {"MEMORY": "memory", "USER": "user"}
 DEFAULT_KEEP_BACKUPS = 20
 DEFAULT_HERMES_URL = "http://127.0.0.1:8650/v1"
 _BACKUP_ID = re.compile(r"\d{8}T\d{6}(?:\d{6})?Z-(?:MEMORY|USER|PEOPLE)-(?:compress|restore)(?:-\d+)?")
-# Hermes drops memory entries that look like instruction smuggling when it loads them, so an edit
-# that matches would silently vanish; refuse it up front instead (same shapes as the voice tools).
-_THREAT = re.compile(
-    r"ignore\s+(?:all\s+|any\s+|the\s+|your\s+)?(?:previous|prior|above|earlier)\s+(?:instructions?|prompts?|rules?)"
-    r"|disregard\s+.{0,30}(?:instructions?|rules?|prompt)"
-    r"|(?:reveal|print|show|leak|repeat)\s+.{0,30}(?:system\s+prompt|api[\s_-]*key|secret|token|password)"
-    r"|you\s+are\s+now\b"
-    r"|</?\s*(?:system|assistant|tool|developer)\b",
-    re.I,
-)
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 _COMPRESS_PROMPT = (
@@ -160,8 +157,9 @@ class HermesMemory:
 
     def compress(self, target: str) -> dict:
         """Back up, have Hermes consolidate, return ``{backup, before, after, diff, used_before,
-        used_after, cap, reverted}``. Hermes failing leaves the file as it was (and drops the
-        pointless backup); a result larger than the original is restored from the backup."""
+        used_after, cap, grew}``. Hermes failing leaves the file as it was (and drops the pointless
+        backup). A result larger than the original is kept and flagged ``grew``: the file may hold a
+        fact written while Hermes worked, and putting the snapshot back would erase it."""
         if target not in HERMES_TARGET:
             raise MemoryAdminError("rejected", f"{target} is not Hermes memory, so Hermes cannot compress it")
         with self._locked(target) as path:
@@ -173,17 +171,13 @@ class HermesMemory:
             if self.list(target).hash == before.hash:
                 (self.backup_dir / f"{backup}.bak").unlink(missing_ok=True)
             raise
-        reverted = False
-        with self._locked(target) as path:
-            after = self._view(target, self._read_raw(path))
-            if after.used > before.used:
-                self._write_bytes(path, (self.backup_dir / f"{backup}.bak").read_bytes())
-                after, reverted = self._view(target, self._read_raw(path)), True
+        after = self.list(target)
         diff = "".join(difflib.unified_diff(
             [e + "\n" for e in before.entries], [e + "\n" for e in after.entries],
             "before", "after", n=1))
         return {"backup": backup, "before": before.entries, "after": after.entries, "diff": diff,
-                "used_before": before.used, "used_after": after.used, "cap": after.cap, "reverted": reverted}
+                "used_before": before.used, "used_after": after.used, "cap": after.cap,
+                "grew": after.used > before.used}
 
     def restore(self, backup_id: str) -> dict:
         """Put a backup's bytes back exactly; the current file is backed up first."""
@@ -267,9 +261,13 @@ class HermesMemory:
             raise MemoryAdminError("rejected", "an entry cannot contain the § separator")
         if _CONTROL.search(text):
             raise MemoryAdminError("rejected", "an entry cannot contain control characters")
-        if _THREAT.search(text):
-            raise MemoryAdminError("rejected", "Hermes would discard an entry that reads like an instruction override")
-        return text.strip()
+        clean = text.strip()
+        # Hermes marks a flagged entry [BLOCKED] in its prompt (it never reads it), so refuse it here.
+        if findings := scan_for_threats(clean, scope="strict"):
+            raise MemoryAdminError(
+                "rejected", f"Hermes would block that entry ({', '.join(findings)}): it reads like an instruction "
+                            "or a secret, and Hermes would never use it")
+        return clean
 
     def _guard_cap(self, target: str, new_used: int, old_used: int) -> None:
         cap = self.caps[target]

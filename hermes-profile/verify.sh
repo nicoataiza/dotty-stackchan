@@ -14,7 +14,10 @@ get() { hermes -p "$PROFILE" config get "$1" 2>/dev/null | head -1 | sed 's/^ */
 check "model.provider" "deepseek" "$(get model.provider)"
 check "model.default" "deepseek-flash" "$(get model.default)"
 check "agent.reasoning_overrides" "deepseek-flash: low" "$(get agent.reasoning_overrides)"
-check "api_server toolsets" "memory" "$(hermes -p "$PROFILE" tools list --platform api_server 2>/dev/null \
+# Expected = the allow-list install.sh wrote (the overlay's list, plus `web` while a search key is set).
+want="$(python3 -c 'import sys, yaml; print(" ".join(sorted(yaml.safe_load(open(sys.argv[1]))["platform_toolsets"]["api_server"])))' \
+  "$HERMES_HOME/profiles/$PROFILE/config.yaml" 2>/dev/null)"
+check "api_server toolsets" "$want" "$(hermes -p "$PROFILE" tools list --platform api_server 2>/dev/null \
   | sed -n 's/^ *✓ enabled  \([A-Za-z0-9_-]*\) .*/\1/p' | sort | tr '\n' ' ' | sed 's/ $//')"
 while IFS= read -r f; do
   check "mode of ${f/#$HOME/~}" "600" "$(stat -c %a "$f")"

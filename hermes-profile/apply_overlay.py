@@ -5,6 +5,12 @@ Called by ``install.sh`` on the Pi. Managed pieces:
 * ``config.yaml``  = existing file deep-merged with ``stackchan/config.overlay.yaml``,
   plus every ``mcp/<name>.yaml`` as ``mcp_servers.<name>``. Written only when the
   parsed result differs, so a second run leaves the file byte-identical.
+* Optional tools (Phase 7) are offered only while their secret is in the profile ``.env``:
+  the built-in ``web`` toolset needs one search-provider key (``OPTIONAL_TOOLSETS``) and an MCP
+  file may list ``stackchan_requires_env`` names (calendar: the ICS URLs). Without them the
+  toolset is not in the allow-list, the MCP server is removed from ``config.yaml`` and the
+  matching SOUL block (``soul/web.md``, ``soul/calendar.md``) is left out, so a rerun after the
+  owner adds or removes a key is all it takes.
 * ``SOUL.md``      = ``stackchan/SOUL.md`` followed by one marked block per
   ``soul/<name>.md`` (sorted by name).
 * ``.env``         = required names present (API key generated, DeepSeek key copied
@@ -40,6 +46,16 @@ ENV_DEFAULTS = {
     "DOTTY_ADMIN_URL": "http://127.0.0.1:8003",
 }
 ADMIN_TOKEN_KEY = "DOTTY_ADMIN_TOKEN"
+# Built-in toolsets added to the allow-list only while one of these profile .env names holds a value.
+# Names are the ones Hermes's web_tools.py reads; with none set there is no web backend to offer
+# (and web.keyless_fallback is switched off in the overlay, so nothing goes out anonymously).
+OPTIONAL_TOOLSETS = {
+    "web": ("TAVILY_API_KEY", "BRAVE_SEARCH_API_KEY", "EXA_API_KEY", "FIRECRAWL_API_KEY",
+            "PERPLEXITY_API_KEY", "PARALLEL_API_KEY", "KEENABLE_API_KEY"),
+}
+MCP_REQUIRES_KEY = "stackchan_requires_env"  # marker inside mcp/<name>.yaml; never written to Hermes's config
+# soul/<name>.md blocks that describe an optional feature: included only while the feature is on.
+OPTIONAL_SOUL = ("web", "calendar")
 _TOKEN_RE = re.compile(r"[\x21-\x7e]{24,}")  # printable, no spaces or newlines (same floor as render_config.py)
 # Provider keys copied from the default profile's .env when the profile lacks them.
 ENV_COPIED = ("DEEPSEEK_API_KEY",)
@@ -73,6 +89,27 @@ def deep_merge(base: dict, overlay: dict) -> dict:
     return out
 
 
+def env_is_set(env: dict, name: str) -> bool:
+    """A real value: non-empty after trimming quotes, and not an ``<angle-bracket>`` placeholder."""
+    value = str(env.get(name, "")).strip().strip("\"'").strip()
+    return bool(value) and not value.startswith("<")
+
+
+def mcp_requirements(cfg: dict, name: str = "?") -> list[str]:
+    reqs = cfg.get(MCP_REQUIRES_KEY, [])
+    if not isinstance(reqs, list) or not all(isinstance(r, str) and r for r in reqs):
+        raise OverlayError(f"mcp/{name}.yaml: {MCP_REQUIRES_KEY} must be a list of env names")
+    return reqs
+
+
+def features(mcp: dict, env: dict) -> dict[str, bool]:
+    """Which optional features the profile ``env`` switches on: ``web`` and each MCP server name."""
+    out = {name: any(env_is_set(env, k) for k in keys) for name, keys in OPTIONAL_TOOLSETS.items()}
+    for name, cfg in mcp.items():
+        out[name] = all(env_is_set(env, r) for r in mcp_requirements(cfg, name))
+    return out
+
+
 def load_mcp_overlays(mcp_dir: Path) -> dict:
     """``mcp/<name>.yaml`` -> ``{name: server_config}``; each file is one server's config."""
     servers = {}
@@ -94,24 +131,40 @@ def allow_list(overlay: dict) -> list[str]:
     return list(tools)
 
 
-def build_config(existing: dict, overlay: dict, mcp: dict) -> dict:
-    """Merge overlay and MCP server configs into the existing profile config."""
-    allow_list(overlay)  # fail early on a bad allow-list
+def build_config(existing: dict, overlay: dict, mcp: dict, env: dict | None = None) -> dict:
+    """Merge overlay and MCP server configs into the existing profile config.
+
+    With ``env`` (the profile ``.env``) optional features are gated on it; without, everything is on.
+    """
+    base_tools = allow_list(overlay)  # fail early on a bad allow-list
+    on = features(mcp, env) if env is not None else None
     merged = deep_merge(existing, overlay)
-    # Overlaid lists replace (deep_merge), so the allow-list is exact, never a union.
-    if mcp:
-        servers = dict(merged.get("mcp_servers") or {})
-        servers.update(copy.deepcopy(mcp))
+    if on is not None:
+        # Overlaid lists replace (deep_merge), so the allow-list is exact, never a union.
+        extra = [t for t in OPTIONAL_TOOLSETS if on[t] and t not in base_tools]
+        merged["platform_toolsets"]["api_server"] = base_tools + extra
+    servers = dict(merged.get("mcp_servers") or {})
+    for name, cfg in mcp.items():
+        if on is not None and not on[name]:
+            servers.pop(name, None)  # key removed: stop offering the server
+            continue
+        servers[name] = {k: copy.deepcopy(v) for k, v in cfg.items() if k != MCP_REQUIRES_KEY}
+    if servers:
         merged["mcp_servers"] = servers
     return merged
 
 
-def render_soul(base: str, soul_dir: Path) -> str:
-    """Base SOUL text plus one marked block per soul/*.md; stable under repeated runs."""
+def render_soul(base: str, soul_dir: Path, on: dict[str, bool] | None = None) -> str:
+    """Base SOUL text plus one marked block per soul/*.md; stable under repeated runs.
+
+    ``on`` (feature -> enabled) drops the blocks of switched-off optional features.
+    """
     text = _BLOCK_RE.sub("", base).rstrip("\n") + "\n"
     for path in sorted(soul_dir.glob("*.md")) if soul_dir.is_dir() else []:
         if not _NAME_RE.match(path.stem):
             raise OverlayError(f"{path}: file name must be a plain snippet name")
+        if on is not None and path.stem in OPTIONAL_SOUL and not on.get(path.stem, False):
+            continue
         body = path.read_text(encoding="utf-8").strip("\n")
         text += f"\n{MARK_BEGIN.format(name=path.stem)}\n{body}\n{MARK_END.format(name=path.stem)}\n"
     return text
@@ -135,17 +188,17 @@ def write_if_changed(path: Path, text: str) -> bool:
     return True
 
 
-def apply_config(profile_dir: Path, overlay_file: Path, mcp_dir: Path) -> bool:
+def apply_config(profile_dir: Path, overlay_file: Path, mcp_dir: Path, env: dict | None = None) -> bool:
     cfg_path = profile_dir / "config.yaml"
     existing = load_yaml_mapping(cfg_path) if cfg_path.exists() else {}
-    merged = build_config(existing, load_yaml_mapping(overlay_file), load_mcp_overlays(mcp_dir))
+    merged = build_config(existing, load_yaml_mapping(overlay_file), load_mcp_overlays(mcp_dir), env)
     if merged == existing and cfg_path.exists():
         return False  # semantically identical: keep Hermes's own formatting/comments
     return write_if_changed(cfg_path, yaml.safe_dump(merged, sort_keys=False, default_flow_style=False))
 
 
-def apply_soul(profile_dir: Path, soul_file: Path, soul_dir: Path) -> bool:
-    return write_if_changed(profile_dir / "SOUL.md", render_soul(soul_file.read_text(encoding="utf-8"), soul_dir))
+def apply_soul(profile_dir: Path, soul_file: Path, soul_dir: Path, on: dict[str, bool] | None = None) -> bool:
+    return write_if_changed(profile_dir / "SOUL.md", render_soul(soul_file.read_text(encoding="utf-8"), soul_dir, on))
 
 
 def parse_env(text: str) -> dict:
@@ -220,12 +273,17 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         overlay_file = args.src / "stackchan" / "config.overlay.yaml"
-        changed = {
-            "config.yaml": apply_config(args.profile_dir, overlay_file, args.src / "mcp"),
-            "SOUL.md": apply_soul(args.profile_dir, args.src / "stackchan" / "SOUL.md", args.src / "soul"),
-        }
+        overlay = load_yaml_mapping(overlay_file)
+        mcp = load_mcp_overlays(args.src / "mcp")
         added = apply_env(args.profile_dir, args.default_env, args.admin_env)
-        tools = allow_list(load_yaml_mapping(overlay_file))
+        env_path = args.profile_dir / ".env"
+        env = parse_env(env_path.read_text(encoding="utf-8")) if env_path.exists() else {}
+        on = features(mcp, env)
+        changed = {
+            "config.yaml": apply_config(args.profile_dir, overlay_file, args.src / "mcp", env),
+            "SOUL.md": apply_soul(args.profile_dir, args.src / "stackchan" / "SOUL.md", args.src / "soul", on),
+        }
+        tools = allow_list(overlay) + [t for t in OPTIONAL_TOOLSETS if on[t]]
     except (OverlayError, OSError) as exc:
         print(f"install failed: {exc}", file=sys.stderr)
         return 1
@@ -233,6 +291,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{name}: {'updated' if did else 'unchanged'}")
     print(f".env: {'added ' + ', '.join(added) if added else 'unchanged'}")
     print("allow-list: " + " ".join(tools))
+    print("optional  : " + " ".join(f"{k}={'on' if v else 'off'}" for k, v in sorted(on.items())))
     return 0
 
 

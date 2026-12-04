@@ -42,8 +42,9 @@ python3 "$HERE/apply_overlay.py" --profile-dir "$PROFILE_DIR" --src "$HERE" \
 chmod 600 "$PROFILE_DIR/.env" "$PROFILE_DIR/config.yaml"
 find "$HERMES_HOME" -name .env -not -path '*/hermes-agent/*' -exec chmod 600 {} +
 
-# Verify what Hermes actually enables for the API server against the allow-list.
-want="$(python3 - "$HERE/stackchan/config.overlay.yaml" <<'PY'
+# Verify what Hermes actually enables for the API server against the allow-list in the profile's
+# config.yaml: the overlay's list plus `web` while a search key is set (apply_overlay.py decides).
+want="$(python3 - "$PROFILE_DIR/config.yaml" <<'PY'
 import sys, yaml
 print("\n".join(sorted(yaml.safe_load(open(sys.argv[1]))["platform_toolsets"]["api_server"])))
 PY

@@ -336,10 +336,11 @@ async def avatar() -> Response:
 
 
 def _active_tool(now: float) -> str | None:
-    """HOOK for Phase 7's tool-use indicator: the tool Hermes is running, or None.
+    """The tool Hermes is running, or None (the tool-use indicator's chip).
 
-    Phase 7 writes ``{"tool": "<name>", "ts": <epoch>}`` to ``STACKCHAN_ACTIVE_TOOL_FILE`` when a
-    tool starts and removes it (or lets it go stale) when the reply starts. Nothing writes it yet."""
+    ``HermesVoiceLLM`` (custom-providers/hermes_voice/indicator.py) writes
+    ``{"tool": "<name>", "ts": <epoch>}`` to ``STACKCHAN_ACTIVE_TOOL_FILE`` when a tool starts and
+    removes it when the reply starts; a file older than ``ACTIVE_TOOL_FRESH_S`` is ignored."""
     try:
         data = json.loads(settings.active_tool_file.read_text(encoding="utf-8"))
         tool, stamp = data["tool"], float(data["ts"])

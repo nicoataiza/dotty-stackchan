@@ -44,7 +44,7 @@ from textUtils import (  # noqa: F401  (re-exported for downstream tools)
 )
 
 from bridge.csrf import CSRFMiddleware
-from bridge.pi_profile import PI_PROFILE, require_login
+from bridge.pi_profile import PI_PROFILE, api_docs_kwargs, require_login
 from bridge.devices import candidate_devices, pick_live_device
 from bridge.text import (  # noqa: F401  (used by bridge.dashboard via re-imports)
     CONTENT_FILTER_REPLACEMENT,
@@ -485,7 +485,7 @@ async def lifespan(app: FastAPI):
             task.cancel()
 
 
-app = FastAPI(title="Dotty Bridge", lifespan=lifespan)
+app = FastAPI(title="Dotty Bridge", lifespan=lifespan, **api_docs_kwargs())
 app.add_middleware(CSRFMiddleware)
 
 # Prometheus exposition. Mounted as an ASGI sub-app so it shares the

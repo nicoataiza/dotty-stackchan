@@ -3,9 +3,14 @@
 -> clause chunker -> Piper. Same harness, prompts and first-audio arithmetic as bench_openai_compat.py, so
 the plain-turn numbers compare directly with docs/pi-bench/2026-12-04-openaicompat.md.
 
-    BENCH_SET=plain|direct|tool   plain: scripts/pi-bench/prompts.txt (Hermes, no tools expected)
+    BENCH_SET=plain|direct|tool|calendar|search
+                                  plain: scripts/pi-bench/prompts.txt (Hermes, no tools expected)
                                   direct: bench_prompts/direct.txt (router -> stackchan_voice.tools.call, no LLM)
                                   tool: bench_prompts/tool.txt (Hermes decides to call its MCP tools; ~12k prompt tokens)
+                                  calendar / search (Phase 7): bench_prompts/{calendar,search}.txt against a Hermes profile
+                                  that has the calendar server / web toolset on; point at it with BENCH_HERMES_URL and
+                                  BENCH_KEY_ENV (name of the env var holding that gateway's API key). BENCH_FILLER=0 switches
+                                  the spoken "Let me check." off, to time the real answer instead of the filler.
 Run inside the stackchan-xiaozhi-pi image with the same mounts and PYTHONPATH as compose (see
 docs/pi-bench/2026-12-04-hermes-voice.md, "Reproduce"). The memory directory is mounted read-only: a turn
 that tries to write memory fails loudly instead of changing the owner's data. The tool-start hook is the
@@ -26,7 +31,9 @@ import bench_openai_compat as base  # noqa: E402
 vb = base.vb
 PROMPT_FILES = {"plain": base.REPO / "scripts" / "pi-bench" / "prompts.txt",
                 "direct": HERE / "bench_prompts" / "direct.txt",
-                "tool": HERE / "bench_prompts" / "tool.txt"}
+                "tool": HERE / "bench_prompts" / "tool.txt",
+                "calendar": HERE / "bench_prompts" / "calendar.txt",
+                "search": HERE / "bench_prompts" / "search.txt"}
 
 
 def tool_logging_stream(provider, chunker, log=print, clock=time.monotonic):
@@ -34,12 +41,15 @@ def tool_logging_stream(provider, chunker, log=print, clock=time.monotonic):
     started: list[str] = []
     provider.on_tool_started = lambda session_id, tool, label: started.append(tool)
     turn = itertools.count(1)
+    # Hermes keeps a conversation per session id across restarts, so ids reused between runs let it answer
+    # from history without calling a tool; every run gets its own prefix.
+    run_id = os.environ.get("BENCH_SESSION_PREFIX") or f"bench-{int(time.time())}"
 
     def stream(url, key, text):
         started.clear()
         t0 = clock()
         # a fresh Hermes conversation per turn, like the independent single-turn baseline
-        result = base.provider_stream(provider, chunker, text, clock=clock, session_id=f"bench-{next(turn)}")
+        result = base.provider_stream(provider, chunker, text, clock=clock, session_id=f"{run_id}-{next(turn)}")
         log(f"        tools={started or 'none'} total={clock() - t0:.2f}s")
         return result
 
@@ -60,8 +70,11 @@ def main() -> int:  # pragma: no cover - needs the Pi image (sherpa_onnx, piper,
 
     os.environ.setdefault("DOTTY_KID_MODE_STATE", "/nonexistent")
     which = os.environ.get("BENCH_SET", "plain")
-    provider = LLMProvider({"base_url": "http://127.0.0.1:8650/v1", "api_key_env": "API_SERVER_KEY",
-                            "timeout_s": 60, "kid_mode_default": False})
+    os.environ.setdefault("STACKCHAN_INDICATOR_LED", "0")   # a benchmark never drives the robot's LED
+    provider = LLMProvider({"base_url": os.environ.get("BENCH_HERMES_URL", "http://127.0.0.1:8650/v1"),
+                            "api_key_env": os.environ.get("BENCH_KEY_ENV", "API_SERVER_KEY"),
+                            "timeout_s": 60, "kid_mode_default": False,
+                            "tool_filler": os.environ.get("BENCH_FILLER", "1") != "0"})
     turns = int(os.environ.get("TURNS", "40"))
     vad_s = float(os.environ.get("VAD_SILENCE_S", "0.6"))
     prompts = vb.load_prompts(PROMPT_FILES[which], turns)

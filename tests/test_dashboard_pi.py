@@ -506,12 +506,13 @@ def test_DW_6_4_compress_with_hermes_down_shows_an_error_and_changes_nothing(cli
     assert "is not Hermes memory" in page.post("/ui/pi/actions/memory/compress", target="PEOPLE").text
 
 
-def test_compress_that_grew_says_the_original_was_put_back(client, env, hermes):
+def test_compress_that_grew_keeps_the_file_and_points_to_restore(client, env, hermes):
     page = Page(client)
     path = put_memory(env, "MEMORY.md", ["short"])
     hermes.action = lambda body: path.write_text(SEP.join(["short", "much longer addition from Hermes"]), encoding="utf-8")
     r = page.post("/ui/pi/actions/memory/compress", target="MEMORY")
-    assert "put back" in r.text and path.read_text(encoding="utf-8") == "short"
+    assert "Nothing was removed" in r.text and "restore the backup" in r.text
+    assert path.read_text(encoding="utf-8") == SEP.join(["short", "much longer addition from Hermes"])
 
 
 def test_restore_of_a_missing_backup_is_an_error_message(client, env):
@@ -796,3 +797,41 @@ def test_settings_from_env_reads_the_documented_variables(tmp_path):
     assert s.avatar_dir == tmp_path / "a" and s.active_tool_file == tmp_path / "t.json" and s.vision_url == "http://x/y"
     d = pi_dashboard.PiSettings.from_env({})
     assert d.vision_url.endswith("/mcp/vision/latest") and d.memory.hermes_url.endswith("/v1")
+
+
+# --- carry-over #38: no API docs on the Pi profile -------------------------------------------------
+
+def test_carry_over_38_api_docs_kwargs():
+    from bridge.pi_profile import api_docs_kwargs
+    assert api_docs_kwargs(True) == {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    assert api_docs_kwargs(False) == {}
+
+
+_DOCS_PROBE = r"""
+import importlib.util, sys
+from fastapi.testclient import TestClient
+sys.path.insert(0, ".")
+spec = importlib.util.spec_from_file_location("bridge_app_probe", "bridge.py")
+mod = importlib.util.module_from_spec(spec); sys.modules["bridge_app_probe"] = mod; spec.loader.exec_module(mod)
+print("URLS", mod.app.docs_url, mod.app.redoc_url, mod.app.openapi_url)
+client = TestClient(mod.app, follow_redirects=False)
+for path in ("/docs", "/redoc", "/openapi.json"):
+    print("STATUS", path, client.get(path).status_code)
+"""
+
+
+@pytest.mark.parametrize("profile,exposed", [("pi", False), ("", True)])
+def test_carry_over_38_pi_profile_serves_no_docs_or_openapi_and_others_keep_them(tmp_path, profile, exposed):
+    env = {**os.environ, "DOTTY_DASHBOARD_PROFILE": profile, "DOTTY_DASHBOARD_USER": "owner",
+           "DOTTY_DASHBOARD_PASS": "a-long-enough-password", "DOTTY_KID_MODE_STATE": str(tmp_path / "kid"),
+           "DOTTY_SMART_MODE_STATE": str(tmp_path / "smart"), "STACKCHAN_MEMORY_DIR": str(tmp_path / "mem"),
+           "CONVO_LOG_DIR": str(tmp_path / "convo"), "STACKCHAN_HEALTH_DIR": str(tmp_path / "h")}
+    out = subprocess.run([sys.executable, "-c", _DOCS_PROBE], cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr[-2000:]
+    statuses = dict(line.split()[1:] for line in out.stdout.splitlines() if line.startswith("STATUS"))
+    if exposed:
+        assert statuses["/openapi.json"] == "200"
+    else:
+        assert "URLS None None None" in out.stdout
+        assert set(statuses.values()) <= {"404", "401", "302", "303", "307"}, statuses
+        assert statuses["/openapi.json"] != "200" and statuses["/docs"] != "200"

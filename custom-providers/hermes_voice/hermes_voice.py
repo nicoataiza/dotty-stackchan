@@ -13,10 +13,14 @@ Every spoken chunk, from every path, goes through ``textUtils.guard_tts_stream``
 leading face emoji, and the fail-closed blocked-words filter when Kid Mode is on. A newer
 utterance in the same session supersedes an older one. Hermes is reached over HTTP only.
 
-Phase 7 hook points: assign ``provider.on_tool_started(session_id, tool, label)`` and
-``provider.on_reply_started(session_id)``. They fire when a tool starts (a Hermes
-``hermes.tool.progress`` frame, or a direct call) and when the first chunk of the reply is
-handed to TTS. Exceptions inside them are logged and swallowed.
+Hook points: ``provider.on_tool_started(session_id, tool, label)`` fires when a tool starts (a
+Hermes ``hermes.tool.progress`` frame, or a direct call); ``provider.on_reply_started(session_id)``
+when the first chunk of the reply is handed to TTS; ``provider.on_turn_ended(session_id)`` when the
+turn is over however it ended. By default they drive ``indicator.ToolIndicator`` (LED, thinking face,
+dashboard chip); reassign them to replace that. Exceptions inside them are logged and swallowed.
+
+A tool that usually takes more than a second or two (web search, calendar) makes the robot say
+"Let me check." once, before the tool's answer, unless ``tool_filler`` is off.
 
 Configuration (``data/.config.yaml``)::
 
@@ -28,11 +32,19 @@ Configuration (``data/.config.yaml``)::
         api_key_env: API_SERVER_KEY      # name of the env var holding the Hermes API key
         timeout_s: 60                    # first reply text, and each later read
         kid_mode_default: false          # used while the Kid Mode state file does not exist
+        tool_indicator: true             # LED + thinking face + dashboard chip while a tool runs
+        tool_filler: true                # say "Let me check." before slow tools (web, calendar)
+        tool_filler_tools: [web_, calendar_]   # tool-name fragments that count as slow
+
+    Environment: ``STACKCHAN_ACTIVE_TOOL_FILE`` (chip file; unset = no chip),
+    ``STACKCHAN_INDICATOR_LED`` (``0`` = leave the LED alone), ``STACKCHAN_INDICATOR_RGB``
+    (``r,g,b`` 0..168, default 0,40,140).
 
 AI-drafted (Claude Sonnet 5.5); human review pending.
 """
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import logging
@@ -45,6 +57,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 from .hermes_client import HermesClient, HermesError, ToolProgress, session_header_value
+from .indicator import LED_ON_RGB, ToolIndicator
 
 try:
     from config.logger import setup_logging  # type: ignore
@@ -92,6 +105,15 @@ except ImportError:
     sys.path.insert(0, str(_REPO / "hermes-mcp" / "voice"))
     from stackchan_voice import tools as voice_tools  # type: ignore  # noqa: E402
 
+try:
+    from stackchan_robot import tools as robot_tools  # type: ignore
+except ImportError:
+    sys.path.insert(0, str(_REPO / "hermes-mcp" / "robot"))
+    try:
+        from stackchan_robot import tools as robot_tools  # type: ignore  # noqa: E402
+    except ImportError:  # pragma: no cover - the LED is cosmetic: a deploy without the robot library still talks
+        robot_tools = None
+
 TAG = __name__
 logger = setup_logging()
 
@@ -107,6 +129,8 @@ EMPTY_TURN_LINE = f"{FALLBACK_EMOJI} Sorry, I didn't catch that."
 NOTHING_TO_SAY_LINE = f"{FALLBACK_EMOJI} Sorry, I have nothing to say to that."
 CAMERA_OFF_LINE = f"{FALLBACK_EMOJI} My camera is switched off in Kid Mode."
 TOOL_FAILED_SAY = "I couldn't do that."
+FILLER_SAY = f"{FACE_THINKING} Let me check. "
+DEFAULT_FILLER_TOOLS = ("web_", "calendar_")
 # What the robot says when Hermes cannot answer, by HermesError.kind.
 HERMES_DOWN_LINES = {
     "unreachable": "My brain is offline right now. Try again in a moment.",
@@ -209,6 +233,41 @@ def _restore_memory_ownership() -> None:
         logger.warning(f"HermesVoiceLLM: could not restore memory file ownership: {exc}")
 
 
+def _send_thinking_face(session_id: object) -> None:
+    """Queue the thinking emotion frame (what receiveAudioHandle sends when a turn starts) on the
+    connection that owns ``session_id``. No such connection (robot offline, unit tests): nothing."""
+    try:
+        from core.portal_bridge import active_connections  # type: ignore
+        from core.utils.device_command import send_serialized  # type: ignore
+    except ImportError:
+        return
+    conn = next((c for c in list(active_connections.values()) if getattr(c, "session_id", None) == session_id), None)
+    loop = getattr(conn, "loop", None)
+    if conn is None or loop is None:
+        return
+    frame = json.dumps({"type": "llm", "text": FACE_THINKING, "emotion": "thinking", "session_id": session_id})
+    asyncio.run_coroutine_threadsafe(send_serialized(conn, frame), loop)
+
+
+def _led_rgb() -> tuple[int, int, int]:
+    raw = os.environ.get("STACKCHAN_INDICATOR_RGB", "")
+    try:
+        r, g, b = (int(part) for part in raw.split(","))
+        return r, g, b
+    except ValueError:
+        return LED_ON_RGB
+
+
+def _default_indicator() -> ToolIndicator:
+    led_enabled = _parse_bool(os.environ.get("STACKCHAN_INDICATOR_LED", "1")) is not False
+    return ToolIndicator(
+        led=robot_tools.set_led if led_enabled and robot_tools is not None else None,   # never raises; returns ok/say
+        face=_send_thinking_face,
+        chip_file=os.environ.get("STACKCHAN_ACTIVE_TOOL_FILE", "").strip() or None,
+        led_on=_led_rgb(),
+    )
+
+
 class _Turn:
     def __init__(self, turns: "_Turns", session_id: object, seq: int) -> None:
         self._turns, self._session_id, self._seq = turns, session_id, seq
@@ -265,6 +324,7 @@ class LLMProvider(LLMProviderBase):
         *,
         client: HermesClient | None = None,
         tools_call: Callable[..., dict] | None = None,
+        indicator: ToolIndicator | None = None,
     ) -> None:
         env_name = str(config.get("api_key_env") or "API_SERVER_KEY")
         api_key = os.environ.get(env_name, "").strip()
@@ -286,6 +346,16 @@ class LLMProvider(LLMProviderBase):
         self._turns = _Turns()
         self.on_tool_started: Callable[[object, str, str], None] = _noop
         self.on_reply_started: Callable[[object], None] = _noop
+        self.on_turn_ended: Callable[[object], None] = _noop
+        self.indicator = None
+        if _parse_bool(config.get("tool_indicator", True)) is not False:
+            self.indicator = indicator or _default_indicator()
+            self.on_tool_started = self.indicator.on_tool_started
+            self.on_reply_started = self.indicator.on_reply_started
+            self.on_turn_ended = self.indicator.on_turn_ended
+        self._filler = _parse_bool(config.get("tool_filler", True)) is not False
+        fragments = config.get("tool_filler_tools", DEFAULT_FILLER_TOOLS)
+        self._filler_tools = tuple(str(f) for f in fragments) if isinstance(fragments, (list, tuple)) else DEFAULT_FILLER_TOOLS
         logger.info(f"HermesVoiceLLM ready (kid_mode_default={self._kid_default})")
 
     # xiaozhi-server calls this as a sync generator; each yielded string becomes a TTS chunk.
@@ -304,14 +374,19 @@ class LLMProvider(LLMProviderBase):
                 kid_mode, on_hit=self._on_filter_hit,
             )
             first = True
-            with closing(reply):
-                for chunk in reply:
-                    if turn.superseded:
-                        return
-                    if first:
-                        first = False
-                        self._notify(self.on_reply_started, session_id)
-                    yield chunk
+            try:
+                with closing(reply):
+                    for chunk in reply:
+                        if turn.superseded:
+                            return
+                        # A fixed ProviderText (the "Let me check." filler, a tool preamble) is not the
+                        # answer: the indicator stays up until the first real chunk.
+                        if first and not isinstance(chunk, ProviderText):
+                            first = False
+                            self._notify(self.on_reply_started, session_id)
+                        yield chunk
+            finally:
+                self._notify(self.on_turn_ended, session_id)
 
     def _respond(self, session_id, dialogue, user_text, room_view, kid_mode, turn) -> Iterator[str]:
         intent = match_voice_intent(user_text)
@@ -371,7 +446,7 @@ class LLMProvider(LLMProviderBase):
     def _ask_hermes(self, session_id, dialogue, user_text, room_view, kid_mode, turn) -> Iterator[str]:
         messages = self._messages(dialogue, user_text, room_view, kid_mode)
         header = session_header_value(SESSION_PREFIX, session_id)
-        spoke = False
+        spoke = fill_said = False
         try:
             with closing(self._client.stream(messages, header, **self._params)) as events:
                 for event in events:
@@ -380,6 +455,9 @@ class LLMProvider(LLMProviderBase):
                     if isinstance(event, ToolProgress):
                         if event.status == "running":
                             self._notify(self.on_tool_started, session_id, event.tool, event.label)
+                            if self._filler and not (spoke or fill_said) and self._is_slow(event.tool):
+                                fill_said = True
+                                yield ProviderText(FILLER_SAY)
                     else:
                         spoke = spoke or bool(event.text.strip())
                         yield event.text
@@ -391,6 +469,9 @@ class LLMProvider(LLMProviderBase):
             return
         if not spoke:
             yield NOTHING_TO_SAY_LINE
+
+    def _is_slow(self, tool: str) -> bool:
+        return any(fragment in tool for fragment in self._filler_tools)
 
     # -- plumbing ---------------------------------------------------------------------------
 

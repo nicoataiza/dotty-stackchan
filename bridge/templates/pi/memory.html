@@ -7,7 +7,7 @@
   {% if compressed %}
   <div class="alert dotty-alert mb-2 flex-col items-start" data-memory-compressed>
     <div class="font-semibold">
-      {% if compressed.reverted %}Compress made it bigger, so the original was put back.{% else %}Compressed{% endif %}
+      {% if compressed.grew %}Compress made it bigger. Nothing was removed, in case something new was saved meanwhile; restore the backup below to undo.{% else %}Compressed{% endif %}
       {{ compressed.used_before }} &rarr; {{ compressed.used_after }} of {{ compressed.cap }} characters
       ({{ compressed.before|length }} &rarr; {{ compressed.after|length }} entries). Backup: <span class="font-mono text-xs">{{ compressed.backup }}</span>
     </div>

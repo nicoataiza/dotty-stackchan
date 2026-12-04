@@ -32,15 +32,18 @@ In the container the provider needs: `voice_intents.py` (mount `custom-providers
 * **Kid Mode.** `DOTTY_KID_MODE_STATE` (default `/var/lib/dotty-bridge/state/kid-mode`): file absent gives `kid_mode_default`; a file that exists but is unreadable or not `true/false` turns the filter **on**.
 * **Memory ownership.** The container runs as root; after `remember` / `remember_person` the provider hands the files in `STACKCHAN_MEMORY_DIR` back to the directory's owner, so Hermes (the Pi user) can still read and lock them.
 
-## Phase 7 hook points
+## Hook points and the tool-use indicator
 
 ```python
 provider.on_tool_started = lambda session_id, tool, label: ...   # a tool began (Hermes, or a direct call)
 provider.on_reply_started = lambda session_id: ...               # first chunk of the reply goes to TTS
+provider.on_turn_ended = lambda session_id: ...                  # the turn is over, however it ended
 ```
+
+By default the three hooks drive `indicator.ToolIndicator` (config `tool_indicator: true`): the first tool of a turn lights the onboard LED (`STACKCHAN_INDICATOR_RGB`, default soft blue; off when the turn ends because stock firmware cannot read the colour back), sends the thinking face frame to the device that owns the session, and writes `STACKCHAN_ACTIVE_TOOL_FILE` for the dashboard chip. The LED goes through a one-thread worker so the voice turn never waits for it; a robot that is not connected is skipped; `tool_describe` / `tool_search` are quiet (LED yes, chip name no). `tool_filler` (default on) speaks "Let me check." once before a slow tool (`tool_filler_tools`, default fragments `web_`, `calendar_`).
 
 Hermes tool signal (verified against the Pi's Hermes): during a streamed chat completion Hermes sends `event: hermes.tool.progress` frames, `{"tool","emoji","label","toolCallId","status":"running"}` then `{"tool","toolCallId","status":"completed"}`. Hermes lazy-loads MCP tools, so a turn first shows `tool: tool_describe`, then the real tool (`mcp__voice__memory_lookup`, ...). Tools whose name starts with `_` are not sent, and `platforms.api_server.tool_progress_events: false` would switch the frames off. `HermesClient` surfaces them as `ToolProgress`; the provider calls `on_tool_started` on `running` only. Exceptions in hooks are logged and swallowed.
 
 ## Files
 
-`hermes_voice.py` (provider), `hermes_client.py` (HTTP + SSE, one error type), `tests/` (`pytest custom-providers/hermes_voice/tests`).
+`hermes_voice.py` (provider), `hermes_client.py` (HTTP + SSE, one error type), `indicator.py` (tool-use indicator), `tests/` (`pytest custom-providers/hermes_voice/tests`).

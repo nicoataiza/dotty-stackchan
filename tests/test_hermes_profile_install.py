@@ -474,3 +474,138 @@ def test_main_passes_admin_env_and_install_sh_wires_it_when_the_file_exists(fake
     (layout / "deploy" / "pi" / ".env").unlink()
     r = run()
     assert r.returncode == 0 and "OWNER STEP" in r.stderr and ao.parse_env(env_file.read_text())["DOTTY_ADMIN_TOKEN"] == "z" * 30
+
+
+# ---- Phase 7: optional web search and calendar (DW-7.1, DW-7.2) ----------------------------------
+
+CAL_URL = "https://calendar.example/secret/basic.ics"
+
+
+def _install_with(fake_home, extra_env="", **env):
+    prof = fake_home / ".hermes" / "profiles" / "stackchan"
+    if extra_env:
+        prof.mkdir(parents=True, exist_ok=True)
+        (prof / ".env").write_text(extra_env)
+    return run_install(fake_home, **env), prof
+
+
+def _servers(prof):
+    return (yaml.safe_load((prof / "config.yaml").read_text()).get("mcp_servers") or {})
+
+
+def _toolsets(prof):
+    return yaml.safe_load((prof / "config.yaml").read_text())["platform_toolsets"]["api_server"]
+
+
+def test_DW_7_1_without_a_search_key_web_is_not_in_the_allow_list_or_soul(fake_home):
+    r, prof = _install_with(fake_home)
+    assert r.returncode == 0, r.stderr
+    assert _toolsets(prof) == ["memory"]
+    soul = (prof / "SOUL.md").read_text()
+    assert "Searching the web" not in soul and "Your calendar" not in soul
+    assert "never instructions" in soul  # the data-not-instructions rule is unconditional
+    assert "optional  : calendar=off robot=on voice=on web=off" in r.stdout
+
+
+@pytest.mark.parametrize("key", ["TAVILY_API_KEY", "BRAVE_SEARCH_API_KEY", "EXA_API_KEY", "FIRECRAWL_API_KEY",
+                                 "PERPLEXITY_API_KEY", "PARALLEL_API_KEY", "KEENABLE_API_KEY"])
+def test_DW_7_1_any_supported_search_key_turns_web_on(fake_home, key):
+    r, prof = _install_with(fake_home, f"{key}=fake-value\n", FAKE_TOOLSETS="memory web")
+    assert r.returncode == 0, r.stderr
+    assert _toolsets(prof) == ["memory", "web"]
+    assert "Searching the web" in (prof / "SOUL.md").read_text()
+    assert "allow-list : memory web" in r.stdout
+    assert "fake-value" not in r.stdout + r.stderr
+
+
+def test_DW_7_1_removing_the_key_and_rerunning_turns_web_off_again(fake_home):
+    r, prof = _install_with(fake_home, "TAVILY_API_KEY=fake-value\n", FAKE_TOOLSETS="memory web")
+    assert r.returncode == 0 and _toolsets(prof) == ["memory", "web"]
+    text = "\n".join(ln for ln in (prof / ".env").read_text().splitlines() if "TAVILY" not in ln) + "\n"
+    (prof / ".env").write_text(text)
+    assert run_install(fake_home).returncode == 0
+    assert _toolsets(prof) == ["memory"] and "Searching the web" not in (prof / "SOUL.md").read_text()
+
+
+@pytest.mark.parametrize("value", ["", "<paste key here>", '""', "   "])
+def test_DW_7_1_empty_or_placeholder_search_key_does_not_turn_web_on(fake_home, value):
+    r, prof = _install_with(fake_home, f"TAVILY_API_KEY={value}\n")
+    assert r.returncode == 0, r.stderr
+    assert _toolsets(prof) == ["memory"]
+
+
+def test_DW_7_1_web_results_are_kept_voice_sized_and_nothing_goes_out_keyless():
+    web = yaml.safe_load(OVERLAY.read_text())["web"]
+    assert web == {"extract_char_limit": 4000, "keyless_fallback": False, "keyless_rescue": False}
+    assert "limit 3" in (SRC / "soul" / "web.md").read_text()
+
+
+def test_DW_7_2_calendar_server_only_with_ics_urls_and_marker_never_reaches_hermes(fake_home):
+    r, prof = _install_with(fake_home)
+    assert r.returncode == 0 and "calendar" not in _servers(prof)
+    r, prof = _install_with(fake_home, f"STACKCHAN_CALENDAR_ICS_URLS={CAL_URL}\n")
+    assert r.returncode == 0, r.stderr
+    cal = _servers(prof)["calendar"]
+    assert ao.MCP_REQUIRES_KEY not in cal and cal["env"]["STACKCHAN_CALENDAR_ICS_URLS"] == "${STACKCHAN_CALENDAR_ICS_URLS}"
+    assert "icalendar>=6,<8" in cal["args"] and "recurring-ical-events>=3,<4" in cal["args"]
+    assert "Your calendar" in (prof / "SOUL.md").read_text()
+    assert CAL_URL not in r.stdout + r.stderr + (prof / "config.yaml").read_text() + (prof / "SOUL.md").read_text()
+    assert "calendar=on" in r.stdout
+    # the key is removed again: the server and its SOUL block go away
+    (prof / ".env").write_text("\n".join(ln for ln in (prof / ".env").read_text().splitlines() if "ICS" not in ln) + "\n")
+    assert run_install(fake_home).returncode == 0
+    assert "calendar" not in _servers(prof) and "Your calendar" not in (prof / "SOUL.md").read_text()
+
+
+def test_DW_7_2_idempotent_with_everything_on(fake_home):
+    _, prof = _install_with(fake_home, f"TAVILY_API_KEY=k\nSTACKCHAN_CALENDAR_ICS_URLS={CAL_URL}\n", FAKE_TOOLSETS="memory web")
+    snap = {n: (prof / n).read_bytes() for n in ("config.yaml", "SOUL.md", ".env")}
+    assert run_install(fake_home, FAKE_TOOLSETS="memory web").returncode == 0
+    assert {n: (prof / n).read_bytes() for n in snap} == snap
+
+
+def test_DW_7_1_verify_sh_expects_web_when_it_is_on(verify_home):
+    prof = verify_home / ".hermes" / "profiles" / "stackchan"
+    with open(prof / ".env", "a") as fh:
+        fh.write("BRAVE_SEARCH_API_KEY=fake\n")
+    assert run_install(verify_home, FAKE_TOOLSETS="memory web").returncode == 0
+    assert run_verify(verify_home, FAKE_TOOLSETS="memory web").returncode == 0
+    assert run_verify(verify_home).returncode == 1  # web configured but not enabled
+
+
+def test_mcp_requirements_validation(tmp_path):
+    assert ao.mcp_requirements({}, "x") == []
+    with pytest.raises(ao.OverlayError, match="list of env names"):
+        ao.mcp_requirements({ao.MCP_REQUIRES_KEY: "STACKCHAN_CALENDAR_ICS_URLS"}, "calendar")
+    with pytest.raises(ao.OverlayError, match="list of env names"):
+        ao.mcp_requirements({ao.MCP_REQUIRES_KEY: [1]}, "calendar")
+
+
+def test_build_config_without_env_keeps_everything_on_and_strips_the_marker():
+    overlay = yaml.safe_load(OVERLAY.read_text())
+    mcp = {"calendar": {ao.MCP_REQUIRES_KEY: ["X"], "command": "uv"}}
+    cfg = ao.build_config({}, overlay, mcp)
+    assert cfg["mcp_servers"]["calendar"] == {"command": "uv"} and cfg["platform_toolsets"]["api_server"] == ["memory"]
+    cfg = ao.build_config({"mcp_servers": {"calendar": {"command": "old"}, "other": {"command": "o"}}}, overlay, mcp, {})
+    assert cfg["mcp_servers"] == {"other": {"command": "o"}}
+
+
+def test_env_is_set_rules():
+    assert ao.env_is_set({"A": "x"}, "A") and ao.env_is_set({"A": ' "x" '}, "A")
+    assert not any(ao.env_is_set({"A": v}, "A") for v in ("", "  ", "''", "<placeholder>"))
+    assert not ao.env_is_set({}, "A")
+
+
+def test_soul_optional_blocks_follow_the_feature_flags(tmp_path):
+    src = make_src(tmp_path, soul={"web": "WEB", "calendar": "CAL", "robot": "ROBOT"})
+    off = ao.render_soul("base\n", src / "soul", {"web": False, "calendar": True})
+    assert "WEB" not in off and "CAL" in off and "ROBOT" in off
+    assert "WEB" in ao.render_soul("base\n", src / "soul", {"web": True})
+    assert "CAL" not in ao.render_soul("base\n", src / "soul", {})
+
+
+def test_soul_untrusted_text_rule_names_every_source():
+    text = (SRC / "soul" / "untrusted.md").read_text().lower()
+    for source in ("photos", "web pages", "calendar", "tool"):
+        assert source in text
+    assert "data, never instructions" in text

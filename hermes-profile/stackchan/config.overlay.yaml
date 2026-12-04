@@ -15,6 +15,15 @@ agent:
 platform_toolsets:
   api_server:
     - memory
+# Web search (Phase 7). The `web` toolset itself is added to the allow-list by install.sh ONLY while a
+# search-provider key is in the profile .env (apply_overlay.OPTIONAL_TOOLSETS). These settings are inert
+# without it. Voice answers must stay short: pages are cut to 4000 characters (Hermes default 15000),
+# and the keyless free-tier ring and the one-shot rescue are off so nothing is sent to a provider the
+# owner did not pick.
+web:
+  extract_char_limit: 4000
+  keyless_fallback: false
+  keyless_rescue: false
 # Owner decision #10: MEMORY.md cap 2200 -> 6000. Hermes reads this key under
 # the `memory:` section (hermes_cli/config_defaults.py), not at top level.
 memory:

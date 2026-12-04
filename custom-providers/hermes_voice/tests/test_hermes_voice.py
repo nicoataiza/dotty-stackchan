@@ -38,6 +38,8 @@ BLOCKED = "I once met a man who sold cocaine."   # alert tier of the shared filt
 def _env(monkeypatch, tmp_path):
     monkeypatch.setenv("DOTTY_KID_MODE_STATE", str(tmp_path / "kid-mode"))
     monkeypatch.setenv("API_SERVER_KEY", "test-key")
+    monkeypatch.setenv("STACKCHAN_INDICATOR_LED", "0")        # never call the real LED helper from tests
+    monkeypatch.delenv("STACKCHAN_ACTIVE_TOOL_FILE", raising=False)
     monkeypatch.delenv("STACKCHAN_MEMORY_DIR", raising=False)
 
 

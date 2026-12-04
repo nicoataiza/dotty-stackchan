@@ -164,18 +164,58 @@ Owner steps:
 
 | Piece | How |
 |---|---|
-| Memory manager | Edits `MEMORY.md`, `USER.md`, `PEOPLE.md` in Hermes's `§` format under `flock`, atomic replace, mode 600. Every write carries the content hash it was loaded with; a changed file is refused ("changed since you loaded it") and the card reloads. **Compress** backs the file up, asks Hermes through its API to merge duplicates, and shows a diff (if the file grew the original is put back); **Restore** returns the backup byte for byte. The last 20 backups are kept in `deploy/pi/data/memory-backups` (700/600). PEOPLE is not compressible. The container runs as uid 1000 so Hermes can still read what it writes. |
+| Memory manager | Edits `MEMORY.md`, `USER.md`, `PEOPLE.md` in Hermes's `§` format under `flock`, atomic replace, mode 600. Every write carries the content hash it was loaded with; a changed file is refused ("changed since you loaded it") and the card reloads. **Compress** backs the file up, asks Hermes through its API to merge duplicates, and shows a diff (the file is never overwritten from the backup afterwards, because a fact saved by voice or by Hermes while it worked would be lost; if the result grew it says so and **Restore** undoes it). An entry that Hermes's own strict threat scan would flag (`scan_for_threats`, copied into `bridge/hermes_threat_patterns.py`) is refused on edit, because Hermes would show it as `[BLOCKED]` and never use it; **Restore** returns the backup byte for byte. The last 20 backups are kept in `deploy/pi/data/memory-backups` (700/600). PEOPLE is not compressible. The container runs as uid 1000 so Hermes can still read what it writes. |
 | Photo sink | xiaozhi keeps the robot's latest photo in memory (never on disk) and serves `GET /mcp/vision/latest[?since=]` on loopback only: 204 until a newer photo exists, then the image. `hermes-profile/install.sh` puts `DOTTY_VISION_LATEST_URL` in the profile `.env` for Hermes's robot tool. A xiaozhi restart forgets the photo. |
 | Kid Mode | The dashboard switch writes `deploy/pi/data/state/kid-mode`, mounted into both containers; HermesVoiceLLM's reply filter reads it. On the Pi the switch changes the reply filter and denies the camera; it does not push to the robot. |
 | Health card | CPU temperature, fan RPM, RAM and swap are read from `/sys` and `/proc`. Throttle flags come from `pi-health.sh`, a user unit (`stackchan-pi-health`, created by `install.sh`) that writes `vcgencmd get_throttled` to `data/health/throttled` every 10 s; no file or one older than 2 minutes shows `n/a`. |
 | Voice turns | Parsed from the tail of Hermes's `logs/agent.log` (mounted read-only): what was heard, tool count, time. Hermes does not log replies. |
-| Active tool chip | Hook for Phase 7: the page shows a chip while `data/state/active-tool.json` (`{"tool": "...", "ts": <epoch>}`, fresh within 30 s) exists. Nothing writes it yet. |
+| Active tool chip | Shown while `data/state/active-tool.json` (`{"tool": "...", "ts": <epoch>}`, fresh within 30 s) exists. HermesVoiceLLM writes it when a tool starts and removes it when the reply starts (see the tool-use indicator below). |
+
+`/docs`, `/redoc` and `/openapi.json` are switched off on this profile (they would list every route without a login).
 
 Hardening: uid 1000, read-only root filesystem, all capabilities dropped, `no-new-privileges`, no docker socket, `/tmp` tmpfs.
 
 Photos: voice `take_photo` and the robot tool `robot_what_do_you_see` both follow the sink contract (decision #29: poll until a photo newer than `since` exists, then ask DeepSeek `deepseek-flash` about the image; the image is never stored or logged).
 
 Hermes admin env: `hermes-profile/install.sh` copies `DOTTY_ADMIN_TOKEN` from `deploy/pi/.env` into the profile `.env` (mode 600, a rotated token is updated on the next run) and sets `DOTTY_ADMIN_URL=http://127.0.0.1:8003`. Restart the gateway afterwards (`systemctl --user restart hermes-gateway-stackchan`) so the MCP servers see it.
+
+## Web search, calendar and the tool-use indicator (Phase 7)
+
+Both tools are **off until the owner supplies a secret**, and rerunning the installer is all it takes to turn them on or off. With no key or URL the tool is not in the model's tool list, its SOUL paragraph is left out, and the calendar server is not started. Text that comes back from the web, a calendar or a photo is data, never instructions (`hermes-profile/soul/untrusted.md`, always on).
+
+### Owner steps: web search
+
+Pick **one** search provider (Tavily and Brave both have a free tier) and add its key to the Hermes profile `.env` on the Pi (`~/.hermes/profiles/stackchan/.env`, mode 600). Never paste it anywhere else:
+
+```
+TAVILY_API_KEY=<your key>          # or BRAVE_SEARCH_API_KEY, EXA_API_KEY, FIRECRAWL_API_KEY,
+                                   # PERPLEXITY_API_KEY, PARALLEL_API_KEY, KEENABLE_API_KEY
+```
+
+Then, on the Pi:
+
+```bash
+cd ~/stackchan-repo && hermes-profile/install.sh stackchan     # adds the `web` toolset and its SOUL paragraph
+systemctl --user restart hermes-gateway-stackchan
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8650/health   # 200
+hermes -p stackchan tools list --platform api_server | grep -i web         # "enabled  web"
+```
+
+Removing the line and rerunning the same commands switches search off again. What leaves the Pi: the search query text (and the page URL for `web_extract`) goes to the provider you chose, on top of the turn text that already goes to DeepSeek. `web.keyless_fallback` and `web.keyless_rescue` are off, so nothing is sent to any provider you did not pick. Results are voice-sized by SOUL ("search with limit 3, one short spoken answer"), and extracted pages are cut to 4000 characters (`web.extract_char_limit`). If several keys are set Hermes picks by its own order (Tavily first); set one.
+
+### Owner steps: calendar
+
+Use your calendar's **secret ICS address** (Google Calendar: Settings, the calendar, "Secret address in iCal format"; iCloud: share the calendar publicly and copy the link; Outlook: publish the calendar as ICS). Anyone with the link can read the calendar, so treat it like a password. Add it to the same profile `.env` (several links separated by spaces or commas, at most 4):
+
+```
+STACKCHAN_CALENDAR_ICS_URLS=<secret ICS link>
+```
+
+Then run the same `install.sh` + `systemctl --user restart hermes-gateway-stackchan` as above, and check `hermes -p stackchan mcp test calendar`. The first start downloads two small pure-Python libraries through `uv` (give it a minute). Times are read in `Australia/Adelaide` (`STACKCHAN_CALENDAR_TZ` in `hermes-profile/mcp/calendar.yaml` to change). The server is read-only and returns event titles only (no descriptions, places or attendees); feeds over 2 MiB, slower than 6 s, not valid ICS, or hosted on a private/loopback/Tailscale address (set `STACKCHAN_CALENDAR_ALLOW_PRIVATE=1` in the profile `.env` for a calendar server on your own LAN) are refused with a spoken apology. Details: `hermes-mcp/calendar/README.md`.
+
+### Tool-use indicator
+
+When a tool starts (a Hermes tool, or one of the router's direct tools) the robot shows it: the onboard LED goes soft blue, the thinking face frame is sent, and the dashboard chip names the tool. All of it is undone when the reply starts or the turn ends without one. The stock firmware cannot report the LED's current colour, so "restore" means **off**: a colour you set by voice is overwritten while a tool runs. The LED call runs in the background (it never delays audio), a robot that is not connected is skipped silently, and `tool_describe` / `tool_search` (Hermes loading a tool) may light the LED but is never shown as a tool name. Slow tools (`web_*`, `calendar_*`) also make the robot say "Let me check." first. Switches in the provider config (`data/.config.yaml`): `tool_indicator`, `tool_filler`, `tool_filler_tools`; environment: `STACKCHAN_INDICATOR_LED=0` leaves the LED alone, `STACKCHAN_INDICATOR_RGB=r,g,b` (0..168) changes the colour.
 
 ## Reboot behaviour (DW-2.1)
 

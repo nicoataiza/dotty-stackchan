@@ -26,6 +26,15 @@ def is_pi_profile(environ: Mapping[str, str] = os.environ) -> bool:
 PI_PROFILE = is_pi_profile()
 
 
+def api_docs_kwargs(pi: bool = PI_PROFILE) -> dict[str, None]:
+    """FastAPI arguments that switch off ``/docs``, ``/redoc`` and ``/openapi.json`` on the Pi profile.
+
+    They are served without a login and list every route (including the admin ones), so a LAN-exposed
+    dashboard must not offer them. Other deploys keep FastAPI's defaults.
+    """
+    return {"docs_url": None, "redoc_url": None, "openapi_url": None} if pi else {}
+
+
 def require_login(environ: Mapping[str, str] = os.environ) -> None:
     """Raise ``LoginConfigError`` unless DOTTY_DASHBOARD_USER and DOTTY_DASHBOARD_PASS are usable
     (deploy/pi/.env calls them DASHBOARD_USER / DASHBOARD_PASS; compose maps them)."""

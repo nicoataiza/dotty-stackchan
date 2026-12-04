@@ -26,6 +26,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 import unicodedata
 from typing import Any, Callable
@@ -265,6 +266,9 @@ def _robot_look(args: dict[str, Any], deadline: _Deadline) -> dict[str, Any]:
 
 # --- robot_what_do_you_see --------------------------------------------------------------
 _last_photo_at: list[float] = [float("-inf")]
+# The MCP server runs each call in a worker thread, so two photo requests can arrive together: the
+# rate-limit check and the set that follows it must be one step, or both would take a photo.
+_photo_lock = threading.Lock()
 
 
 def _reset_state() -> None:
@@ -342,15 +346,18 @@ def _robot_what_do_you_see(args: dict[str, Any], deadline: _Deadline) -> dict[st
         return _fail("I can't see properly right now.", error="vision_not_configured")
     _admin_url()  # fail fast when unconfigured, before burning the rate-limit slot
     now = time.monotonic()
-    wait = PHOTO_MIN_GAP_S - (now - _last_photo_at[0])
-    if wait > 0:
-        return _fail("Give me a few seconds before another photo.", error="rate_limited", retry_after_s=round(wait, 1))
-    previous, _last_photo_at[0] = _last_photo_at[0], now
+    with _photo_lock:
+        wait = PHOTO_MIN_GAP_S - (now - _last_photo_at[0])
+        if wait > 0:
+            return _fail("Give me a few seconds before another photo.", error="rate_limited", retry_after_s=round(wait, 1))
+        previous, _last_photo_at[0] = _last_photo_at[0], now
     since = time.time() - 1.0
     try:
         _admin_post("/xiaozhi/admin/take-photo", {"question": question}, deadline)
     except _ToolError:
-        _last_photo_at[0] = previous  # no photo was taken, so don't make the retry wait
+        with _photo_lock:
+            if _last_photo_at[0] == now:  # still our slot: no photo was taken, so don't make the retry wait
+                _last_photo_at[0] = previous
         raise
     seen = _fetch_latest_photo(vision, since, deadline)
     text = seen if isinstance(seen, str) else _describe(seen[0], seen[1], question, key, deadline)

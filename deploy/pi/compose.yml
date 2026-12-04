@@ -33,8 +33,11 @@ services:
       - DOTTY_VISION_SINK=1
       - PERSONA=default
       # HermesVoiceLLM: the router (voice_intents.py) and the direct tool library are mounted below.
-      - PYTHONPATH=/opt/stackchan/pi_voice:/opt/stackchan/voice
+      - PYTHONPATH=/opt/stackchan/pi_voice:/opt/stackchan/voice:/opt/stackchan/robot
       - DOTTY_ADMIN_URL=http://127.0.0.1:8003
+      # Tool-use indicator (Phase 7): the dashboard's active-tool chip file lives in the shared state dir
+      # (mounted rw below); the LED goes out through the robot library's set_led over the admin route.
+      - STACKCHAN_ACTIVE_TOOL_FILE=/data/state/active-tool.json
       # The direct `remember` path writes the same files Hermes uses (decided: cap 6000 chars).
       - STACKCHAN_MEMORY_DIR=/data/hermes-memories
       - STACKCHAN_MEMORY_CHAR_LIMIT=6000
@@ -54,6 +57,7 @@ services:
       - ../../custom-providers/openai_compat:/opt/xiaozhi-esp32-server/core/providers/llm/openai_compat:ro
       - ../../custom-providers/pi_voice:/opt/stackchan/pi_voice:ro
       - ../../hermes-mcp/voice:/opt/stackchan/voice:ro
+      - ../../hermes-mcp/robot:/opt/stackchan/robot:ro      # set_led for the tool-use indicator
       # Hermes memory (MEMORY.md, PEOPLE.md, locks), read-write. The Pi user owns it; the provider
       # hands root-created files back to that owner. `install.sh` creates the directory.
       - ${HERMES_MEMORY_DIR:-${HOME}/.hermes/profiles/stackchan/memories}:/data/hermes-memories
@@ -115,7 +119,7 @@ services:
       - STACKCHAN_MEMORY_DIR=/data/hermes-memories
       - STACKCHAN_BACKUP_DIR=/data/memory-backups
       - STACKCHAN_HERMES_LOG_DIR=/data/hermes-logs
-      - STACKCHAN_ACTIVE_TOOL_FILE=/data/state/active-tool.json   # Phase 7 writes it; the chip shows it
+      - STACKCHAN_ACTIVE_TOOL_FILE=/data/state/active-tool.json   # HermesVoiceLLM writes it while a tool runs; the chip shows it
       - STACKCHAN_HEALTH_DIR=/data/health
       - STACKCHAN_AVATAR_DIR=/data/avatar
       - DOTTY_VISION_LATEST_URL=http://127.0.0.1:8003/mcp/vision/latest

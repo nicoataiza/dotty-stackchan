@@ -35,6 +35,8 @@ source = [
 omit = [
     "*/tests/*",
     "*/__init__.py",
+    # Vendored from Hermes (MIT, see the file header); covered by the parity test against a Hermes checkout.
+    "bridge/hermes_threat_patterns.py",
 ]
 
 [tool.coverage.report]
