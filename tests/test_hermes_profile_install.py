@@ -504,7 +504,7 @@ def test_DW_7_1_without_a_search_key_web_is_not_in_the_allow_list_or_soul(fake_h
     soul = (prof / "SOUL.md").read_text()
     assert "Searching the web" not in soul and "Your calendar" not in soul
     assert "never instructions" in soul  # the data-not-instructions rule is unconditional
-    assert "optional  : calendar=off robot=on voice=on web=off" in r.stdout
+    assert "optional  : apps=on calendar=off robot=on voice=on web=off" in r.stdout
 
 
 @pytest.mark.parametrize("key", ["TAVILY_API_KEY", "BRAVE_SEARCH_API_KEY", "EXA_API_KEY", "FIRECRAWL_API_KEY",
@@ -650,3 +650,20 @@ def test_soul_untrusted_text_rule_names_every_source():
     for source in ("photos", "web pages", "calendar", "tool"):
         assert source in text
     assert "data, never instructions" in text
+
+
+def test_apps_server_is_wired_to_the_dashboards_state_file_and_the_soul_names_its_tools():
+    """hermes-profile/mcp/apps.yaml reaches the file the dashboard container mounts; no secrets cross."""
+    cfg = yaml.safe_load((SRC / "mcp" / "apps.yaml").read_text())
+    server = ROOT / "hermes-mcp" / "apps" / "stackchan_apps" / "server.py"
+    assert server.is_file() and cfg["args"][-1] == "${userHome}/stackchan-repo/hermes-mcp/apps/stackchan_apps/server.py"
+    assert cfg["env"] == {"STACKCHAN_FOCUS_TIMER_FILE": "${userHome}/stackchan-repo/deploy/pi/data/state/focus-timer.json"}
+    compose = (ROOT / "deploy" / "pi" / "compose.yml").read_text()
+    assert "- ./data/state:/data/state" in compose and "STACKCHAN_FOCUS_TIMER_FILE=/data/state/focus-timer.json" in compose
+    assert "COPY hermes-mcp/apps ./hermes-mcp/apps" in (ROOT / "deploy" / "pi" / "Dockerfile.dashboard").read_text()
+    assert "requires" not in str(cfg) and "KEY" not in str(cfg["env"]) and "TOKEN" not in str(cfg["env"])
+    soul = (SRC / "soul" / "apps.md").read_text()
+    for tool in ("focus_timer_start", "focus_timer_stop", "focus_timer_status", "focus_timer_extend"):
+        assert tool in soul
+    assert "Always call the tool" in soul and "never guess" in soul
+    assert "apps" in ao.features({"apps": cfg}, {}) and ao.features({"apps": cfg}, {})["apps"] is True

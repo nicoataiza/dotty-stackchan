@@ -8,7 +8,7 @@
     </span>
   </div>
 
-  <div class="text-xs text-base-content/60 mt-3 mb-1 px-1">Talk</div>
+  <div class="text-xs text-base-content/60 mt-4 mb-1 px-1">Talk</div>
   <form hx-post="/ui/actions/say" hx-target="#pi-robot-result" hx-swap="innerHTML"
         hx-disabled-elt="find button, find input"
         hx-on::after-request="if(event.detail.successful){this.reset();}"
@@ -18,35 +18,35 @@
     <button type="submit" class="btn btn-primary min-h-12">Send</button>
   </form>
 
-  <div class="text-xs text-base-content/60 mt-3 mb-1 px-1">Head</div>
+  <div class="text-xs text-base-content/60 mt-4 mb-1 px-1">Head</div>
   <form hx-post="/ui/pi/actions/look" hx-target="#pi-robot-result" hx-swap="innerHTML"
-        hx-disabled-elt="find button" class="flex flex-wrap items-end gap-2">
-    <label class="form-control"><span class="text-xs text-base-content/60">Yaw (-90 left .. 90 right)</span>
-      <input type="number" name="yaw" value="0" min="-90" max="90" class="input input-bordered input-sm w-28" required></label>
-    <label class="form-control"><span class="text-xs text-base-content/60">Pitch (3 down .. 85 up)</span>
-      <input type="number" name="pitch" value="45" min="3" max="85" class="input input-bordered input-sm w-28" required></label>
+        hx-disabled-elt="find button" class="grid grid-cols-[1fr_1fr_auto] items-end gap-2">
+    <label class="form-control"><span class="text-xs text-base-content/60">Yaw (-90 left, 90 right)</span>
+      <input type="number" name="yaw" value="0" min="-90" max="90" class="input input-bordered input-sm w-full" required></label>
+    <label class="form-control"><span class="text-xs text-base-content/60">Pitch (3 down, 85 up)</span>
+      <input type="number" name="pitch" value="45" min="3" max="85" class="input input-bordered input-sm w-full" required></label>
     <button type="submit" class="btn btn-outline btn-sm">Look</button>
   </form>
 
-  <div class="text-xs text-base-content/60 mt-3 mb-1 px-1">LED</div>
+  <div class="text-xs text-base-content/60 mt-4 mb-1 px-1">LED</div>
   <form hx-post="/ui/pi/actions/led" hx-target="#pi-robot-result" hx-swap="innerHTML"
-        hx-disabled-elt="find button" class="flex flex-wrap items-end gap-2">
+        hx-disabled-elt="find button" class="grid grid-cols-2 items-end gap-2">
     <label class="form-control"><span class="text-xs text-base-content/60">Colour</span>
-      <select name="color" class="select select-bordered select-sm">
+      <select name="color" class="select select-bordered select-sm w-full">
         {% for c in ["red","orange","yellow","green","cyan","blue","purple","pink","magenta","white","warm white"] %}<option>{{ c }}</option>{% endfor %}
       </select></label>
     <label class="form-control"><span class="text-xs text-base-content/60">Brightness (0-80)</span>
-      <input type="number" name="brightness" value="40" min="0" max="80" class="input input-bordered input-sm w-24"></label>
+      <input type="number" name="brightness" value="40" min="0" max="80" class="input input-bordered input-sm w-full"></label>
     <button type="submit" class="btn btn-outline btn-sm">Set</button>
     <button type="submit" name="off" value="1" class="btn btn-ghost btn-sm">Off</button>
   </form>
 
-  <div class="text-xs text-base-content/60 mt-3 mb-1 px-1">Songs</div>
-  <div id="songs-list" hx-get="/ui/songs" hx-trigger="load" hx-sync="this:drop" hx-swap="innerHTML">
+  <div class="text-xs text-base-content/60 mt-4 mb-1 px-1">Songs</div>
+  <div id="songs-list" hx-get="/ui/songs" hx-trigger="load" hx-sync="this:drop" hx-swap="innerHTML" hx-target="this">
     <div class="text-xs text-base-content/40 text-center py-2">Loading...</div>
   </div>
 
-  <div class="text-xs text-base-content/60 mt-3 mb-1 px-1">Camera</div>
+  <div class="text-xs text-base-content/60 mt-4 mb-1 px-1">Camera</div>
   {% if kid_mode %}
   <div class="text-xs text-base-content/50 px-1" data-field="camera">Kid Mode is on, so the camera is denied.</div>
   {% else %}
@@ -56,7 +56,8 @@
     <span id="pi-photo-wait" class="htmx-indicator text-xs text-base-content/60">waiting for the robot...</span>
   </form>
   {% endif %}
-  <div id="pi-photo" hx-get="/ui/pi/photo-card" hx-trigger="load" hx-swap="innerHTML" class="mt-2"></div>
+  <div id="pi-photo" hx-get="/ui/pi/photo-card" hx-trigger="load" hx-swap="innerHTML" hx-target="this" class="mt-2"></div>
 
   <div id="pi-robot-result" class="mt-3 empty:hidden"></div>
+  <div id="dance-result" class="mt-2 empty:hidden"></div>
 </div>

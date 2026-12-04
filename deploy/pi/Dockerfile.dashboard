@@ -10,6 +10,7 @@ COPY bridge ./bridge
 COPY custom-providers/textUtils.py ./custom-providers/textUtils.py
 COPY hermes-mcp/robot ./hermes-mcp/robot
 COPY hermes-mcp/voice ./hermes-mcp/voice
+COPY hermes-mcp/apps ./hermes-mcp/apps
 COPY docs/stock-firmware-tools.json ./docs/stock-firmware-tools.json
 RUN printf 'pi' > /app/.bridge-version && useradd --uid 1000 --no-create-home --shell /usr/sbin/nologin dashboard
 USER 1000:1000

@@ -308,7 +308,8 @@ def _tools_inventory() -> dict:
     except (OSError, ValueError, KeyError, TypeError):
         device = []
     hermes = []
-    for package, module in (("voice", "stackchan_voice.tools"), ("robot", "stackchan_robot.tools")):
+    for package, module in (("voice", "stackchan_voice.tools"), ("robot", "stackchan_robot.tools"),
+                            ("apps", "stackchan_apps.tools")):
         try:
             hermes += [{"name": n, "about": spec["description"].split(". ")[0][:140]}
                        for n, spec in _import_tools(package, module).TOOLS.items()]

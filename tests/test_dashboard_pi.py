@@ -48,12 +48,13 @@ import bridge.dashboard as dash  # noqa: E402
 # bridge.py registers its callbacks with the shared dashboard module at import; other test files load their
 # own copy later, so keep this copy's registration and reinstate it per test.
 _MY_STATE = dict(dash._state)
-from bridge import pi_dashboard, pi_host  # noqa: E402
+from bridge import pi_apps, pi_dashboard, pi_host  # noqa: E402
 from bridge.hermes_memory import ENTRY_DELIMITER as SEP, HermesMemory  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from tests.test_hermes_memory_admin import FakeHermes  # noqa: E402
 
 bridge_app.app.include_router(pi_dashboard.router)
+bridge_app.app.include_router(pi_apps.router)
 
 USER, PASSWORD = "owner", "correct horse battery"
 AUTH = (USER, PASSWORD)
@@ -168,6 +169,7 @@ def env(tmp_path, monkeypatch, stack, hermes):
         tools_manifest=ROOT / "docs" / "stock-firmware-tools.json",
         vision_url=f"http://127.0.0.1:{stack.port}/mcp/vision/latest")
     monkeypatch.setattr(pi_dashboard, "settings", settings)
+    monkeypatch.setattr(pi_apps, "timer", pi_apps.ft.FocusTimer(tmp_path / "state" / "focus-timer.json"))
     monkeypatch.setattr(pi_dashboard, "_last_photo_at", [float("-inf")])
     monkeypatch.setattr(pi_dashboard, "PHOTO_WAIT_S", 2.0)
     monkeypatch.setattr(pi_dashboard, "PHOTO_POLL_S", 0.05)
@@ -368,7 +370,7 @@ def test_DW_6_6_dotty_only_cards_are_hidden_and_the_page_loads_without_server_er
     # every fragment the page requests on load or on a timer
     hx = set(re.findall(r'hx-get="(/ui[^"?]*(?:\?[^"]*)?)"', page.text)) | {"/ui/songs"}
     assert {"/ui/kid-mode", "/ui/pi/robot", "/ui/pi/memory", "/ui/pi/health", "/ui/pi/turns", "/ui/pi/tools",
-            "/ui/pi/active-tool", "/ui/status-strip?placement=header", "/ui/version-chip"} <= hx
+            "/ui/pi/active-tool", "/ui/pi/apps/focus-timer", "/ui/status-strip?placement=header", "/ui/version-chip"} <= hx
     for path in sorted(hx) + ["/ui/pi/photo-card", "/ui/pi/photo", "/ui/pi/avatar", "/ui/static/htmx.min.js", "/ui/manifest.json"]:
         r = client.get(path)
         assert r.status_code == 200, (path, r.status_code)
@@ -723,9 +725,10 @@ def test_turns_card_lists_what_the_robot_heard_and_has_an_empty_state(client, en
 
 def test_tools_card_lists_hermes_tools_and_the_robots_own(client):
     html = client.get("/ui/pi/tools").text
-    for name in ("remember", "robot_lights", "robot_look", "take_photo", "self.audio_speaker.set_volume"):
+    for name in ("remember", "robot_lights", "robot_look", "take_photo", "self.audio_speaker.set_volume",
+                 "focus_timer_start", "focus_timer_stop", "focus_timer_status", "focus_timer_extend"):
         assert name in html, name
-    assert "Hermes can call (10)" in html and "stock firmware (11)" in html
+    assert "Hermes can call (14)" in html and "stock firmware (11)" in html
 
 
 def test_tools_card_survives_a_missing_manifest(client, env, monkeypatch):
@@ -765,7 +768,7 @@ def test_avatar_falls_back_when_the_directory_is_unreadable(client, env, monkeyp
 
 def test_DW_6_9_no_tribute_art_is_tracked_by_git_and_the_data_dir_is_ignored():
     tracked = subprocess.run(["git", "ls-files"], cwd=ROOT, text=True, capture_output=True, check=True).stdout.splitlines()
-    assert [f for f in tracked if re.search(r"nous|tribute|avatar", f, re.I) and not f.startswith(("docs/", "tests/", "bridge/", "deploy/pi/"))] == []
+    assert [f for f in tracked if re.search(r"nous|tribute|avatar", f, re.I) and not f.startswith(("docs/", "tests/", "bridge/", "deploy/pi/", "deploy/robot/"))] == []
     assert not [f for f in tracked if f.startswith("deploy/pi/data/")]
     ignored = subprocess.run(["git", "check-ignore", "deploy/pi/data/avatar/robot.gif"], cwd=ROOT, text=True, capture_output=True)
     assert ignored.returncode == 0

@@ -125,6 +125,9 @@ services:
       - STACKCHAN_ACTIVE_TOOL_FILE=/data/state/active-tool.json   # HermesVoiceLLM writes it while a tool runs; the chip shows it
       - STACKCHAN_HEALTH_DIR=/data/health
       - STACKCHAN_AVATAR_DIR=/data/avatar
+      # The focus timer's state: Hermes's apps MCP server reads and writes the same file on the host (deploy/pi/data/state).
+      # This process also runs the expiry watcher that has the robot say the timer is done.
+      - STACKCHAN_FOCUS_TIMER_FILE=/data/state/focus-timer.json
       - DOTTY_VISION_LATEST_URL=http://127.0.0.1:8003/mcp/vision/latest
       - CONVO_LOG_DIR=/tmp/convo
     healthcheck:

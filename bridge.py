@@ -478,11 +478,14 @@ async def lifespan(app: FastAPI):
                 log.exception("startup resync failed")
 
         task = asyncio.create_task(_delayed(), name="bridge-startup-resync")
+    # The Pi's focus timer: this process is the one place its end is detected and announced (bridge/pi_apps.py).
+    watcher = asyncio.create_task(_pi_apps.watch_focus_timer(), name="focus-timer-watcher") if PI_PROFILE else None
     try:
         yield
     finally:
-        if task is not None and not task.done():
-            task.cancel()
+        for pending in (task, watcher):
+            if pending is not None and not pending.done():
+                pending.cancel()
 
 
 app = FastAPI(title="Dotty Bridge", lifespan=lifespan, **api_docs_kwargs())
@@ -508,8 +511,10 @@ except Exception:
 
 if PI_PROFILE:
     # Not in the try block above: a Pi dashboard without its Pi cards must fail loudly, not half-load.
+    from bridge import pi_apps as _pi_apps
     from bridge.pi_dashboard import router as _pi_router
     app.include_router(_pi_router)
+    app.include_router(_pi_apps.router)
 
 # Vendored JS/CSS + PWA icons for the dashboard. Served same-origin so we
 # can attach SRI to the <script>/<link> tags and drop the third-party

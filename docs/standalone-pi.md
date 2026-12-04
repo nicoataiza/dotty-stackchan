@@ -179,6 +179,14 @@ Photos: voice `take_photo` and the robot tool `robot_what_do_you_see` both follo
 
 Hermes admin env: `hermes-profile/install.sh` copies `DOTTY_ADMIN_TOKEN` from `deploy/pi/.env` into the profile `.env` (mode 600, a rotated token is updated on the next run) and sets `DOTTY_ADMIN_URL=http://127.0.0.1:8003`. Restart the gateway afterwards (`systemctl --user restart hermes-gateway-stackchan`) so the MCP servers see it.
 
+### Apps tab and the focus timer
+
+The dashboard has four tabs (Robot, Apps, Memory, System): a bar under the thumb on a phone, a row under the header on a desktop. **Apps** holds small apps that the phone and the robot share; the first is a **focus timer**: a big countdown, presets (5, 15, 25, 50 minutes), a custom length (1 to 180), **Stop** and **+5 min**, and a header chip with the time left that follows you across tabs.
+
+Start and stop from either side, interchangeably: "Hey Jenny, start a 25 minute focus timer" / "stop the timer" / "how long is left?" / "add five minutes" go through Hermes' `apps` MCP server (`hermes-mcp/apps`, four `focus_timer_*` tools), the phone buttons through the dashboard. Both change one state file (`deploy/pi/data/state/focus-timer.json`, locked and written atomically), so they cannot disagree and the timer survives restarts. A change made by voice reaches the phone within about a second (the panel polls once a second and the server answers 204 until something changed; the countdown itself ticks in the browser). Details, auth reasoning and limits: `hermes-mcp/apps/README.md`.
+
+**When it ends:** the dashboard process (it must be running: `docker compose --profile dashboard up -d dashboard`) announces it once. The phone shows "Time's up", changes the header chip, and, if the page is open and has been touched, beeps and vibrates (switch it off on the page). The robot says "Your 25 minute focus timer is done." **only if it is in a conversation**: its connection to the Pi opens when you say the wake word and closes after, and there is no server-side way to make an idle robot speak or light up (the admin `say` route answers 503). The phone then says the robot was asleep. A phone with the screen off or the tab in the background does not beep (browsers stop the page); opening it shows the finished timer.
+
 ## Web search, calendar and the tool-use indicator (Phase 7)
 
 Both tools are **off until the owner supplies a secret** (web search can alternatively be switched on with the keyless opt-in below), and rerunning the installer is all it takes to turn them on or off. With no key or URL the tool is not in the model's tool list, its SOUL paragraph is left out, and the calendar server is not started. Text that comes back from the web, a calendar or a photo is data, never instructions (`hermes-profile/soul/untrusted.md`, always on).

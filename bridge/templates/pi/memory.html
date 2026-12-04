@@ -17,13 +17,13 @@
 
   {% for name, item in views.items() %}
   <details class="mb-2 border border-base-300 rounded-box" data-memory-target="{{ name }}" {% if open_target == name or (not open_target and loop.first) %}open{% endif %}>
-    <summary class="cursor-pointer px-3 py-2 flex items-center gap-3">
+    <summary class="cursor-pointer px-3 py-2 flex flex-wrap items-center gap-x-3 gap-y-1">
       <span class="font-semibold text-sm">{{ name }}</span>
       {% if item.view %}
-      <progress class="progress {% if item.view.used > item.view.cap %}progress-error{% elif item.view.used * 10 >= item.view.cap * 9 %}progress-warning{% else %}progress-primary{% endif %} w-32"
+      <progress class="progress {% if item.view.used > item.view.cap %}progress-error{% elif item.view.used * 10 >= item.view.cap * 9 %}progress-warning{% else %}progress-primary{% endif %} flex-1 min-w-[5rem] max-w-[10rem]"
                 value="{{ item.view.used }}" max="{{ item.view.cap }}"></progress>
-      <span class="text-xs font-mono" data-usage>{{ item.view.used }} / {{ item.view.cap }}</span>
-      <span class="text-xs text-base-content/50">{{ item.view.entries|length }} entr{{ 'y' if item.view.entries|length == 1 else 'ies' }}</span>
+      <span class="text-xs font-mono whitespace-nowrap" data-usage>{{ item.view.used }} / {{ item.view.cap }}</span>
+      <span class="text-xs text-base-content/50 whitespace-nowrap">{{ item.view.entries|length }} entr{{ 'y' if item.view.entries|length == 1 else 'ies' }}</span>
       {% endif %}
     </summary>
     <div class="px-3 pb-3">
@@ -39,7 +39,7 @@
             <input type="hidden" name="target" value="{{ name }}">
             <input type="hidden" name="index" value="{{ loop.index0 }}">
             <input type="hidden" name="expected_hash" value="{{ item.view.hash }}">
-            <textarea name="text" rows="{{ [2, [6, entry.count('\n') + 2]|min]|max }}" class="textarea textarea-bordered text-sm w-full" required>{{ entry }}</textarea>
+            <textarea name="text" rows="{{ [2, [8, entry.count('\n') + entry|length // 26 + 1]|min]|max }}" class="textarea textarea-bordered text-sm w-full" required>{{ entry }}</textarea>
             <div class="flex gap-2">
               <button type="submit" class="btn btn-primary btn-xs">Save</button>
               <button type="button" class="btn btn-ghost btn-xs text-error"
