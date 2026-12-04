@@ -173,6 +173,114 @@ def _dotty_conn_device_id(conn, fallback: str = "") -> str:
     return (getattr(conn, "headers", {}) or {}).get("device-id", "") or fallback
 
 
+# DOTTY-PATCH: GET /xiaozhi/apps/focus-timer. The robot (idle, no WebSocket) polls this to draw the focus timer on
+# her screen and to alert when it ends. READ-ONLY on purpose: it never takes the timer's lock and never writes. This
+# process runs as root while the file belongs to the host user (the dashboard and Hermes replace it atomically), so
+# any write here would hand them a root-owned file they cannot replace. It reads the file once and settles an
+# expired timer in memory only. The record rules mirror hermes-mcp/apps/stackchan_apps/focus_timer.py (_coerce/view);
+# tests/test_focus_timer_endpoint.py pins the two together.
+import json as _json
+import math as _math
+import re as _re
+import stat as _stat
+import time as _time
+import unicodedata as _unicodedata
+
+_FOCUS_STATES = ("idle", "running", "stopped", "finished")
+_FOCUS_MAX_S = 180 * 60
+_FOCUS_LABEL_MAX = 40
+_FOCUS_MAX_BYTES = 8192          # a real record is under 400 bytes
+_FOCUS_DEVICE_ID = _re.compile(r"[A-Za-z0-9:_-]{1,64}")
+_FOCUS_IDLE = {"state": "idle", "remaining_s": 0, "duration_s": 0, "rev": 0, "id": 0, "label": "", "finished_ago_s": 0}
+
+
+def _focus_num(raw: dict, key: str) -> float:
+    value = raw.get(key, 0.0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not _math.isfinite(value) or value < 0:
+        raise ValueError(key)
+    return float(value)
+
+
+def _focus_label(value) -> str:
+    if not isinstance(value, str):
+        raise ValueError("label")
+    kept = "".join(" " if ch.isspace() else ch for ch in value
+                   if ch.isspace() or _unicodedata.category(ch)[0] != "C")
+    text = " ".join(kept.split())
+    if len(text) > _FOCUS_LABEL_MAX:
+        raise ValueError("label")
+    return text
+
+
+def _focus_read(path: str) -> bytes:
+    """The file's bytes, only if it is a regular file of sane size. O_NONBLOCK so a FIFO planted at the path cannot
+    block the open (and with it the event loop), O_NOFOLLOW so a symlink is refused; fstat on the opened fd (no
+    check-then-open race) must say regular file, so a FIFO, directory or device node is refused. OSError/ValueError
+    for anything else; the caller answers idle."""
+    fd = _os_mod.open(path, _os_mod.O_RDONLY | _os_mod.O_NONBLOCK | _os_mod.O_NOFOLLOW | _os_mod.O_CLOEXEC)
+    try:
+        if not _stat.S_ISREG(_os_mod.fstat(fd).st_mode):
+            raise ValueError("not a regular file")
+        raw = _os_mod.read(fd, _FOCUS_MAX_BYTES + 1)
+    finally:
+        _os_mod.close(fd)
+    if len(raw) > _FOCUS_MAX_BYTES:
+        raise ValueError("size")
+    return raw
+
+
+def _dotty_focus_timer_view(path: str, now: float) -> dict:
+    """The robot-facing picture of the focus-timer file. Missing, unreadable, oversized or odd content is idle
+    (never an error: the robot just shows nothing). Only these keys leave the process, whatever else the file holds."""
+    try:
+        rec = _json.loads(_focus_read(path))
+    except (OSError, ValueError):
+        return dict(_FOCUS_IDLE)
+    try:
+        if not isinstance(rec, dict) or rec.get("state") not in _FOCUS_STATES:
+            raise ValueError("state")
+        state = rec["state"]
+        ends_at, finished_at = _focus_num(rec, "ends_at"), _focus_num(rec, "finished_at")
+        started_at = _focus_num(rec, "started_at")
+        duration, stored_left = int(_focus_num(rec, "duration_s")), _focus_num(rec, "remaining_s")
+        rev = int(_focus_num(rec, "rev"))
+        label = _focus_label(rec.get("label", ""))
+        if state != "idle" and not 0 < duration <= _FOCUS_MAX_S:
+            raise ValueError("duration_s")
+        if state == "running" and ends_at <= 0:
+            raise ValueError("ends_at")
+    except (ValueError, OverflowError):
+        return dict(_FOCUS_IDLE)
+    left, ago = 0.0, 0.0
+    if state == "running" and now >= ends_at:        # over, not yet marked by the watcher: settle in memory
+        state, finished_at = "finished", ends_at
+    if state == "running":
+        left = ends_at - now
+    elif state == "stopped":
+        left = stored_left
+    elif state == "finished":
+        ago = max(0.0, now - finished_at)
+    return {"state": state, "remaining_s": _math.ceil(min(left, _FOCUS_MAX_S)),
+            "duration_s": duration if state != "idle" else 0,
+            # rev changes on EVERY save (a finished timer is saved 2-3 more times as the watcher claims and records it),
+            # so it cannot say "same timer". id can: the start time in epoch seconds, fixed until the next start. The
+            # robot keys its alert-once on it. 0 = none (idle, or a record with no start time: the robot ignores it).
+            "rev": rev, "id": int(started_at) % 2147483647, "label": label, "finished_ago_s": int(min(ago, 86400))}
+
+
+def _dotty_focus_timer_device_ok(headers, auth_cfg) -> "tuple[int, str]":
+    """(status, why). A well-formed Device-Id is required (the robot always sends one, as it does to the OTA route);
+    when the owner has configured server.auth with allowed_devices, the id must be on that list."""
+    device_id = (headers.get("Device-Id", "") or "").strip()
+    if not _FOCUS_DEVICE_ID.fullmatch(device_id):
+        return 400, "Device-Id header required"
+    if (auth_cfg or {}).get("enabled") and (auth_cfg or {}).get("allowed_devices"):
+        if device_id not in set(auth_cfg["allowed_devices"]):
+            return 403, "unknown device"
+    return 200, ""
+# END DOTTY-PATCH
+
+
 # States whose admin transition also ends the listening session by default.
 # Not sleep: a sleeping robot never reconnects, so the dashboard could not wake
 # it; the firmware privacy gate already stops voice (2026-10-23 A/V run).
@@ -805,6 +913,18 @@ class SimpleHttpServer:
         return web.json_response({
             "ok": True, "device_id": resolved_id, "sentence_id": sentence_id,
         })
+    async def _dotty_focus_timer(self, request: "web.Request") -> "web.Response":
+        """GET /xiaozhi/apps/focus-timer -- see _dotty_focus_timer_view. Read-only, cheap, never an error for a
+        bad or missing file (idle). Needs a well-formed Device-Id header (and the allowlist if configured)."""
+        status, why = _dotty_focus_timer_device_ok(
+            request.headers, (self.config.get("server") or {}).get("auth"))
+        if status != 200:
+            return web.json_response({"error": why}, status=status, headers={"Cache-Control": "no-store"})
+        path = _os_mod.environ.get("STACKCHAN_FOCUS_TIMER_FILE", "").strip()
+        # off the event loop: a slow or odd filesystem must never stall the voice server
+        body = await asyncio.to_thread(_dotty_focus_timer_view, path, _time.time()) if path else dict(_FOCUS_IDLE)
+        return web.json_response(body, headers={"Cache-Control": "no-store"})
+
     # END DOTTY-PATCH --------------------------------------------------------
 
     async def start(self):
@@ -896,6 +1016,11 @@ class SimpleHttpServer:
                         web.post(
                             "/xiaozhi/admin/say",
                             self._dotty_say,
+                        ),
+                        # DOTTY-PATCH: robot-facing, read-only (Device-Id header, no admin token).
+                        web.get(
+                            "/xiaozhi/apps/focus-timer",
+                            self._dotty_focus_timer,
                         ),
                     ]
                 )

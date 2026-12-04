@@ -1,15 +1,17 @@
 <!-- AI-drafted (Claude Sonnet 5.5); human review pending. -->
 # Building the Nous-Girl firmware images
 
-Scripts and one patch that turn a [nous-girl-stackchan](https://github.com/dax8it/nous-girl-stackchan) checkout
+Scripts and two patches that turn a [nous-girl-stackchan](https://github.com/dax8it/nous-girl-stackchan) checkout
 (`firmware-src/v3.6.7-dj7`) into the five flash images that `deploy/robot/flash_firmware.py` writes. Nothing here flashes
 anything. The runbook, toolchain record and image checksums are in [`docs/nous-girl-firmware.md`](../../../docs/nous-girl-firmware.md).
 
 | File | What it is |
 |---|---|
-| `build.sh` | copies the dj7 tree to a work directory, overlays the tribute art if the checkout has it, applies the wake-word patch, builds with ESP-IDF |
+| `build.sh` | copies the dj7 tree to a work directory, overlays the tribute art if the checkout has it, applies the wake-word patch, then the focus-timer patch, builds with ESP-IDF |
 | `collect.sh` | copies the five images of a finished build into a new directory and writes the `SHA256SUMS` that `flash_firmware.py` requires |
 | `jenny-wake-word.patch` | the wake-word change: "Hey Jenny" instead of "Hey Nous-Girl" (see below) |
+| `focus-timer-overlay.patch` | the focus timer on her screen: countdown badge, local alert at zero, Pi polling (see below) |
+| `host-tests/test_hg_timer.cc` | host-side (g++) test of the overlay's pure logic; run by `tests/test_focus_timer_firmware_patch.py` |
 
 ## What is not in this repository
 
@@ -31,7 +33,7 @@ outside git (`~/stackchan-fw-build/` is the convention here). The nous-girl chec
    IDF_PATH=~/esp/esp-idf-v6.1 deploy/robot/nous-girl-build/build.sh <NOUS_GIRL_CHECKOUT> ~/stackchan-fw-build/src-jenny
    ```
    The tree is built in `~/stackchan-fw-build/src-jenny/fw`. `build.sh` refuses to reuse an existing directory, so a build always starts from a clean copy.
-   `--prepare-only` stops after the copy, overlay and patch so you can inspect the tree; `--no-patch` builds stock dj7 ("Hey Nous-Girl").
+   `--prepare-only` stops after the copy, overlay and patch so you can inspect the tree; `--no-patch` builds stock dj7 ("Hey Nous-Girl"); `--no-timer-patch` applies only the wake-word patch (the previous Jenny build).
 4. **Collect** the five images and their checksums:
    ```sh
    deploy/robot/nous-girl-build/collect.sh ~/stackchan-fw-build/src-jenny ~/stackchan-fw-build/out/jenny-run1
@@ -50,3 +52,15 @@ outside git (`~/stackchan-fw-build/` is the convention here). The nous-girl chec
 The NVS key stays `ww_nous` (default on), so Hey Jenny is on by default and a robot that already has the switch saved keeps its choice. Hey Jarvis (WakeNet9) and the sensitivity setting are untouched. To use another name, edit the two `push_back` lines and the label and regenerate the patch with `git diff --no-index`.
 
 To check the spelling before a build: `pip install g2p_en pandas numpy`, then `python multinet_g2p.py -t "hey jenny"` from `managed_components/espressif__esp-sr/tool/` in the built tree.
+
+## The focus-timer patch
+
+`focus-timer-overlay.patch` (also `patch -p1` from the tree root, applied by `build.sh` after the wake-word patch; the two touch different files) adds three files under `main/boards/m5stack/core-s3/` and wires them into `m5stack_core_s3.cc`:
+
+* `hg_timer_logic.h`: pure C++ (no ESP-IDF, no LVGL): derives the Pi URL from the saved `wifi.ota_url` (plain `http://host[:port]` only), parses the Pi's reply, formats the clock, and the `Tracker` that decides what to show and when to alert (exactly once per timer, keyed on the timer's `id`, never for one that ended over 2 minutes ago). Host-tested.
+* `hg_timer_overlay.h/.cc`: a priority-1 task that polls `GET <Pi>/xiaozhi/apps/focus-timer` (about every 5 s while idle, backing off on errors), draws the badge and the "Time's up" card on LVGL's top layer, plays the existing `success` chime, and keeps the last alerted id in NVS.
+* `m5stack_core_s3.cc`: starts the task (with the LED hook), and a tap dismisses the alert.
+
+No sound, picture or model is added, so the assets image does not change and `flash_firmware.py --update` writes the app only. Design, limits and the owner's check list: `docs/nous-girl-firmware.md` section 10. Run the host test alone: extract the header (`tests/test_focus_timer_firmware_patch.py` does it from the patch) and `g++ -std=c++17 -fsanitize=address,undefined -I <dir> host-tests/test_hg_timer.cc`.
+
+To regenerate the patch after editing a built tree: `git diff --no-index` the pristine tree against it, once per file (new files against `/dev/null`), and rewrite the paths to `a/main/...` and `b/main/...`.

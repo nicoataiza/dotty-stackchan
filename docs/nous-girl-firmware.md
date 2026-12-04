@@ -220,7 +220,7 @@ The tribute face and the Nous-Girl mouth header are **fan art of Nous Research's
 
 ## 8. Tests
 
-`tests/test_robot_firmware_flash.py` (fake 16 MB flash, fake esptool runner; includes restore returning the original bytes, and the `--update` mode: otadata slot decisions, assets skipped when equal, NVS untouched, failure and restore hints; `flash_firmware.py` is at 100% coverage), `tests/test_robot_firmware_tools.py` (this manifest and this document), `hermes-mcp/robot/tests/test_robot_profiles.py` (profile selection), `tests/test_device_command.py` (allow-list, ranges, 409), `tests/test_robot_firmware_wiring.py` and `tests/test_deploy_pi.py` (the one switch). Run with `make check`.
+`tests/test_robot_firmware_flash.py` (fake 16 MB flash, fake esptool runner; includes restore returning the original bytes, and the `--update` mode: otadata slot decisions, assets skipped when equal, NVS untouched, failure and restore hints; `flash_firmware.py` is at 100% coverage), `tests/test_robot_firmware_tools.py` (this manifest and this document), `hermes-mcp/robot/tests/test_robot_profiles.py` (profile selection), `tests/test_device_command.py` (allow-list, ranges, 409), `tests/test_robot_firmware_wiring.py` and `tests/test_deploy_pi.py` (the one switch), `tests/test_focus_timer_endpoint.py` and `tests/test_focus_timer_firmware_patch.py` (section 10; the second one compiles and runs the C++ host test). Run with `make check`.
 
 ## 9. The "Hey Jenny" build and the no-erase update
 
@@ -284,3 +284,47 @@ uv run --with esptool deploy/robot/flash_firmware.py --restore ~/stackchan-robot
 ```
 
 `--restore` rewrites all 16 MB including NVS, so it brings back the Wi-Fi and server URL of the moment the backup was taken.
+
+
+## 10. The focus timer on her screen (second patch, `jenny-timer-run1`)
+
+The focus timer (dashboard Apps tab or "Hey Jenny, start a 25 minute focus timer") now shows on the robot and alerts at zero **even while she is idle**. It is a second patch, `focus-timer-overlay.patch`, applied by `build.sh` after `jenny-wake-word.patch`; the two touch different files and each applies cleanly to pristine dj7. **Not tested on the robot yet**: it has been compiled, its logic is unit-tested on the host, and its Pi endpoint is live and tested, but nothing has been flashed. Check the owner's list at the end of this section after flashing.
+
+**How it works**
+
+* **Pi side**: `GET http://<PI_IP>:8003/xiaozhi/apps/focus-timer` (in the patched `http_server.py`). Read-only and cheap: it reads the timer's JSON file once and answers `{"state","remaining_s","duration_s","rev","id","label","finished_ago_s"}`, nothing else. A missing, unreadable, oversized or odd file answers `idle` (200), never an error. A timer that is over but not yet marked by the dashboard's watcher is reported `finished` in memory only. **It never writes**: the xiaozhi container runs as root and the state file belongs to the host user, so any write there (the atomic replace, the lock file) could leave a root-owned file the dashboard and Hermes cannot replace; a test pins that a request leaves the state directory byte-for-byte unchanged, also in a read-only directory.
+* **Who may ask**: a well-formed `Device-Id` header (the robot sends her MAC, as to the OTA route); a missing or malformed one is 400. If you configured `server.auth` with `allowed_devices`, the id must be on that list (403 otherwise). It is not a secret: the answer is a countdown and a label of 40 characters on a LAN-only, plain-HTTP port, the same exposure as the OTA route next to it. It is not behind the admin token because the robot has no secret to send (there is none in her NVS, and putting one there is a write to the robot).
+* **Robot side**: a priority-1 task polls about every 5 s **while she is idle** (never during a conversation, so it cannot compete with audio or the wake word; 2.5 s timeout, one small request, no keep-alive). In the last 10 s of a countdown it polls every second to catch a stop or the end; after a failure it backs off 10, 20, 40, 60 s. The countdown itself runs on her own clock between polls, so it keeps ticking if the Pi is briefly unreachable. **The server is derived, never hard-coded**: the base URL is her saved `wifi.ota_url` (`http://<PI_IP>:8003/xiaozhi/ota/` becomes `http://<PI_IP>:8003`), re-read every 30 s. Only plain `http://host[:port]` is accepted: no URL, the stock `https://` cloud default, or anything odd means she shows nothing and sends nothing.
+* **On screen**: a small badge in the top-left corner (`24:37`, `1:05:09` over an hour) with a shrinking bar for the time left, on LVGL's top layer so it sits over both faces. That corner is empty in the girl face (white background, hair and headband start further in) and in the classic face (eyes and mouth are centred and lower). It steps aside while Settings is open.
+* **At zero** (local, on the robot): a "Time's up" card in the middle (with the label, else "Your focus timer is done"), the `success` chime up to three times 4 s apart (only while she is idle, never over a conversation), and her 12 LEDs pulse orange. A tap hides the card, stops the chimes and gives the LEDs back to their state colours (the tap does nothing else); otherwise it hides after 20 s. Side effect to know: the LED hand-back is "normal", so a colour you had set by voice is reset.
+* **Alert exactly once**: keyed on `id` (the timer's start time, whole epoch seconds), **not on `rev`**. `rev` changes on every save, and a finished timer is saved three times (settled, claimed by the watcher, outcome recorded: we saw `rev` go 19 to 22 in three seconds), so a `rev` key would alert up to three times. The last alerted `id` is kept in her NVS (`hg/tm_alert`, one small write per alert), so a reboot cannot repeat it. A timer that ended more than 2 minutes ago when she first hears of it (she was off, the Pi was down) is not alerted. Edge: if the Pi's state file is deleted and a new timer is started in the same second as the old one, the new alert is skipped; otherwise ids differ.
+* **Tap-to-stop was not built.** It would need a write endpoint on a port that has no authentication for the robot, and the owner's rule is no unauthenticated LAN writes. The only secure channel to her is the NVS, whose write is the owner's flash step; a per-device key would also need the root-owned xiaozhi container to write the state file (or call the dashboard), which is the ownership problem above. Stop by voice ("stop the timer") or from the phone, which updates her screen within 5 s.
+* **Spoken "your timer is done" was not built.** The firmware can start a conversation with a text (`WakeWordInvoke`), but the server treats that text as something the person said and sends it to the language model: the wording is not fixed, it can start tools, and it leaves the microphone open, and this cannot be tried without flashing. The dashboard's watcher still speaks it through `say` whenever she happens to be in a conversation. Chime, card and LEDs are the idle alert. A follow-up could add a fixed-text server route that the robot opens after the chime.
+
+**Images** in `~/stackchan-fw-build/out/jenny-timer-run1/` (built by `build.sh` from an empty work directory, then `collect.sh`; same toolchain as section 9, `sdkconfig` and `dependencies.lock` unchanged; `SHA256SUMS` sha256 `968aaa1f2797b4f0ccf3109d85cf5a3c2e2eb6e9f08c3f7607b84507cb1f8418`):
+
+| Region | Offset | Bytes | sha256 | vs `jenny-run1` |
+|---|---|---|---|---|
+| bootloader | 0x0 | 16736 | `b31eaa0cd90ffa4945d277b3b73e1a960863e94a68f79b39ab5012a3f92cc95f` | differs (build time, as before); not written by `--update` |
+| partition table | 0x8000 | 3072 | `8d6c680f3fdaa917785f0b64c9b5a78a52cfc7477df5d3aea0eef8746d1b48c1` | identical |
+| ota_data | 0xD000 | 8192 | `7d2c7ac4888bfd75cd5f56e8d61f69595121183afc81556c876732fd3782c62f` | identical |
+| app `xiaozhi.bin` | 0x20000 | 5151696 | `beda491f7d8041bf71dbd6208f4be362c9457bc96eb822a2b03acea5f96af8d0` | **differs** (the overlay; 6464 bytes larger) |
+| assets `generated_assets.bin` | 0xB00000 | 4909299 | `c58e727b8aa40a48c93bbc569ca08d9bdaed001ae37a73373f6454fc54cea444` | identical |
+
+The assets are byte-identical to the Jenny build because the overlay is C++ only (no new sound, picture or model: the chime is the existing `success.ogg`, the badge is drawn by LVGL), so `--update` writes the app alone and finds the assets already on the robot. `flash_firmware.py --plan` against this set reports exactly that (mode `update`, one region written, `nothing is written until you run --update`).
+
+**Update flash (owner, on their go)**, same procedure and guards as section 9, robot on USB-C:
+
+```sh
+cd ~/projects/stackchan/dotty-stackchan
+uv run --with esptool deploy/robot/flash_firmware.py --plan --images ~/stackchan-fw-build/out/jenny-timer-run1 \
+  --expect-sums-sha256 968aaa1f2797b4f0ccf3109d85cf5a3c2e2eb6e9f08c3f7607b84507cb1f8418
+uv run --with esptool deploy/robot/flash_firmware.py --update --images ~/stackchan-fw-build/out/jenny-timer-run1 \
+  --expect-sums-sha256 968aaa1f2797b4f0ccf3109d85cf5a3c2e2eb6e9f08c3f7607b84507cb1f8418 --backup-now
+```
+
+Roll back with the same `--update` and `jenny-run1` (`--expect-sums-sha256 68419b533b12e5804cafe8494c5066cdd08db25cb95862ead2ed52f987d0234c`).
+
+**Check after flashing** (the on-robot behaviour is unverified): start a 1 minute timer on the phone; within about 5 s the badge `1:00` appears top-left and counts down; at zero the card, chime and LEDs fire once; tap hides them; `docker logs xiaozhi-esp32-server` shows her `GET /xiaozhi/apps/focus-timer` every ~5 s; unplug nothing, but stop the Pi stack for 30 s while a timer runs and the badge keeps counting. If the badge sits badly on a face you use, move `lv_obj_set_pos(g_badge, 4, 4)` in `hg_timer_overlay.cc` and rebuild.
+
+**Host test**: `deploy/robot/nous-girl-build/host-tests/test_hg_timer.cc` tests `hg_timer_logic.h` (URL derivation, reply parser, clock text, the countdown / alert-once / reboot / stop / backoff logic) with g++ and the address and undefined-behaviour sanitizers; `tests/test_focus_timer_firmware_patch.py` extracts that header from the patch itself and runs it, so the tested code is the built code. The LVGL, HTTP and task glue (`hg_timer_overlay.cc`) is compiled into the firmware but can only be exercised on the robot.

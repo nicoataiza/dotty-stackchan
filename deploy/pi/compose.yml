@@ -40,6 +40,9 @@ services:
       # Tool-use indicator (Phase 7): the dashboard's active-tool chip file lives in the shared state dir
       # (mounted rw below); the LED goes out through the robot library's set_led over the admin route.
       - STACKCHAN_ACTIVE_TOOL_FILE=/data/state/active-tool.json
+      # GET /xiaozhi/apps/focus-timer (the robot's countdown badge) READS this file and never writes it: this container
+      # runs as root and the file belongs to the host user, so a write here would break their atomic replace.
+      - STACKCHAN_FOCUS_TIMER_FILE=/data/state/focus-timer.json
       # The direct `remember` path writes the same files Hermes uses (decided: cap 6000 chars).
       - STACKCHAN_MEMORY_DIR=/data/hermes-memories
       - STACKCHAN_MEMORY_CHAR_LIMIT=6000
