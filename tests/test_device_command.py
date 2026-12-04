@@ -162,6 +162,58 @@ class TestValidateMcpCall(unittest.TestCase):
             self.assertIsNotNone(v(tool, args), (tool, args))
 
 
+class TestNousGirlAllowList(unittest.TestCase):
+    """Lights and neck of the Nous-Girl firmware (docs/nous-girl-firmware-tools.json), checked against its schemas."""
+
+    def test_valid_calls_pass(self):
+        for tool, args in (("self.led.set_color", {"r": 255, "g": 0, "b": 0, "bright": 100}),
+                           ("self.led.set_color", {"r": 0, "g": 0, "b": 0}),
+                           ("self.led.off", {}), ("self.led.auto", {}),
+                           ("self.servo.set_angles", {"yaw": -128, "pitch": 3}),
+                           ("self.servo.set_angles", {"yaw": 128, "pitch": 87})):
+            self.assertIsNone(dc.validate_mcp_call(tool, args), (tool, args))
+
+    def test_required_arguments_and_exact_types(self):
+        self.assertIn("'b' required", dc.validate_mcp_call("self.led.set_color", {"r": 1, "g": 2}))
+        self.assertIn("'pitch' required", dc.validate_mcp_call("self.servo.set_angles", {"yaw": 1}))
+        self.assertIn("must be int", dc.validate_mcp_call("self.servo.set_angles", {"yaw": 1.5, "pitch": 5}))
+        self.assertIn("must be int", dc.validate_mcp_call("self.led.set_color", {"r": True, "g": 0, "b": 0}))
+        self.assertIn("unknown argument", dc.validate_mcp_call("self.led.off", {"r": 1}))
+        self.assertIn("unknown argument", dc.validate_mcp_call("self.servo.set_angles", {"yaw": 1, "pitch": 5, "speed": 9}))
+
+    def test_values_outside_the_firmware_ranges_are_refused(self):
+        for tool, args in (("self.led.set_color", {"r": 256, "g": 0, "b": 0}),
+                           ("self.led.set_color", {"r": 0, "g": -1, "b": 0}),
+                           ("self.led.set_color", {"r": 0, "g": 0, "b": 0, "bright": 101}),
+                           ("self.servo.set_angles", {"yaw": 129, "pitch": 10}),
+                           ("self.servo.set_angles", {"yaw": -129, "pitch": 10}),
+                           ("self.servo.set_angles", {"yaw": 0, "pitch": 2}),
+                           ("self.servo.set_angles", {"yaw": 0, "pitch": 88})):
+            self.assertIn("must be", dc.validate_mcp_call(tool, args), (tool, args))
+
+    def test_stock_tools_still_pass_out_of_range_values_through(self):
+        self.assertIsNone(dc.validate_mcp_call("self.robot.set_led_color", {"red": 999, "green": 0, "blue": 0}))
+
+
+class TestAdvertised(unittest.TestCase):
+    @staticmethod
+    def _conn(mapping):
+        conn = _FakeConn()
+        conn.mcp_client = types.SimpleNamespace(name_mapping=mapping)
+        return conn
+
+    def test_unknown_list_means_proceed(self):
+        for conn in (_FakeConn(), self._conn({}), self._conn(None), self._conn("garbage")):
+            self.assertIsNone(dc.advertised_tools(conn))
+            self.assertTrue(dc.is_advertised(conn, "self.anything"))
+
+    def test_known_list_gates_by_original_or_sanitised_name(self):
+        conn = self._conn({"self_led_set_color": "self.led.set_color"})
+        self.assertEqual(dc.advertised_tools(conn), {"self_led_set_color", "self.led.set_color"})
+        self.assertTrue(dc.is_advertised(conn, "self.led.set_color"))
+        self.assertFalse(dc.is_advertised(conn, "self.robot.set_head_angles"))
+
+
 class TestHttpServerWiring(unittest.TestCase):
     """The admin MCP handlers route through the seam: monotonic ids on
     the wire, shared conn resolution, fire-and-forget HTTP semantics."""
@@ -262,6 +314,24 @@ class TestHttpServerWiring(unittest.TestCase):
                 refused = await srv._dotty_mcp_call(self._request(bad))
                 self.assertEqual(refused.status, 400)
             self.assertEqual(len(conn.websocket.sent), 1)  # refusals send nothing
+        asyncio.run(go())
+
+    def test_routes_answer_409_instead_of_ok_for_a_tool_the_device_did_not_advertise(self):
+        async def go():
+            conn = _FakeConn()
+            conn.headers = {"device-id": "dev-1"}
+            conn.mcp_client = types.SimpleNamespace(name_mapping={"self_led_set_color": "self.led.set_color"})
+            type(self).active["dev-1"] = conn
+            srv = self._server()
+            head = await srv._dotty_set_head_angles(self._request({"yaw": 5, "pitch": 20}))
+            wrong = await srv._dotty_mcp_call(self._request(
+                {"tool": "self.robot.set_led_color", "arguments": {"red": 1, "green": 2, "blue": 3}}))
+            ok = await srv._dotty_mcp_call(self._request(
+                {"tool": "self.led.set_color", "arguments": {"r": 1, "g": 2, "b": 3}}))
+            self.assertEqual((head.status, wrong.status, ok.status), (409, 409, 200))
+            self.assertEqual(json.loads(head.text)["tool"], "self.robot.set_head_angles")
+            await asyncio.sleep(0.02)
+            self.assertEqual(len(conn.websocket.sent), 1)  # only the advertised tool was sent
         asyncio.run(go())
 
     def test_resolve_conn_falls_back_to_first_device_and_503s_when_empty(self):

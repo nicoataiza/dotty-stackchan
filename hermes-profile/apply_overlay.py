@@ -47,6 +47,10 @@ ENV_DEFAULTS = {
     "DOTTY_ADMIN_URL": "http://127.0.0.1:8003",
 }
 ADMIN_TOKEN_KEY = "DOTTY_ADMIN_TOKEN"
+# deploy/pi/.env's one owner-facing firmware switch (stock | nous-girl); copied into the profile .env so the
+# robot MCP server (robot.yaml) sees the same value as the xiaozhi container and the dashboard.
+FIRMWARE_KEY = "STACKCHAN_FIRMWARE"
+FIRMWARES = ("stock", "nous-girl")
 # Built-in toolsets added to the allow-list only while one of these profile .env names holds a value.
 # Names are the ones Hermes's web_tools.py reads; with none set there is no web backend to offer
 # (and web.keyless_fallback is switched off in the overlay, so nothing goes out anonymously).
@@ -229,11 +233,20 @@ def read_admin_token(admin_env: Path) -> str:
     return token
 
 
+def read_firmware(admin_env: Path) -> str | None:
+    """STACKCHAN_FIRMWARE from deploy/pi/.env, or None when the file does not set it; refuses unknown names."""
+    value = parse_env(admin_env.read_text(encoding="utf-8")).get(FIRMWARE_KEY, "").strip().strip("\"'").lower() if admin_env.is_file() else ""
+    if value and value not in FIRMWARES:
+        raise OverlayError(f"{FIRMWARE_KEY} in {admin_env} must be one of {', '.join(FIRMWARES)}")
+    return value or None
+
+
 def apply_env(profile_dir: Path, default_env: Path | None, admin_env: Path | None = None) -> list[str]:
     """Ensure required .env names exist. Returns the names added or changed (never values).
 
-    With ``admin_env`` (deploy/pi/.env) the profile's ``DOTTY_ADMIN_TOKEN`` is kept equal to the one there,
-    so a rotated token reaches the MCP servers on the next install run.
+    With ``admin_env`` (deploy/pi/.env) the profile's ``DOTTY_ADMIN_TOKEN`` (and ``STACKCHAN_FIRMWARE``, when set
+    there) is kept equal to the one there, so a rotated token or a firmware flip reaches the MCP servers on the
+    next install run.
     """
     env_path = profile_dir / ".env"
     text = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
@@ -253,15 +266,20 @@ def apply_env(profile_dir: Path, default_env: Path | None, admin_env: Path | Non
             add[key] = val
     changed: set[str] = set()
     if admin_env is not None:
-        token = read_admin_token(admin_env)
-        current = parse_env(text).get(ADMIN_TOKEN_KEY, "")
-        if current != token:
-            if current:  # rotated: replace the line in place
-                text = "\n".join(f"{ADMIN_TOKEN_KEY}={token}" if ln.strip().startswith(ADMIN_TOKEN_KEY + "=") else ln
+        wanted = {ADMIN_TOKEN_KEY: read_admin_token(admin_env)}
+        firmware = read_firmware(admin_env)
+        if firmware:
+            wanted[FIRMWARE_KEY] = firmware
+        for key, value in wanted.items():
+            current = parse_env(text).get(key, "")
+            if current == value:
+                continue
+            if current:  # rotated or flipped: replace the line in place
+                text = "\n".join(f"{key}={value}" if ln.strip().startswith(key + "=") else ln
                                  for ln in text.splitlines()) + "\n"
-                changed.add(ADMIN_TOKEN_KEY)
+                changed.add(key)
             else:
-                add[ADMIN_TOKEN_KEY] = token
+                add[key] = value
     if add or changed:
         # drop empty placeholders for names we are about to define, then append
         kept = [ln for ln in text.splitlines() if not (_ENV_KEY_RE.match(ln.strip()) and ln.strip().split("=", 1)[0] in add)]

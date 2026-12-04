@@ -1,11 +1,14 @@
 """StackChan robot-control tools: one deep entry point, ``call(tool, args, timeout_s)``.
 
-Three allow-listed tools, each built only on a command in ``docs/stock-firmware-tools.json``
-(the unflashed robot's own tool list) and reached through xiaozhi's ``/xiaozhi/admin/*`` routes:
+Three allow-listed tools, each built only on a command in the robot's own tool list and reached through
+xiaozhi's ``/xiaozhi/admin/*`` routes. ``STACKCHAN_FIRMWARE`` (``stock``, the default, or ``nous-girl``) picks
+the profile in ``profiles.py`` that names the device commands (stock: ``docs/stock-firmware-tools.json``;
+nous-girl: ``docs/nous-girl-firmware-tools.json``):
 
-* ``robot_lights``  -> ``mcp-call`` ``self.robot.set_led_color``
-* ``robot_look``    -> ``set-head-angles`` (``self.robot.set_head_angles``)
-* ``robot_what_do_you_see`` -> ``take-photo`` (``self.camera.take_photo``), then the photo is
+* ``robot_lights``  -> ``mcp-call`` (stock ``self.robot.set_led_color``; nous-girl ``self.led.*``)
+* ``robot_look``    -> stock ``set-head-angles`` (``self.robot.set_head_angles``); nous-girl ``mcp-call``
+  ``self.servo.set_angles``
+* ``robot_what_do_you_see`` -> ``take-photo`` (``self.camera.take_photo``, on both), then the photo is
   described by DeepSeek directly (owner decision #14)
 
 There is no generic pass-through: arguments are validated and clamped here, and nothing the model
@@ -34,12 +37,14 @@ from urllib.parse import urlsplit
 
 import requests
 
+from . import profiles
+
 log = logging.getLogger("stackchan_robot")
 
 # --- limits -----------------------------------------------------------------------------
 YAW_MIN, YAW_MAX = -90, 90  # manifest allows -128..128; stay well inside
 PITCH_MIN, PITCH_MAX = 3, 85  # manifest allows 0..90
-LOOK_SPEED = 150  # manifest: "150 is natural"
+LOOK_SPEED = profiles.LOOK_SPEED  # stock manifest: "150 is natural"
 LED_MAX = 168  # manifest: safe range 0-168 per channel
 BRIGHTNESS_MAX = 80
 BRIGHTNESS_DEFAULT = 40
@@ -182,6 +187,8 @@ def _admin_post(path: str, body: dict[str, Any], deadline: _Deadline) -> None:
         raise _ToolError("I'm not connected to my body right now, so I can't do that.", error="robot_offline")
     if status == 400:
         raise _ToolError("My body didn't accept that.", error="rejected")
+    if status == 409:  # the device's own tool list lacks this command: wrong STACKCHAN_FIRMWARE for this robot
+        raise _ToolError("My body can't do that.", error="unsupported_by_device")
     if status != 200:
         raise _ToolError("I couldn't do that.", error=f"http_{status}")
     try:
@@ -193,11 +200,17 @@ def _admin_post(path: str, body: dict[str, Any], deadline: _Deadline) -> None:
 
 
 # --- robot_lights / set_led -------------------------------------------------------------
-def _send_led(red: int, green: int, blue: int, deadline: _Deadline) -> None:
-    _admin_post("/xiaozhi/admin/mcp-call", {
-        "tool": "self.robot.set_led_color",
-        "arguments": {"red": red, "green": green, "blue": blue},
-    }, deadline)
+def _profile() -> profiles.Profile:
+    """The firmware profile; an unknown STACKCHAN_FIRMWARE is refused, never guessed."""
+    try:
+        return profiles.active()
+    except profiles.UnknownProfile:
+        raise _ToolError("I'm not sure which body I have.", error="bad_firmware") from None
+
+
+def _send_led(red: int, green: int, blue: int, deadline: _Deadline, off: bool = False) -> None:
+    path, body = _profile().led((red, green, blue), off)
+    _admin_post(path, body, deadline)
 
 
 def set_led(red: int, green: int, blue: int, timeout_s: float = 3.0) -> dict[str, Any]:
@@ -241,7 +254,7 @@ def _robot_lights(args: dict[str, Any], deadline: _Deadline) -> dict[str, Any]:
     bright = args.get("brightness")
     level = BRIGHTNESS_DEFAULT if bright is None else _clamp(_to_int(bright, "brightness"), 0, BRIGHTNESS_MAX)
     if off or level == 0:
-        _send_led(0, 0, 0, deadline)
+        _send_led(0, 0, 0, deadline, off=True)
         return _ok("Light off.", rgb=[0, 0, 0])
     if bright is None and not color:
         raise _ToolError("Which colour should I make my light?", error="missing_color")
@@ -258,7 +271,8 @@ def _robot_look(args: dict[str, Any], deadline: _Deadline) -> dict[str, Any]:
         raise _ToolError("Tell me both how far to turn and how high to look.", error="missing_argument")
     yaw_in, pitch_in = _to_int(args["yaw"], "yaw"), _to_int(args["pitch"], "pitch")
     yaw, pitch = _clamp(yaw_in, YAW_MIN, YAW_MAX), _clamp(pitch_in, PITCH_MIN, PITCH_MAX)
-    _admin_post("/xiaozhi/admin/set-head-angles", {"yaw": yaw, "pitch": pitch, "speed": LOOK_SPEED}, deadline)
+    path, body = _profile().look(yaw, pitch)
+    _admin_post(path, body, deadline)
     clamped = (yaw, pitch) != (yaw_in, pitch_in)
     say = "I can only turn that far, but I looked as far as I can." if clamped else "Okay, looking there."
     return _ok(say, yaw=yaw, pitch=pitch, clamped=clamped)

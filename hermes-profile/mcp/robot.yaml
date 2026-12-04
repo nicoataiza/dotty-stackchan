@@ -18,6 +18,8 @@ env:
   DOTTY_ADMIN_TOKEN: ${DOTTY_ADMIN_TOKEN}
   DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
   DOTTY_VISION_LATEST_URL: ${DOTTY_VISION_LATEST_URL}
+  # stock | nous-girl, copied from deploy/pi/.env by apply_overlay (Hermes has no ${VAR:-default}).
+  STACKCHAN_FIRMWARE: ${STACKCHAN_FIRMWARE}
 connect_timeout: 60
 timeout: 40
 # Only the robot tools: no generated resource/prompt utility tools (saves prompt tokens).

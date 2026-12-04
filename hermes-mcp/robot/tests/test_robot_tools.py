@@ -55,8 +55,9 @@ class Base(unittest.TestCase):
 class TestManifest(Base):
     def test_DW_4_1_every_device_tool_sent_is_in_the_manifest_and_allow_listed(self):
         manifest = {t["name"] for t in json.loads((REPO / "docs/stock-firmware-tools.json").read_text())}
-        source = (ROBOT_DIR / "stackchan_robot/tools.py").read_text()
-        used = set(re.findall(r'"(self\.[a-z_.]+)"', source))
+        source = (ROBOT_DIR / "stackchan_robot/profiles.py").read_text()
+        # the stock profile's device commands are the names before the nous-girl helpers start
+        used = set(re.findall(r'"(self\.[a-z_.]+)"', source.split("def _nous_led")[0]))
         self.assertTrue(used)
         self.assertLessEqual(used, manifest)
         # the routes the tools use map to manifest commands (head/photo routes name theirs server-side)

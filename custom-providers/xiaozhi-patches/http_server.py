@@ -160,6 +160,15 @@ def _dotty_resolve_conn(device_id: str):
     return conn, None
 
 
+def _dotty_not_advertised(conn, tool: str):
+    """409 when the connected device's tool list is known and lacks `tool`, else None. Without this the
+    fire-and-forget routes answer ok:true for a command the firmware only answers with "Unknown tool"
+    (stock robot told to use a Nous-Girl tool, or the reverse)."""
+    if _dotty_device_command.is_advertised(conn, tool):
+        return None
+    return web.json_response({"error": "tool not advertised by the device", "tool": tool}, status=409)
+
+
 def _dotty_conn_device_id(conn, fallback: str = "") -> str:
     return (getattr(conn, "headers", {}) or {}).get("device-id", "") or fallback
 
@@ -282,6 +291,9 @@ class SimpleHttpServer:
         except (TypeError, ValueError):
             return web.json_response({"error": "yaw/pitch/speed must be ints"}, status=400)
         conn, err = _dotty_resolve_conn(device_id)
+        if err is not None:
+            return err
+        err = _dotty_not_advertised(conn, "self.robot.set_head_angles")
         if err is not None:
             return err
         _spawn(
@@ -480,6 +492,9 @@ class SimpleHttpServer:
             return web.json_response({"error": problem}, status=400)
         device_id = (data.get("device_id") or "").strip()
         conn, err = _dotty_resolve_conn(device_id)
+        if err is not None:
+            return err
+        err = _dotty_not_advertised(conn, tool)
         if err is not None:
             return err
         request_id = await _dotty_device_command.call_tool(conn, tool, arguments)

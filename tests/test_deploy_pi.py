@@ -791,3 +791,62 @@ def test_install_creates_the_memory_dir_before_compose_and_switch_script_is_vali
     assert text.index("mkdir -p -m 700") < text.index("docker compose up -d --build")
     assert subprocess.run(["bash", "-n", str(PI / "switch-llm.sh")]).returncode == 0
     assert (PI / "switch-llm.sh").stat().st_mode & 0o111
+
+
+# ---- one switch for the robot firmware: set-firmware.sh + STACKCHAN_FIRMWARE wiring ----------------
+
+def test_firmware_value_is_validated_defaulted_and_wired_to_both_containers():
+    assert rc.build_values(Path("/nonexistent.env"), Path("/nonexistent.env"))["STACKCHAN_FIRMWARE"] == "stock"
+    rc.validate({**VALUES, "STACKCHAN_FIRMWARE": "nous-girl"})
+    with pytest.raises(rc.ConfigError, match="STACKCHAN_FIRMWARE"):
+        rc.validate({**VALUES, "STACKCHAN_FIRMWARE": "mystery"})
+    compose = yaml.safe_load((PI / "compose.yml").read_text())["services"]
+    for name in ("xiaozhi", "dashboard"):
+        assert "STACKCHAN_FIRMWARE=${STACKCHAN_FIRMWARE:-stock}" in compose[name]["environment"]
+    assert "STACKCHAN_FIRMWARE=stock" in (PI / ".env.example").read_text().splitlines()
+    assert "${STACKCHAN_FIRMWARE}" in (ROOT / "hermes-profile" / "mcp" / "robot.yaml").read_text()
+
+
+def _firmware_sandbox(tmp_path, monkeypatch):
+    import shutil
+    deploy, docker_log = _switch_sandbox(tmp_path, monkeypatch)
+    shutil.copy(PI / "set-firmware.sh", deploy / "set-firmware.sh")
+    (deploy / "set-firmware.sh").chmod(0o755)
+    # the script calls ../../hermes-profile/install.sh relative to itself: give it a recording stand-in
+    root = deploy.parent / "repo"
+    (root / "deploy").mkdir(parents=True)
+    (root / "hermes-profile").mkdir()
+    shutil.move(str(deploy), str(root / "deploy" / "pi"))
+    deploy = root / "deploy" / "pi"
+    calls = tmp_path / "calls.txt"
+    (root / "hermes-profile" / "install.sh").write_text(f"#!/bin/sh\necho \"profile-install $(grep '^STACKCHAN_FIRMWARE=' {deploy}/.env)\" >> {calls}\n")
+    (root / "hermes-profile" / "install.sh").chmod(0o755)
+    (tmp_path / "bin" / "systemctl").write_text(f"#!/bin/sh\necho \"systemctl $@\" >> {calls}\n")
+    (tmp_path / "bin" / "systemctl").chmod(0o755)
+    return deploy, docker_log, calls
+
+
+def test_set_firmware_flips_env_profile_gateway_and_containers_in_order(tmp_path, monkeypatch):
+    import subprocess
+    deploy, docker_log, calls = _firmware_sandbox(tmp_path, monkeypatch)
+    done = subprocess.run([str(deploy / "set-firmware.sh"), "nous-girl"], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    env = (deploy / ".env").read_text()
+    assert env.count("STACKCHAN_FIRMWARE=") == 1 and "STACKCHAN_FIRMWARE=nous-girl" in env and mode(deploy / ".env") == 0o600
+    assert calls.read_text().splitlines() == ["profile-install STACKCHAN_FIRMWARE=nous-girl",
+                                              "systemctl --user restart hermes-gateway-stackchan.service"]
+    assert [c for c in docker_log.read_text().splitlines() if c.startswith("compose")] == ["compose up -d --force-recreate",
+                                                        "compose --profile dashboard up -d --force-recreate dashboard"]
+    assert len(list((tmp_path / "evidence").glob("xiaozhi-*.log"))) == 1
+    back = subprocess.run([str(deploy / "set-firmware.sh"), "stock"], capture_output=True, text=True)
+    assert back.returncode == 0 and "STACKCHAN_FIRMWARE=stock" in (deploy / ".env").read_text()
+
+
+def test_set_firmware_refuses_unknown_names_and_a_missing_env_before_touching_anything(tmp_path, monkeypatch):
+    import subprocess
+    deploy, docker_log, calls = _firmware_sandbox(tmp_path, monkeypatch)
+    assert subprocess.run([str(deploy / "set-firmware.sh"), "nope"], capture_output=True).returncode == 2
+    assert subprocess.run([str(deploy / "set-firmware.sh")], capture_output=True).returncode == 2
+    (deploy / ".env").unlink()
+    assert subprocess.run([str(deploy / "set-firmware.sh"), "stock"], capture_output=True).returncode == 1
+    assert not calls.exists() and not docker_log.exists()

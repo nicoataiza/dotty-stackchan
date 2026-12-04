@@ -35,6 +35,8 @@ services:
       # HermesVoiceLLM: the router (voice_intents.py) and the direct tool library are mounted below.
       - PYTHONPATH=/opt/stackchan/pi_voice:/opt/stackchan/voice:/opt/stackchan/robot
       - DOTTY_ADMIN_URL=http://127.0.0.1:8003
+      # Which robot firmware the LED/head commands are for: stock | nous-girl (deploy/pi/set-firmware.sh flips it everywhere).
+      - STACKCHAN_FIRMWARE=${STACKCHAN_FIRMWARE:-stock}
       # Tool-use indicator (Phase 7): the dashboard's active-tool chip file lives in the shared state dir
       # (mounted rw below); the LED goes out through the robot library's set_led over the admin route.
       - STACKCHAN_ACTIVE_TOOL_FILE=/data/state/active-tool.json
@@ -110,6 +112,7 @@ services:
       - DOTTY_DASHBOARD_PASS=${DASHBOARD_PASS:-}
       - DOTTY_ADMIN_TOKEN=${DOTTY_ADMIN_TOKEN:-}
       - DOTTY_ADMIN_URL=http://127.0.0.1:8003
+      - STACKCHAN_FIRMWARE=${STACKCHAN_FIRMWARE:-stock}
       - XIAOZHI_HOST=127.0.0.1
       - DOTTY_BEHAVIOUR_URL=
       - DOTTY_BRIDGE_STARTUP_RESYNC=0

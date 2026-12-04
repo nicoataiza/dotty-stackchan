@@ -26,8 +26,10 @@ HERE = Path(__file__).resolve().parent
 MIN_TOKEN_LEN = 24
 NUM_KEYS = {"TZ_OFFSET"}   # a field that is exactly "${TZ_OFFSET}" renders as a YAML number (hours), not a string
 PLACEHOLDER = re.compile(r"\$\{([A-Z0-9_]+)\}")
+FIRMWARES = ("stock", "nous-girl")   # STACKCHAN_FIRMWARE: which robot firmware the LED/head tools address
 LLM_PROVIDERS = ("HermesVoiceLLM", "OpenAICompat")   # selected_module.LLM; OpenAICompat is the rollback
-DEFAULTS = {"TZ": "UTC", "TZ_OFFSET": "auto", "LLM_PROVIDER": "HermesVoiceLLM", "DOTTY_KID_MODE": "false"}
+DEFAULTS = {"TZ": "UTC", "TZ_OFFSET": "auto", "LLM_PROVIDER": "HermesVoiceLLM", "DOTTY_KID_MODE": "false",
+            "STACKCHAN_FIRMWARE": "stock"}
 TZ_OFFSET_RE = re.compile(r"[+-]?\d{1,2}(\.\d+)?")
 BOOL_WORDS = {"true", "false", "1", "0", "yes", "no", "on", "off"}
 # Secrets handed to the xiaozhi container (and nothing else from the Hermes profile .env).
@@ -72,6 +74,8 @@ def validate(values: dict[str, str]) -> None:
         raise ConfigError("PI_IP must be an IPv4 address or hostname")
     if values.get("LLM_PROVIDER") not in LLM_PROVIDERS:
         raise ConfigError(f"LLM_PROVIDER must be one of {', '.join(LLM_PROVIDERS)}")
+    if values.get("STACKCHAN_FIRMWARE", "stock") not in FIRMWARES:
+        raise ConfigError(f"STACKCHAN_FIRMWARE must be one of {', '.join(FIRMWARES)}")
     if values.get("DOTTY_KID_MODE", "").lower() not in BOOL_WORDS:
         raise ConfigError("DOTTY_KID_MODE must be true or false")
     tz = values.get("TZ_OFFSET", "")
