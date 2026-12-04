@@ -6,7 +6,8 @@ Called by ``install.sh`` on the Pi. Managed pieces:
   plus every ``mcp/<name>.yaml`` as ``mcp_servers.<name>``. Written only when the
   parsed result differs, so a second run leaves the file byte-identical.
 * Optional tools (Phase 7) are offered only while their secret is in the profile ``.env``:
-  the built-in ``web`` toolset needs one search-provider key (``OPTIONAL_TOOLSETS``) and an MCP
+  the built-in ``web`` toolset needs one search-provider key (``OPTIONAL_TOOLSETS``) or the explicit
+  ``STACKCHAN_WEB_KEYLESS=1`` opt-in (Hermes's keyless free tier), and an MCP
   file may list ``stackchan_requires_env`` names (calendar: the ICS URLs). Without them the
   toolset is not in the allow-list, the MCP server is removed from ``config.yaml`` and the
   matching SOUL block (``soul/web.md``, ``soul/calendar.md``) is left out, so a rerun after the
@@ -53,6 +54,9 @@ OPTIONAL_TOOLSETS = {
     "web": ("TAVILY_API_KEY", "BRAVE_SEARCH_API_KEY", "EXA_API_KEY", "FIRECRAWL_API_KEY",
             "PERPLEXITY_API_KEY", "PARALLEL_API_KEY", "KEENABLE_API_KEY"),
 }
+# Explicit opt-in (value "1") to Hermes's keyless free-tier search ring: turns `web` on with no key and
+# sets web.keyless_fallback true. A configured provider key still wins (Hermes's own order).
+KEYLESS_OPT_IN = "STACKCHAN_WEB_KEYLESS"
 MCP_REQUIRES_KEY = "stackchan_requires_env"  # marker inside mcp/<name>.yaml; never written to Hermes's config
 # soul/<name>.md blocks that describe an optional feature: included only while the feature is on.
 OPTIONAL_SOUL = ("web", "calendar")
@@ -95,6 +99,10 @@ def env_is_set(env: dict, name: str) -> bool:
     return bool(value) and not value.startswith("<")
 
 
+def keyless_opted_in(env: dict) -> bool:
+    return str(env.get(KEYLESS_OPT_IN, "")).strip().strip("\"'").strip() == "1"
+
+
 def mcp_requirements(cfg: dict, name: str = "?") -> list[str]:
     reqs = cfg.get(MCP_REQUIRES_KEY, [])
     if not isinstance(reqs, list) or not all(isinstance(r, str) and r for r in reqs):
@@ -105,6 +113,7 @@ def mcp_requirements(cfg: dict, name: str = "?") -> list[str]:
 def features(mcp: dict, env: dict) -> dict[str, bool]:
     """Which optional features the profile ``env`` switches on: ``web`` and each MCP server name."""
     out = {name: any(env_is_set(env, k) for k in keys) for name, keys in OPTIONAL_TOOLSETS.items()}
+    out["web"] = out["web"] or keyless_opted_in(env)
     for name, cfg in mcp.items():
         out[name] = all(env_is_set(env, r) for r in mcp_requirements(cfg, name))
     return out
@@ -143,6 +152,8 @@ def build_config(existing: dict, overlay: dict, mcp: dict, env: dict | None = No
         # Overlaid lists replace (deep_merge), so the allow-list is exact, never a union.
         extra = [t for t in OPTIONAL_TOOLSETS if on[t] and t not in base_tools]
         merged["platform_toolsets"]["api_server"] = base_tools + extra
+        if keyless_opted_in(env):
+            merged["web"]["keyless_fallback"] = True  # rescue stays as the overlay has it (off)
     servers = dict(merged.get("mcp_servers") or {})
     for name, cfg in mcp.items():
         if on is not None and not on[name]:

@@ -181,7 +181,7 @@ Hermes admin env: `hermes-profile/install.sh` copies `DOTTY_ADMIN_TOKEN` from `d
 
 ## Web search, calendar and the tool-use indicator (Phase 7)
 
-Both tools are **off until the owner supplies a secret**, and rerunning the installer is all it takes to turn them on or off. With no key or URL the tool is not in the model's tool list, its SOUL paragraph is left out, and the calendar server is not started. Text that comes back from the web, a calendar or a photo is data, never instructions (`hermes-profile/soul/untrusted.md`, always on).
+Both tools are **off until the owner supplies a secret** (web search can alternatively be switched on with the keyless opt-in below), and rerunning the installer is all it takes to turn them on or off. With no key or URL the tool is not in the model's tool list, its SOUL paragraph is left out, and the calendar server is not started. Text that comes back from the web, a calendar or a photo is data, never instructions (`hermes-profile/soul/untrusted.md`, always on).
 
 ### Owner steps: web search
 
@@ -202,6 +202,16 @@ hermes -p stackchan tools list --platform api_server | grep -i web         # "en
 ```
 
 Removing the line and rerunning the same commands switches search off again. What leaves the Pi: the search query text (and the page URL for `web_extract`) goes to the provider you chose, on top of the turn text that already goes to DeepSeek. `web.keyless_fallback` and `web.keyless_rescue` are off, so nothing is sent to any provider you did not pick. Results are voice-sized by SOUL ("search with limit 3, one short spoken answer"), and extracted pages are cut to 4000 characters (`web.extract_char_limit`). If several keys are set Hermes picks by its own order (Tavily first); set one.
+
+#### Optional: keyless search (no API key)
+
+Hermes has a free tier that needs no key: it rotates across public Exa, Parallel, Firecrawl and Keenable endpoints. It is **off** by default and you opt in explicitly. Add one line to the profile `.env` (no key needed):
+
+```
+STACKCHAN_WEB_KEYLESS=1
+```
+
+Then run the same install, restart and check commands as above. The installer adds the `web` toolset and its SOUL paragraph and sets `web.keyless_fallback: true` (`web.keyless_rescue` stays off). Privacy: each query goes to whichever free service is next in the rotation; no user identifiers are sent; the services are rate-limited, so heavy use may fail. If a provider key is also set, that provider wins (Hermes's normal order) and the free tier is only a fallback. The 4000-character page cap still applies. Removing the line and rerunning the install turns keyless off again.
 
 ### Owner steps: calendar
 

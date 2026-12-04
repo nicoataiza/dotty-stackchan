@@ -17,7 +17,7 @@ platform_toolsets:
     - memory
 # Web search (Phase 7). The `web` toolset itself is added to the allow-list by install.sh ONLY while a
 # search-provider key is in the profile .env (apply_overlay.OPTIONAL_TOOLSETS). These settings are inert
-# without it. Voice answers must stay short: pages are cut to 4000 characters (Hermes default 15000),
+# without it (or the STACKCHAN_WEB_KEYLESS=1 opt-in, which install.sh turns into keyless_fallback: true). Voice answers must stay short: pages are cut to 4000 characters (Hermes default 15000),
 # and the keyless free-tier ring and the one-shot rescue are off so nothing is sent to a provider the
 # owner did not pick.
 web:

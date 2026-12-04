@@ -540,6 +540,43 @@ def test_DW_7_1_web_results_are_kept_voice_sized_and_nothing_goes_out_keyless():
     assert "limit 3" in (SRC / "soul" / "web.md").read_text()
 
 
+def _web_cfg(prof):
+    return yaml.safe_load((prof / "config.yaml").read_text())["web"]
+
+
+def test_keyless_opt_in_without_a_key_turns_web_and_keyless_on(fake_home):
+    r, prof = _install_with(fake_home, "STACKCHAN_WEB_KEYLESS=1\n", FAKE_TOOLSETS="memory web")
+    assert r.returncode == 0, r.stderr
+    assert _toolsets(prof) == ["memory", "web"] and "Searching the web" in (prof / "SOUL.md").read_text()
+    assert _web_cfg(prof) == {"extract_char_limit": 4000, "keyless_fallback": True, "keyless_rescue": False}
+
+
+@pytest.mark.parametrize("line", ["", "STACKCHAN_WEB_KEYLESS=0\n", "STACKCHAN_WEB_KEYLESS=\n", "STACKCHAN_WEB_KEYLESS=yes\n"])
+def test_keyless_unset_or_not_one_leaves_everything_off(fake_home, line):
+    r, prof = _install_with(fake_home, line)
+    assert r.returncode == 0 and _toolsets(prof) == ["memory"]
+    assert _web_cfg(prof)["keyless_fallback"] is False
+
+
+def test_keyless_with_a_key_is_on_only_when_opted_in(fake_home):
+    _, prof = _install_with(fake_home, "TAVILY_API_KEY=k\n", FAKE_TOOLSETS="memory web")
+    assert _toolsets(prof) == ["memory", "web"] and _web_cfg(prof)["keyless_fallback"] is False
+    (prof / ".env").write_text((prof / ".env").read_text() + 'STACKCHAN_WEB_KEYLESS="1"\n')
+    assert run_install(fake_home, FAKE_TOOLSETS="memory web").returncode == 0
+    assert _toolsets(prof) == ["memory", "web"] and _web_cfg(prof)["keyless_fallback"] is True
+
+
+def test_keyless_removing_the_var_reverts_and_rerun_is_idempotent(fake_home):
+    _, prof = _install_with(fake_home, "STACKCHAN_WEB_KEYLESS=1\n", FAKE_TOOLSETS="memory web")
+    before = (prof / "config.yaml").read_bytes(), (prof / "SOUL.md").read_bytes()
+    assert run_install(fake_home, FAKE_TOOLSETS="memory web").returncode == 0
+    assert ((prof / "config.yaml").read_bytes(), (prof / "SOUL.md").read_bytes()) == before
+    (prof / ".env").write_text("".join(ln + "\n" for ln in (prof / ".env").read_text().splitlines() if "KEYLESS" not in ln))
+    assert run_install(fake_home).returncode == 0
+    assert _toolsets(prof) == ["memory"] and _web_cfg(prof)["keyless_fallback"] is False
+    assert "Searching the web" not in (prof / "SOUL.md").read_text()
+
+
 def test_DW_7_2_calendar_server_only_with_ics_urls_and_marker_never_reaches_hermes(fake_home):
     r, prof = _install_with(fake_home)
     assert r.returncode == 0 and "calendar" not in _servers(prof)
