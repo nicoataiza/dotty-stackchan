@@ -476,3 +476,14 @@ Summary: `hermes-mcp/voice/stackchan_voice` provides the 7 Dotty voice tools as 
   - `web` and `stackchan-calendar` switch on only when the owner adds a key or ICS URL (#22 still open).
   - Plain-turn median is 2.06–2.12 s on a throttling Pi.
   - Carry-overs (a)–(e) are fixed: SOUL data-not-instructions, photo lock, Hermes threat rules on dashboard edits, Compress never loses a write, API docs off on the Pi.
+
+### Phase 9: Nous-Girl firmware, build half (Gate: Full)
+- [x] Committed 75924fe. Blocking review PASS after 1 fix round (phase-9-review-2.md). DW-9.1–9.3 done; **DW-9.4 (flash) pending the owner's go**.
+- Summary:
+  - Tribute-face firmware is built in `~/stackchan-fw-build/out/tribute-run1` (outside git, SHA256SUMS pinned in the doc). The flash is `deploy/robot/flash_firmware.py --write --backup-now`, then `deploy/pi/set-firmware.sh nous-girl`.
+  - Undo: `--restore <backup>`, then `set-firmware.sh stock`.
+  - The owner needs `/dev/ttyACM0` access (uucp group) first.
+  - Non-blocking review notes are left as follow-ups:
+    - transient 409 during a multi-page tools/list;
+    - set-firmware.sh writes `.env` before validating the render;
+    - KeyboardInterrupt after the erase is not wrapped.
