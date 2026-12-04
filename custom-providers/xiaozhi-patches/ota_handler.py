@@ -340,6 +340,18 @@ class OTAHandler(BaseHandler):
                     f"未配置MQTT网关，为设备 {device_id} 下发WebSocket配置"
                 )
 
+            # DOTTY-PATCH: hand this device its focus-timer write key (robot_apps.py). Additive: an older robot ignores
+            # the "apps" object, and a failure here must never cost the robot its OTA reply (boot depends on it).
+            try:
+                from core.api.robot_apps import apps_section
+
+                apps = apps_section(os.environ, request.headers, request.remote, server_config.get("auth"))
+                if isinstance(apps, dict):
+                    return_json["apps"] = apps
+                    self.logger.bind(tag=TAG).info(f"为设备 {device_id} 下发应用写入密钥 (apps key issued)")
+            except Exception as e:
+                self.logger.bind(tag=TAG).error(f"apps key not issued: {type(e).__name__}")
+
             # Now check firmware files for updates
             try:
                 self._refresh_bin_cache_if_needed()

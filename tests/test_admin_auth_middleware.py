@@ -16,7 +16,7 @@ from unittest.mock import MagicMock
 
 for _n in (
     "config", "config.logger", "core", "core.api", "core.api.ota_handler",
-    "core.api.vision_handler", "core.portal_bridge", "core.utils",
+    "core.api.vision_handler", "core.api.robot_apps", "core.portal_bridge", "core.utils",
 ):
     sys.modules.setdefault(_n, MagicMock())
 sys.modules["config.logger"].setup_logging = lambda: MagicMock()  # type: ignore[attr-defined]

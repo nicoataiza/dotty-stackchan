@@ -1,12 +1,20 @@
-<div class="card-body p-3" data-robot="{{ 'online' if devices else ('unknown' if devices is none else 'offline') }}">
+{% set mode = presence.state %}
+<div class="card-body p-3" data-robot="{{ mode }}">
   <div class="flex items-center gap-2 px-1">
-    <span class="status-dot status-{{ 'ok' if devices else ('unknown' if devices is none else 'bad') }}" aria-hidden="true"></span>
+    <span class="status-dot status-{{ {'talking': 'ok', 'idle': 'ok', 'unknown': 'unknown'}.get(mode, 'bad') }}" aria-hidden="true"></span>
     <span class="font-semibold text-sm">Robot</span>
     <span class="text-xs text-base-content/60" data-field="connection">
-      {% if devices is none %}voice server unreachable
-      {% elif devices %}connected ({{ devices|length }} device){% else %}offline: no connection to the voice server{% endif %}
+      {% if mode == 'unknown' %}voice server unreachable
+      {% elif mode == 'talking' %}Talking: connected{% if devices %} ({{ devices|length }} device){% endif %}
+      {% elif mode == 'idle' %}Idle &middot; online: last seen {{ presence.last_seen_s }}s ago
+      {% else %}offline: no connection to the voice server{% endif %}
     </span>
   </div>
+  {% if mode == 'idle' %}
+  <div class="text-xs text-base-content/60 px-1 mt-1" data-field="idle-note">Wake her (say Hey Jenny) to use these.</div>
+  {% endif %}
+
+  <fieldset style="display:contents;border:0;margin:0;padding:0;min-width:0" {% if mode == 'idle' %}disabled aria-disabled="true"{% endif %}>
 
   <div class="text-xs text-base-content/60 mt-4 mb-1 px-1">Talk</div>
   <form hx-post="/ui/actions/say" hx-target="#pi-robot-result" hx-swap="innerHTML"
@@ -57,6 +65,8 @@
   </form>
   {% endif %}
   <div id="pi-photo" hx-get="/ui/pi/photo-card" hx-trigger="load" hx-swap="innerHTML" hx-target="this" class="mt-2"></div>
+
+  </fieldset>
 
   <div id="pi-robot-result" class="mt-3 empty:hidden"></div>
   <div id="dance-result" class="mt-2 empty:hidden"></div>

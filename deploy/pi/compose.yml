@@ -33,16 +33,20 @@ services:
       - DOTTY_VISION_SINK=1
       - PERSONA=default
       # HermesVoiceLLM: the router (voice_intents.py) and the direct tool library are mounted below.
-      - PYTHONPATH=/opt/stackchan/pi_voice:/opt/stackchan/voice:/opt/stackchan/robot
+      - PYTHONPATH=/opt/stackchan/pi_voice:/opt/stackchan/voice:/opt/stackchan/robot:/opt/stackchan/apps
       - DOTTY_ADMIN_URL=http://127.0.0.1:8003
       # Which robot firmware the LED/head commands are for: stock | nous-girl (deploy/pi/set-firmware.sh flips it everywhere).
       - STACKCHAN_FIRMWARE=${STACKCHAN_FIRMWARE:-stock}
       # Tool-use indicator (Phase 7): the dashboard's active-tool chip file lives in the shared state dir
       # (mounted rw below); the LED goes out through the robot library's set_led over the admin route.
       - STACKCHAN_ACTIVE_TOOL_FILE=/data/state/active-tool.json
-      # GET /xiaozhi/apps/focus-timer (the robot's countdown badge) READS this file and never writes it: this container
-      # runs as root and the file belongs to the host user, so a write here would break their atomic replace.
+      # GET /xiaozhi/apps/focus-timer (the robot's countdown badge) only READS this file. The robot's POST writes it
+      # (below) and, because this container is root while the directory belongs to the host user, hands what it writes back.
       - STACKCHAN_FOCUS_TIMER_FILE=/data/state/focus-timer.json
+      # The robot's Settings > Focus timer page POSTs to the same route with a per-device key derived from this secret
+      # (install.sh generates it into .env). The POST writes through FocusTimer and hands the files to the state
+      # directory's owner. Unset (or under 32 characters) turns the write path off; the GET and the badge are unaffected.
+      - DOTTY_APPS_SECRET=${DOTTY_APPS_SECRET:-}
       # The direct `remember` path writes the same files Hermes uses (decided: cap 6000 chars).
       - STACKCHAN_MEMORY_DIR=/data/hermes-memories
       - STACKCHAN_MEMORY_CHAR_LIMIT=6000
@@ -63,6 +67,7 @@ services:
       - ../../custom-providers/pi_voice:/opt/stackchan/pi_voice:ro
       - ../../hermes-mcp/voice:/opt/stackchan/voice:ro
       - ../../hermes-mcp/robot:/opt/stackchan/robot:ro      # set_led for the tool-use indicator
+      - ../../hermes-mcp/apps:/opt/stackchan/apps:ro        # FocusTimer, for the robot's focus-timer POST
       # Hermes memory (MEMORY.md, PEOPLE.md, locks), read-write. The Pi user owns it; the provider
       # hands root-created files back to that owner. `install.sh` creates the directory.
       - ${HERMES_MEMORY_DIR:-${HOME}/.hermes/profiles/stackchan/memories}:/data/hermes-memories
@@ -80,6 +85,7 @@ services:
       - ../../custom-providers/xiaozhi-patches/textMessageHandlerRegistry.py:/opt/xiaozhi-esp32-server/core/handle/textMessageHandlerRegistry.py:ro
       - ../../custom-providers/xiaozhi-patches/ota_handler.py:/opt/xiaozhi-esp32-server/core/api/ota_handler.py:ro
       - ../../custom-providers/xiaozhi-patches/vision_sink.py:/opt/xiaozhi-esp32-server/core/api/vision_sink.py:ro
+      - ../../custom-providers/xiaozhi-patches/robot_apps.py:/opt/xiaozhi-esp32-server/core/api/robot_apps.py:ro
       - ./data/state:/data/state
       - ../../songs:/opt/xiaozhi-esp32-server/config/assets/songs:ro
 

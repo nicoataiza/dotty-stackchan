@@ -150,10 +150,27 @@ def view(rec: dict[str, Any], now: float) -> dict[str, Any]:
 class FocusTimer:
     """The focus-timer state behind one file. Cheap to construct; holds no open handles between calls."""
 
-    def __init__(self, path: str | os.PathLike[str], clock: Callable[[], float] = time.time) -> None:
+    def __init__(self, path: str | os.PathLike[str], clock: Callable[[], float] = time.time,
+                 adopt_dir_owner: bool = False) -> None:
+        """``adopt_dir_owner``: for a writer that runs as root (the xiaozhi container) over a state directory owned
+        by the host user. Every file it creates or replaces (the lock, the state file) is handed to the directory's
+        owner, mode 0600, so the dashboard and Hermes (the owner's uid) can still lock and replace it. A no-op unless
+        the process really is root and the directory is not root's."""
         self.path = Path(path)
         self._lock_path = self.path.with_name(self.path.name + ".lock")
         self._clock = clock
+        self._adopt = adopt_dir_owner
+
+    def _hand_to_dir_owner(self, fd: int) -> None:
+        """fchown ``fd`` to the state directory's owner (and 0600) when adopting as root. Works on the descriptor,
+        never a path, so a symlink swapped in after the open cannot redirect it."""
+        if not self._adopt or os.geteuid() != 0:
+            return
+        owner = self.path.parent.stat()
+        if owner.st_uid == 0:
+            return
+        os.fchown(fd, owner.st_uid, owner.st_gid)
+        os.fchmod(fd, 0o600)
 
     @classmethod
     def from_env(cls, environ: dict[str, str] | None = None) -> "FocusTimer":
@@ -168,7 +185,13 @@ class FocusTimer:
         """Exclusive lock on the sibling lock file, bounded: a stuck holder fails us, it never hangs us."""
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            handle = open(self._lock_path, "a")
+            # O_NOFOLLOW: the lock is never a symlink (a root writer must not be steered by one). New locks are 0600.
+            handle = os.fdopen(os.open(self._lock_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600), "a")
+            try:
+                self._hand_to_dir_owner(handle.fileno())
+            except OSError:
+                handle.close()
+                raise
         except OSError:
             log.exception("focus timer: state directory unusable")
             raise TimerError("storage", "I can't reach the timer's storage right now.") from None
@@ -204,6 +227,7 @@ class FocusTimer:
             fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".focus-timer-", suffix=".tmp")
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as out:
+                    self._hand_to_dir_owner(fd)   # before the replace: the owner never sees a file it cannot replace
                     json.dump(rec, out, separators=(",", ":"))
                     out.flush()
                     os.fsync(out.fileno())

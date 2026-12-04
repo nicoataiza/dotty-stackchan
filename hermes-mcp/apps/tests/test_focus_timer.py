@@ -303,6 +303,76 @@ class TestStorage(Base):
             with self.timer._locked():
                 self.refused("busy", ft.FocusTimer(self.path, self.clock).status)
 
+    # --- a root writer over the host user's state directory (the xiaozhi container) ---------------------
+    def adopting(self):
+        return ft.FocusTimer(self.path, self.clock, adopt_dir_owner=True)
+
+    def test_a_root_writer_hands_the_lock_and_the_state_file_to_the_directory_owner(self):
+        self.path.parent.mkdir(parents=True)
+        owner = self.path.parent.stat()
+        calls = []
+        with mock.patch.object(ft.os, "geteuid", return_value=0), \
+             mock.patch.object(ft.os, "fchown", side_effect=lambda fd, uid, gid: calls.append((fd, uid, gid))):
+            self.adopting().start(5, source="robot")
+        # one fchown for the lock descriptor, one for the temp file that becomes the state file; both to the dir's owner
+        self.assertEqual([(uid, gid) for _, uid, gid in calls], [(owner.st_uid, owner.st_gid)] * 2)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.path.with_name(self.path.name + ".lock").stat().st_mode & 0o777, 0o600)
+
+    def test_an_existing_loose_lock_is_tightened_to_0600_when_adopting_as_root(self):
+        self.path.parent.mkdir(parents=True)
+        lock = self.path.with_name(self.path.name + ".lock")
+        lock.write_text("")
+        lock.chmod(0o644)                      # how an older install left it
+        with mock.patch.object(ft.os, "geteuid", return_value=0), mock.patch.object(ft.os, "fchown"):
+            self.adopting().status()
+        self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
+
+    def test_no_chown_when_not_root_or_when_not_asked_or_when_the_directory_is_roots(self):
+        self.path.parent.mkdir(parents=True)
+        with mock.patch.object(ft.os, "fchown") as chown:
+            with mock.patch.object(ft.os, "geteuid", return_value=1000):
+                self.adopting().start(5)                                  # not root
+            with mock.patch.object(ft.os, "geteuid", return_value=0):
+                ft.FocusTimer(self.path, self.clock).start(5)             # root, but not asked to adopt
+            real_stat = os.stat
+            rootish = lambda p, *a, **k: os.stat_result((0o40755, 0, 0, 1, 0, 0, 0, 0, 0, 0)) if str(p) == str(self.path.parent) else real_stat(p, *a, **k)  # noqa: E731
+            with mock.patch.object(ft.os, "geteuid", return_value=0), mock.patch("os.stat", side_effect=rootish):
+                self.adopting().start(5)                                  # the directory is root's own
+        chown.assert_not_called()
+
+    def test_a_chown_that_is_refused_is_a_storage_refusal_not_a_root_owned_file(self):
+        self.path.parent.mkdir(parents=True)
+        with mock.patch.object(ft.os, "geteuid", return_value=0), \
+             mock.patch.object(ft.os, "fchown", side_effect=PermissionError("no CAP_CHOWN")):
+            self.refused("storage", self.adopting().start, 5)
+        self.assertFalse(self.path.exists())
+        self.assertEqual([p.name for p in self.path.parent.iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_a_chown_that_fails_on_the_temp_file_leaves_no_temp_file_behind(self):
+        self.path.parent.mkdir(parents=True)
+        seen = []
+
+        def chown(fd, uid, gid):
+            seen.append(fd)
+            if len(seen) == 2:                 # the lock went fine; the state file's turn fails
+                raise PermissionError("no CAP_CHOWN")
+        with mock.patch.object(ft.os, "geteuid", return_value=0), mock.patch.object(ft.os, "fchown", side_effect=chown):
+            self.refused("storage", self.adopting().start, 5)
+        self.assertEqual([p.name for p in self.path.parent.iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_the_lock_is_never_followed_through_a_symlink(self):
+        self.path.parent.mkdir(parents=True)
+        target = self.dir / "elsewhere"
+        target.write_text("keep")
+        self.path.with_name(self.path.name + ".lock").symlink_to(target)
+        self.refused("storage", self.timer.start, 5)
+        self.assertEqual(target.read_text(), "keep")
+
+    def test_a_new_lock_file_is_private(self):
+        self.timer.start(5)
+        self.assertEqual(self.path.with_name(self.path.name + ".lock").stat().st_mode & 0o777, 0o600)
+
     def test_from_env(self):
         self.refused("not_configured", ft.FocusTimer.from_env, {})
         self.refused("not_configured", ft.FocusTimer.from_env, {ft.ENV_FILE: "  "})

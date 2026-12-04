@@ -245,7 +245,7 @@ def test_get_refuses_every_non_loopback_peer(sink_mod):
 @pytest.fixture
 def http_server_mod(sink_mod):
     names = ("config", "config.logger", "core", "core.api", "core.api.ota_handler", "core.api.vision_handler",
-             "core.portal_bridge", "core.utils", "core.utils.device_command", "core.api.vision_sink")
+             "core.api.robot_apps", "core.portal_bridge", "core.utils", "core.utils.device_command", "core.api.vision_sink")
     saved = {n: sys.modules.get(n) for n in names}
     for n in names:
         sys.modules[n] = MagicMock()

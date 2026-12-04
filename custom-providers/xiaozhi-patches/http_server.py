@@ -3,6 +3,11 @@ from aiohttp import web
 from config.logger import setup_logging
 from core.api.ota_handler import OTAHandler
 from core.api.vision_handler import VisionHandler
+# DOTTY-PATCH: presence of the idle robot (it polls the focus-timer route while it holds no WebSocket).
+from core.api.robot_apps import FocusWriter as _FocusWriter
+from core.api.robot_apps import SeenRegistry as _SeenRegistry
+from core.api.robot_apps import device_ok as _dotty_focus_timer_device_ok
+from core.api.robot_apps import presence as _presence
 # DOTTY-PATCH: shared registry populated by the patched WebSocketServer
 # and consumed by the /xiaozhi/admin/inject-text route below. Lets the
 # Dotty admin dashboard fire `startToChat` against an active device WS.
@@ -181,7 +186,6 @@ def _dotty_conn_device_id(conn, fallback: str = "") -> str:
 # tests/test_focus_timer_endpoint.py pins the two together.
 import json as _json
 import math as _math
-import re as _re
 import stat as _stat
 import time as _time
 import unicodedata as _unicodedata
@@ -190,7 +194,7 @@ _FOCUS_STATES = ("idle", "running", "stopped", "finished")
 _FOCUS_MAX_S = 180 * 60
 _FOCUS_LABEL_MAX = 40
 _FOCUS_MAX_BYTES = 8192          # a real record is under 400 bytes
-_FOCUS_DEVICE_ID = _re.compile(r"[A-Za-z0-9:_-]{1,64}")
+_dotty_seen = _SeenRegistry()   # device id -> last focus-timer poll, in memory only (never a file)
 _FOCUS_IDLE = {"state": "idle", "remaining_s": 0, "duration_s": 0, "rev": 0, "id": 0, "label": "", "finished_ago_s": 0}
 
 
@@ -268,16 +272,6 @@ def _dotty_focus_timer_view(path: str, now: float) -> dict:
             "rev": rev, "id": int(started_at) % 2147483647, "label": label, "finished_ago_s": int(min(ago, 86400))}
 
 
-def _dotty_focus_timer_device_ok(headers, auth_cfg) -> "tuple[int, str]":
-    """(status, why). A well-formed Device-Id is required (the robot always sends one, as it does to the OTA route);
-    when the owner has configured server.auth with allowed_devices, the id must be on that list."""
-    device_id = (headers.get("Device-Id", "") or "").strip()
-    if not _FOCUS_DEVICE_ID.fullmatch(device_id):
-        return 400, "Device-Id header required"
-    if (auth_cfg or {}).get("enabled") and (auth_cfg or {}).get("allowed_devices"):
-        if device_id not in set(auth_cfg["allowed_devices"]):
-            return 403, "unknown device"
-    return 200, ""
 # END DOTTY-PATCH
 
 
@@ -314,6 +308,10 @@ def _dotty_make_vision_handler(config: dict):
         from core.api.vision_sink import VisionSinkHandler
         return VisionSinkHandler(config)
     return VisionHandler(config)
+
+
+# DOTTY-PATCH: the robot's focus-timer write path (bearer key, rate limits, FocusTimer; see robot_apps.py).
+_dotty_focus_writer = _FocusWriter()
 
 
 class SimpleHttpServer:
@@ -354,8 +352,10 @@ class SimpleHttpServer:
         })
 
     async def _dotty_list_devices(self, request: "web.Request") -> "web.Response":
-        """GET /xiaozhi/admin/devices — list connected device-ids."""
-        return web.json_response({"devices": list(_dotty_active_connections)})
+        """GET /xiaozhi/admin/devices — list connected device-ids (live WebSocket), plus ``presence``: every device id
+        seen either way with ``last_seen_s`` (seconds since its last focus-timer poll, null if never) and ``ws``."""
+        ws_ids = list(_dotty_active_connections)
+        return web.json_response({"devices": ws_ids, "presence": _presence(_dotty_seen.ages(), ws_ids)})
 
     async def _dotty_abort(self, request: "web.Request") -> "web.Response":
         """POST /xiaozhi/admin/abort  Body: {"device_id": "<optional>"}
@@ -920,10 +920,21 @@ class SimpleHttpServer:
             request.headers, (self.config.get("server") or {}).get("auth"))
         if status != 200:
             return web.json_response({"error": why}, status=status, headers={"Cache-Control": "no-store"})
+        _dotty_seen.note(request.headers["Device-Id"].strip())
         path = _os_mod.environ.get("STACKCHAN_FOCUS_TIMER_FILE", "").strip()
         # off the event loop: a slow or odd filesystem must never stall the voice server
         body = await asyncio.to_thread(_dotty_focus_timer_view, path, _time.time()) if path else dict(_FOCUS_IDLE)
         return web.json_response(body, headers={"Cache-Control": "no-store"})
+
+    async def _dotty_focus_timer_write(self, request: "web.Request") -> "web.Response":
+        """POST /xiaozhi/apps/focus-timer -- the robot's Settings page starts / stops the shared focus timer. Device-Id
+        plus ``Authorization: Bearer <key>`` (robot_apps.py); the reply is the same picture as the GET."""
+        status, why = _dotty_focus_timer_device_ok(
+            request.headers, (self.config.get("server") or {}).get("auth"))
+        if status != 200:
+            return web.json_response({"error": why}, status=status, headers={"Cache-Control": "no-store"})
+        path = _os_mod.environ.get("STACKCHAN_FOCUS_TIMER_FILE", "").strip()
+        return await _dotty_focus_writer.handle(request, request.headers["Device-Id"].strip(), path, _dotty_focus_timer_view)
 
     # END DOTTY-PATCH --------------------------------------------------------
 
@@ -1021,6 +1032,11 @@ class SimpleHttpServer:
                         web.get(
                             "/xiaozhi/apps/focus-timer",
                             self._dotty_focus_timer,
+                        ),
+                        # DOTTY-PATCH: robot-facing write (Device-Id + per-device bearer key; no admin token).
+                        web.post(
+                            "/xiaozhi/apps/focus-timer",
+                            self._dotty_focus_timer_write,
                         ),
                     ]
                 )

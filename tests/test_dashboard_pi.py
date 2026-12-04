@@ -7,6 +7,7 @@ AI-drafted (Claude Sonnet 5.5); human review pending.
 """
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import logging
@@ -69,6 +70,7 @@ class FakeStack:
 
     def __init__(self) -> None:
         self.online = True
+        self.presence: list | None = None   # the idle-poll rows of /xiaozhi/admin/devices; None = an older server without them
         self.photo_on_take = True
         self.photo: tuple[bytes, float] | None = None
         self.calls: list[tuple[str, dict]] = []
@@ -98,7 +100,10 @@ class FakeStack:
                 if not self._admin_ok():
                     return self._send(401, b"{}")
                 if url.path == "/xiaozhi/admin/devices":
-                    return self._send(200, json.dumps({"devices": ["dev-1"] if outer.online else []}).encode())
+                    body = {"devices": ["dev-1"] if outer.online else []}
+                    if outer.presence is not None:
+                        body["presence"] = outer.presence
+                    return self._send(200, json.dumps(body).encode())
                 if url.path == "/xiaozhi/admin/songs":
                     return self._send(200, json.dumps({"files": ["tune.mid"]}).encode())
                 self._send(404, b"{}")
@@ -143,6 +148,7 @@ def stack(monkeypatch):
     monkeypatch.setenv("DOTTY_ADMIN_URL", f"http://127.0.0.1:{fake.port}")
     monkeypatch.setenv("DOTTY_ADMIN_TOKEN", fake.TOKEN)
     monkeypatch.setattr(dash, "_connected_cache", None)
+    monkeypatch.setattr(dash, "_presence_cache", None)
     monkeypatch.setattr(dash, "_probe_cache", {})
     yield fake
     fake.close()
@@ -531,11 +537,79 @@ def test_compress_without_changes_says_no_change(client, env):
 
 # --- DW-6.5: robot actions ----------------------------------------------------------------------------------
 def test_DW_6_5_robot_card_shows_device_status_online_and_offline(client, stack):
-    assert 'data-robot="online"' in client.get("/ui/pi/robot").text
+    assert 'data-robot="talking"' in client.get("/ui/pi/robot").text
     stack.online = False
     dash._connected_cache = None
+    dash._presence_cache = None
     html = client.get("/ui/pi/robot").text
     assert 'data-robot="offline"' in html and "no connection to the voice server" in html
+
+
+def _robot_html(client, stack, online, presence):
+    stack.online, stack.presence = online, presence
+    dash._connected_cache = dash._presence_cache = None
+    return client.get("/ui/pi/robot").text
+
+
+def test_robot_card_idle_online_shows_last_seen_and_disables_the_controls(client, stack):
+    html = _robot_html(client, stack, False, [{"device_id": "aa:bb", "last_seen_s": 4, "ws": False}])
+    assert 'data-robot="idle"' in html and "Idle &middot; online: last seen 4s ago" in html
+    assert "Wake her (say Hey Jenny) to use these." in html
+    assert "<fieldset" in html and " disabled" in html.split("<fieldset", 1)[1].split(">", 1)[0]
+    assert 'status-ok' in html
+
+
+def test_robot_card_talking_has_live_controls_and_no_idle_note(client, stack):
+    html = _robot_html(client, stack, True, [{"device_id": "dev-1", "last_seen_s": 2, "ws": True}])
+    assert 'data-robot="talking"' in html and "Talking: connected (1 device)" in html
+    assert "Wake her" not in html
+    assert " disabled" not in html.split("<fieldset", 1)[1].split(">", 1)[0]
+
+
+@pytest.mark.parametrize("presence", [None, [], [{"device_id": "a", "last_seen_s": None, "ws": False}],
+                                       [{"device_id": "a", "last_seen_s": 60, "ws": False}]])
+def test_robot_card_offline_when_unseen_or_silent_for_a_minute(client, stack, presence):
+    html = _robot_html(client, stack, False, presence)
+    assert 'data-robot="offline"' in html and "Wake her" not in html and "status-bad" in html
+
+
+def test_robot_presence_classifier_edges():
+    rp = dash.robot_presence
+    assert rp(None, None) == {"state": "unknown", "last_seen_s": None}
+    assert rp(None, [{"device_id": "a", "last_seen_s": 3, "ws": False}]) == {"state": "idle", "last_seen_s": 3}
+    assert rp(None, [{"device_id": "a", "last_seen_s": None, "ws": True}])["state"] == "talking"   # presence says live WS
+    assert rp([], [{"device_id": "a", "last_seen_s": 59, "ws": False}, {"device_id": "b", "last_seen_s": 9, "ws": False}]) \
+        == {"state": "idle", "last_seen_s": 9}                                                    # the freshest device counts
+    assert rp([], [{"device_id": "a", "last_seen_s": 60, "ws": False}])["state"] == "offline"
+
+
+def test_presence_rows_are_validated(client, stack):
+    stack.presence = [{"device_id": "a", "last_seen_s": -1, "ws": "yes"}, {"device_id": "b", "last_seen_s": True, "ws": True},
+                      {"device_id": "c", "last_seen_s": 5, "ws": False}, "junk", 7]
+    dash._presence_cache = None
+    rows = asyncio.run(dash._xiaozhi_presence())
+    assert rows == [{"device_id": "a", "ws": False, "last_seen_s": None}, {"device_id": "b", "ws": True, "last_seen_s": None},
+                    {"device_id": "c", "ws": False, "last_seen_s": 5}]
+    stack.presence = "not a list"
+    dash._presence_cache = None
+    assert asyncio.run(dash._xiaozhi_presence()) is None
+
+
+def test_presence_is_cached_and_none_without_a_server(client, stack, monkeypatch):
+    stack.presence = [{"device_id": "a", "last_seen_s": 1, "ws": False}]
+    dash._presence_cache = None
+    first = asyncio.run(dash._xiaozhi_presence())
+    stack.presence = []
+    assert asyncio.run(dash._xiaozhi_presence()) == first        # still inside the probe TTL
+    monkeypatch.setattr(dash, "XIAOZHI_HOST", "")
+    assert asyncio.run(dash._xiaozhi_presence()) is None
+
+
+def test_status_strip_says_idle_online_when_she_is_only_polling(client, stack):
+    stack.online, stack.presence = False, [{"device_id": "a", "last_seen_s": 7, "ws": False}]
+    dash._connected_cache = dash._presence_cache = None
+    html = client.get("/ui/status-strip?placement=header").text
+    assert 'data-dot="robot" data-status="ok"' in html and "idle, online (seen 7s ago)" in html
 
 
 def test_robot_card_when_the_server_is_unreachable_and_with_kid_mode_on(client, stack, env, monkeypatch):

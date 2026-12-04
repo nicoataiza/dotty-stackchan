@@ -121,7 +121,8 @@ def _kid_mode_on() -> bool:
 @router.get("/robot", response_class=HTMLResponse, include_in_schema=False)
 async def robot_card(request: Request) -> Any:
     devices = await dash._xiaozhi_connected_devices()
-    return _render(request, "robot.html", devices=devices, kid_mode=_kid_mode_on())
+    presence = dash.robot_presence(devices, await dash._xiaozhi_presence())
+    return _render(request, "robot.html", devices=devices, presence=presence, kid_mode=_kid_mode_on())
 
 
 def _spoken_failure(data: dict) -> str | None:

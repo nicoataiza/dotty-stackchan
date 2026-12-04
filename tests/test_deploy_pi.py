@@ -638,7 +638,10 @@ def test_compose_mounts_the_provider_router_tools_and_memory_and_sets_the_paths(
     memory = next(v for v in vols if v.endswith(":/data/hermes-memories"))
     assert ".hermes/profiles/stackchan/memories" in memory and not memory.endswith(":ro")
     env = COMPOSE["environment"]
-    assert "PYTHONPATH=/opt/stackchan/pi_voice:/opt/stackchan/voice:/opt/stackchan/robot" in env
+    assert "PYTHONPATH=/opt/stackchan/pi_voice:/opt/stackchan/voice:/opt/stackchan/robot:/opt/stackchan/apps" in env
+    assert "../../hermes-mcp/apps:/opt/stackchan/apps:ro" in vols                 # FocusTimer, for the robot's POST
+    assert "../../custom-providers/xiaozhi-patches/robot_apps.py:/opt/xiaozhi-esp32-server/core/api/robot_apps.py:ro" in vols
+    assert "DOTTY_APPS_SECRET=${DOTTY_APPS_SECRET:-}" in env                       # soft: unset turns the write path off
     assert "STACKCHAN_MEMORY_DIR=/data/hermes-memories" in env
     assert "STACKCHAN_MEMORY_CHAR_LIMIT=6000" in env      # owner decision #10
     assert "DOTTY_ADMIN_URL=http://127.0.0.1:8003" in env
@@ -850,3 +853,43 @@ def test_set_firmware_refuses_unknown_names_and_a_missing_env_before_touching_an
     (deploy / ".env").unlink()
     assert subprocess.run([str(deploy / "set-firmware.sh"), "stock"], capture_output=True).returncode == 1
     assert not calls.exists() and not docker_log.exists()
+
+
+# ---- DOTTY_APPS_SECRET (the robot's focus-timer write keys) --------------------------------------
+def test_init_env_generates_a_distinct_apps_secret_in_a_new_env(tmp_path):
+    env = tmp_path / ".env"
+    rc.init_env(env, PI / ".env.example", detect=lambda: "10.0.0.9")
+    vals = rc.parse_env_file(env)
+    assert len(vals["DOTTY_APPS_SECRET"]) >= 32 and vals["DOTTY_APPS_SECRET"] != vals["DOTTY_ADMIN_TOKEN"]
+    rc.validate({**VALUES, **vals, "MODELS_DIR": "/m"})                     # and it passes validation
+    assert (env.stat().st_mode & 0o777) == 0o600
+
+
+def test_init_env_adds_the_apps_secret_to_an_older_env_once_and_keeps_everything_else(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=1.2.3.4\nDOTTY_APPS_SECRET=\n")
+    env.chmod(0o644)
+    assert rc.init_env(env, PI / ".env.example") is False
+    vals = rc.parse_env_file(env)
+    assert vals["DOTTY_ADMIN_TOKEN"] == TOKEN and vals["PI_IP"] == "1.2.3.4" and len(vals["DOTTY_APPS_SECRET"]) >= 32
+    assert env.read_text().count("DOTTY_APPS_SECRET=") == 1 and (env.stat().st_mode & 0o777) == 0o600
+    first = vals["DOTTY_APPS_SECRET"]
+    rc.init_env(env, PI / ".env.example")                                    # a second run keeps the secret
+    assert rc.parse_env_file(env)["DOTTY_APPS_SECRET"] == first
+
+
+@pytest.mark.parametrize("bad", ["short", "x" * 31, "a b " * 20, "has$dollar" + "x" * 30, "new\nline" + "x" * 30])
+def test_a_malformed_apps_secret_is_refused_without_printing_it(bad):
+    with pytest.raises(rc.ConfigError) as exc:
+        rc.validate({**VALUES, "DOTTY_APPS_SECRET": bad})
+    assert bad.strip() not in str(exc.value)
+
+
+def test_an_empty_apps_secret_is_allowed_and_means_the_feature_is_off():
+    rc.validate({**VALUES, "DOTTY_APPS_SECRET": ""})
+    rc.validate(dict(VALUES))
+
+
+def test_the_apps_secret_never_reaches_the_container_env_files():
+    values = {**VALUES, "DOTTY_APPS_SECRET": "s" * 40}
+    assert "s" * 40 not in rc.render_voice_env(values) and "s" * 40 not in rc.render_dashboard_env(values, {})

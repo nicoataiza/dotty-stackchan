@@ -1,0 +1,557 @@
+diff --git a/main/boards/m5stack/core-s3/hg_settings.cc b/main/boards/m5stack/core-s3/hg_settings.cc
+index f6505f8..3c8a4cf 100644
+--- a/main/boards/m5stack/core-s3/hg_settings.cc
++++ b/main/boards/m5stack/core-s3/hg_settings.cc
+@@ -44,6 +44,7 @@
+ #include "settings.h"
+ #include "hg_barge.h"   // v3.6.5
+ #include "hg_crash.h"   // v3.6.6
++#include "hg_timer_overlay.h"   // Settings > Focus timer
+ #include <ssid_manager.h>   // v3.6.5 saved Wi-Fi list
+ #include "stackchan_geometry_display.h"
+ 
+@@ -202,6 +203,7 @@ const Tile kTiles[] = {
+     {"dance", LV_SYMBOL_SHUFFLE " Dance"}, {"music", LV_SYMBOL_PLAY " Music"},
+     {"server", LV_SYMBOL_UPLOAD " Server"}, {"voice", LV_SYMBOL_BELL " Voice & AI"},
+     {"camera", LV_SYMBOL_IMAGE " Camera & SD"}, {"lang", LV_SYMBOL_LIST " Language"},
++    {"timer", LV_SYMBOL_LOOP " Focus timer"},
+     {"about", LV_SYMBOL_HOME " About"}, {"power", LV_SYMBOL_POWER " Restart"},
+ };
+ 
+@@ -588,6 +590,42 @@ void PageCamera() {
+     });
+ }
+ 
++// Focus timer: start / stop the Pi's shared timer (the phone and voice see it too). A press only hands a command to the
++// overlay task (hg_timer::Request): this callback never touches the network. The two labels follow the overlay's text once
++// a second through an LVGL timer that lives and dies with the page.
++struct TimerPage { lv_obj_t* status; lv_obj_t* result; lv_timer_t* timer; };
++
++void FollowText(lv_obj_t* label, const std::string& text) {
++    if (std::string(lv_label_get_text(label)) != text) lv_label_set_text(label, text.c_str());
++}
++
++void PageTimer() {
++    hg_timer::ClearResult();
++    auto* tp = new TimerPage{Label(hg_timer::StatusText()), Label("", true), nullptr};
++    lv_obj_t* r = Row();
++    for (int m : hg_timer::kPresetMinutes) {
++        Button(r, std::to_string(m) + " min", 0x2EC27E, [m]() {
++            hg_timer::Command c;
++            c.action = hg_timer::Action::kStart;
++            c.minutes = m;
++            hg_timer::Request(c);
++        }, 92, 44);
++    }
++    Button(r, LV_SYMBOL_STOP " Stop", 0xEF5350, []() {
++        hg_timer::Command c;
++        c.action = hg_timer::Action::kStop;
++        hg_timer::Request(c);
++    }, 92, 44);
++    Label("Starts or stops the shared focus timer on your Pi server: your phone and voice see it too. "
++          "Needs the Pi to have given her a key (it does at boot).", true);
++    tp->timer = lv_timer_create([](lv_timer_t* t) {
++        auto* p = static_cast<TimerPage*>(lv_timer_get_user_data(t));
++        FollowText(p->status, hg_timer::StatusText());
++        FollowText(p->result, hg_timer::ResultText());
++    }, 1000, tp);
++    On(g_body, LV_EVENT_DELETE, [tp](lv_event_t*) { lv_timer_delete(tp->timer); delete tp; });
++}
++
+ void PageAbout() {
+     const esp_app_desc_t* d = esp_app_get_description();
+     char b[160];
+@@ -632,7 +670,7 @@ const PageDef kPages[] = {
+     {"sound", "Sound", PageSound}, {"screen", "Screen", PageScreen}, {"head", "Head", PageHead},
+     {"lights", "Lights", PageLights}, {"wake", "Wake words", PageWake},
+     {"dance", "Dance", PageDance}, {"music", "Music", PageMusic},
+-    {"camera", "Camera & SD", PageCamera}, {"about", "About", PageAbout},
++    {"camera", "Camera & SD", PageCamera}, {"timer", "Focus timer", PageTimer}, {"about", "About", PageAbout},
+     {"power", "Restart", PagePower},
+ };
+ 
+@@ -796,7 +834,7 @@ void RegisterTools() {
+     auto& mcp = McpServer::GetInstance();
+     mcp.AddTool("self.settings.open",
+         "Open (or close) the settings screen on her display. page: home | wifi | wake | sound | "
+-        "screen | head | lights | dance | music | server | voice | camera | lang | about | power "
++        "screen | head | lights | dance | music | server | voice | camera | lang | timer | about | power "
+         "| close.",
+         PropertyList({Property("page", kPropertyTypeString, std::string("home"))}),
+         [](const PropertyList& p) -> ReturnValue {
+diff --git a/main/boards/m5stack/core-s3/hg_timer_menu_logic.h b/main/boards/m5stack/core-s3/hg_timer_menu_logic.h
+new file mode 100644
+index 0000000..3985c59
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_timer_menu_logic.h
+@@ -0,0 +1,159 @@
++// Focus-timer menu, pure logic (no ESP-IDF, no LVGL): the POST request she sends from Settings > Focus timer, the reply
++// classification, the page's text and the one-slot queue between the LVGL tap and the overlay task. Host-tested
++// (deploy/robot/nous-girl-build/host-tests/test_hg_timer_menu.cc). Builds on hg_timer_logic.h.
++// AI-drafted (Claude Sonnet 5.5); human review pending.
++#pragma once
++
++#include "hg_timer_logic.h"
++
++namespace hg_timer {
++
++// ---- Settings > Focus timer: the robot starts / stops the shared timer ---------------------------------------------------
++// She POSTs {"action":"start","minutes":25} or {"action":"stop"} to the same URL she polls, with her per-device key (the Pi
++// derives it from her Device-Id and hands it to her in the OTA reply; the overlay task reads it from NVS hg/apps_tok). The
++// key is a secret: nothing here ever formats it into a log line or a message, only into the request itself.
++constexpr int kPresetMinutes[] = {5, 15, 25, 50};
++constexpr int kMaxPostReply = 2048;
++constexpr int64_t kActionWaitMs = 8000;   // a press made while she is mid-conversation waits this long for her to be idle
++constexpr int kMaxRequestBytes = 600;
++
++enum class Action { kNone, kStart, kStop };
++struct Command {
++    Action action = Action::kNone;
++    int minutes = 0;    // kStart only
++};
++
++inline bool ValidPreset(int minutes) {
++    for (int m : kPresetMinutes) if (m == minutes) return true;
++    return false;
++}
++
++// The key the Pi issues: exactly 64 hex digits. Anything else (empty, short, a stray character) is "no key".
++inline bool ValidToken(const char* t) {
++    if (t == nullptr) return false;
++    size_t n = 0;
++    for (; t[n] != '\0' && n <= 64; ++n) if (!std::isxdigit(static_cast<unsigned char>(t[n]))) return false;
++    return n == 64;
++}
++inline bool ValidToken(const std::string& t) { return ValidToken(t.c_str()) && t.size() == 64; }
++
++// The JSON body. Empty for a command that is not sendable (no action, or minutes outside 1..180).
++inline std::string BuildCommandBody(const Command& c) {
++    if (c.action == Action::kStop) return "{\"action\":\"stop\"}";
++    if (c.action == Action::kStart && c.minutes >= 1 && c.minutes <= 180)
++        return "{\"action\":\"start\",\"minutes\":" + std::to_string(c.minutes) + "}";
++    return "";
++}
++
++// POST request on a plain socket; HTTP/1.0 + Connection: close like the GET. Empty when the body or key is unusable, so a
++// malformed command or a missing key never produces a request at all.
++inline std::string BuildPostRequest(const std::string& host, int port, const std::string& path, const std::string& device_id,
++                                    const std::string& token, const std::string& body) {
++    if (body.empty() || device_id.empty() || !ValidToken(token)) return "";
++    std::string r = "POST " + path + " HTTP/1.0\r\nHost: " + host;
++    if (port != 80) r += ":" + std::to_string(port);
++    r += "\r\nAccept: application/json\r\nContent-Type: application/json\r\nConnection: close\r\n";
++    r += "Device-Id: " + device_id + "\r\nAuthorization: Bearer " + token + "\r\n";
++    r += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
++    return r.size() <= static_cast<size_t>(kMaxRequestBytes) ? r : "";
++}
++
++// A raw HTTP/1.x reply -> status code and body (any status, unlike SplitHttpReply which wants a 200). false for anything
++// that is not a complete, non-chunked reply.
++inline bool SplitHttpResponse(const char* raw, size_t n, int* status, const char** body, size_t* body_len) {
++    if (raw == nullptr || n < 13 || std::memcmp(raw, "HTTP/", 5) != 0 || raw[8] != ' ' ||
++        !std::isdigit(static_cast<unsigned char>(raw[9])) || !std::isdigit(static_cast<unsigned char>(raw[10])) ||
++        !std::isdigit(static_cast<unsigned char>(raw[11]))) return false;
++    const int code = (raw[9] - '0') * 100 + (raw[10] - '0') * 10 + (raw[11] - '0');
++    size_t end = 0;
++    for (size_t i = 0; i + 3 < n && i < 1024; ++i) {
++        if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n') { end = i + 4; break; }
++    }
++    if (end == 0) return false;
++    std::string lower;
++    for (size_t i = 0; i < end; ++i) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(raw[i])));
++    if (lower.find("transfer-encoding") != std::string::npos) return false;
++    const size_t cl = lower.find("\r\ncontent-length:");
++    if (cl != std::string::npos) {
++        const long want = std::strtol(lower.c_str() + cl + 17, nullptr, 10);
++        if (want < 0 || static_cast<size_t>(want) != n - end) return false;
++    }
++    *status = code;
++    *body = raw + end;
++    *body_len = n - end;
++    return true;
++}
++
++enum class Outcome { kOk, kNoServer, kNoKey, kBusy, kUnreachable, kBadReply, kNotAuthorised, kTooFast, kRejected, kServerError };
++
++// Status code -> outcome. 200 is ok; the rest are what the Pi says no with.
++inline Outcome ClassifyStatus(int status) {
++    if (status == 200) return Outcome::kOk;
++    if (status == 401 || status == 403) return Outcome::kNotAuthorised;
++    if (status == 429) return Outcome::kTooFast;
++    if (status == 400 || status == 413) return Outcome::kRejected;
++    return status >= 500 && status < 600 ? Outcome::kServerError : Outcome::kBadReply;
++}
++
++// Short enough for the 2" screen (one line at the Settings font).
++inline const char* OutcomeText(Outcome o) {
++    switch (o) {
++        case Outcome::kOk: return "Done";
++        case Outcome::kNoServer: return "No server set";
++        case Outcome::kNoKey: return "No key yet: restart me";
++        case Outcome::kBusy: return "Busy: try again";
++        case Outcome::kUnreachable: return "Pi unreachable";
++        case Outcome::kBadReply: return "Odd reply from the Pi";
++        case Outcome::kNotAuthorised: return "Not authorised: restart me";
++        case Outcome::kTooFast: return "Too fast: wait a minute";
++        case Outcome::kRejected: return "The Pi refused that";
++        case Outcome::kServerError: return "The Pi had an error";
++    }
++    return "Error";
++}
++
++// What the page says when a command went through: "Started 25 min" / "Stopped".
++inline std::string DoneText(const Command& c) {
++    return c.action == Action::kStart ? "Started " + std::to_string(c.minutes) + " min" : "Stopped";
++}
++
++// One line for the page: the shared timer as she last heard of it. remaining_s is the live countdown while running.
++inline std::string StatusLine(State state, int remaining_s, bool known) {
++    if (!known) return "Checking...";
++    char clock[16];
++    FormatClock(remaining_s, clock, sizeof(clock));
++    switch (state) {
++        case State::kRunning: return std::string("Running: ") + clock + " left";
++        case State::kStopped: return std::string("Stopped: ") + clock + " left";
++        case State::kFinished: return "Finished";
++        case State::kIdle: break;
++    }
++    return "No timer running";
++}
++
++// One pending press. A newer press replaces an older one (only the last tap matters); it expires after kActionWaitMs if
++// she never goes idle. Single-threaded: the caller serializes calls (the overlay guards it with a mutex).
++class ActionSlot {
++public:
++    void Submit(const Command& c, int64_t now_ms) {
++        if (c.action == Action::kNone || BuildCommandBody(c).empty()) return;
++        cmd_ = c;
++        deadline_ms_ = now_ms + kActionWaitMs;
++    }
++    bool Pending() const { return cmd_.action != Action::kNone; }
++    // The command to send now, if she is idle; clears it. Expired ones are dropped (Take returns kNone, *expired true).
++    Command Take(int64_t now_ms, bool idle, bool* expired) {
++        *expired = false;
++        if (!Pending()) return Command();
++        if (now_ms >= deadline_ms_) { cmd_ = Command(); *expired = true; return Command(); }
++        if (!idle) return Command();
++        Command c = cmd_;
++        cmd_ = Command();
++        return c;
++    }
++private:
++    Command cmd_;
++    int64_t deadline_ms_ = 0;
++};
++
++}  // namespace hg_timer
+diff --git a/main/boards/m5stack/core-s3/hg_timer_overlay.cc b/main/boards/m5stack/core-s3/hg_timer_overlay.cc
+index ed2bae7..385f92c 100644
+--- a/main/boards/m5stack/core-s3/hg_timer_overlay.cc
++++ b/main/boards/m5stack/core-s3/hg_timer_overlay.cc
+@@ -5,8 +5,12 @@
+ //   * the badge / alert objects live on lv_layer_top() (above the Fairy face and the classic face), in the top-left
+ //     corner, which is empty in both faces; "Time's up" is centred and hides on a tap or after 20 s.
+ // Alert-once is the Tracker's job (keyed on the timer's id, remembered in NVS so a reboot never repeats it).
++// Settings > Focus timer (hg_settings.cc) starts / stops the shared timer through Request(): the tap only stores the command
++// and wakes this task; THIS task, the only network user, sends the POST with her per-device key (NVS hg/apps_tok, issued by
++// the Pi in the OTA reply), updates the badge from the reply, and leaves the outcome for the page to show.
+ #include "hg_timer_overlay.h"
+ #include "hg_timer_logic.h"
++#include "hg_timer_menu_logic.h"
+ #include "hg_settings.h"
+ 
+ #include <esp_log.h>
+@@ -16,6 +20,7 @@
+ #include <lvgl.h>
+ 
+ #include <atomic>
++#include <mutex>
+ #include <string>
+ #include <utility>
+ 
+@@ -42,6 +47,14 @@ Hooks g_hooks;
+ TaskHandle_t g_task = nullptr;
+ std::atomic<bool> g_alert_shown{false};
+ std::atomic<bool> g_dismiss{false};
++std::atomic<bool> g_ready{false};   // boot settled: the task is looping and can take a command
++
++// Shared with the Settings page (LVGL task): held only to copy a string or move a command, never across I/O.
++std::mutex g_mu;
++ActionSlot g_slot;
++std::string g_status = "Checking...";
++std::string g_result;
++void SetResult(const std::string& text) { std::lock_guard<std::mutex> l(g_mu); g_result = text; }
+ 
+ // LVGL objects: created and deleted only under the display lock, by the task.
+ lv_obj_t* g_badge = nullptr;
+@@ -140,14 +153,11 @@ bool ReadBaseUrl(std::string* url) {
+     return true;
+ }
+ 
+-// One short GET on a plain lwIP socket, in this task: no helper task, no callbacks, nothing that outlives the call.
++// One short exchange on a plain lwIP socket, in this task: no helper task, no callbacks, nothing that outlives the call.
+ // (The first build used the ml307 HttpClient, whose receive task can still be running a callback into the client when
+ // the caller destroys it: a use-after-free that crash-looped the robot. See docs/nous-girl-firmware.md section 10.)
+-// true and *snap filled on a good answer.
+-bool Poll(const std::string& url, Snapshot* snap) {
+-    std::string host, path;
+-    int port = 0;
+-    if (!SplitHttpUrl(url, &host, &port, &path)) return false;
++// Sends `request`, reads until the Pi closes. true and *raw filled only when the whole reply arrived.
++bool Exchange(const std::string& host, int port, const std::string& request, std::string* raw) {
+     struct addrinfo hints = {};
+     hints.ai_family = AF_INET;
+     hints.ai_socktype = SOCK_STREAM;
+@@ -156,7 +166,6 @@ bool Poll(const std::string& url, Snapshot* snap) {
+     const int fd = socket(res->ai_family, res->ai_socktype, 0);
+     if (fd < 0) { freeaddrinfo(res); return false; }
+     bool ok = false;
+-    std::string raw;
+     do {
+         struct timeval tv = {kIoTimeoutMs / 1000, (kIoTimeoutMs % 1000) * 1000};
+         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+@@ -173,25 +182,59 @@ bool Poll(const std::string& url, Snapshot* snap) {
+         socklen_t el = sizeof(err);
+         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) != 0 || err != 0) break;
+         fcntl(fd, F_SETFL, fl);
+-        const std::string req = BuildRequest(host, port, path, SystemInfo::GetMacAddress());
+-        if (send(fd, req.data(), req.size(), 0) != static_cast<int>(req.size())) break;
++        if (send(fd, request.data(), request.size(), 0) != static_cast<int>(request.size())) break;
+         char buf[512];
+         const int64_t deadline = NowMs() + 2 * kIoTimeoutMs;
+-        while (raw.size() <= kMaxBody + 1024 && NowMs() < deadline) {
++        while (raw->size() <= kMaxBody + 1024 && NowMs() < deadline) {
+             const int n = recv(fd, buf, sizeof(buf), 0);
+             if (n < 0) break;           // timeout or error: a partial reply is never used
+             if (n == 0) { ok = true; break; }   // the Pi closed: that is the end of the reply
+-            raw.append(buf, static_cast<size_t>(n));
++            raw->append(buf, static_cast<size_t>(n));
+         }
+     } while (false);
+     close(fd);
+     freeaddrinfo(res);
++    return ok;
++}
++
++// One short GET. true and *snap filled on a good answer.
++bool Poll(const std::string& url, Snapshot* snap) {
++    std::string host, path, raw;
++    int port = 0;
++    if (!SplitHttpUrl(url, &host, &port, &path)) return false;
++    if (!Exchange(host, port, BuildRequest(host, port, path, SystemInfo::GetMacAddress()), &raw)) return false;
+     const char* body = nullptr;
+     size_t body_len = 0;
+-    return ok && SplitHttpReply(raw.data(), raw.size(), &body, &body_len) && body_len <= kMaxBody &&
++    return SplitHttpReply(raw.data(), raw.size(), &body, &body_len) && body_len <= kMaxBody &&
+            ParseSnapshot(body, body_len, snap);
+ }
+ 
++bool ReadKey(std::string* key) {
++    Settings hg("hg", false);
++    *key = hg.GetString("apps_tok");
++    return ValidToken(*key);
++}
++
++// One POST for a Settings press. The reply is the same snapshot the GET returns, so the badge can update at once.
++Outcome Send(const std::string& url, const Command& cmd, Snapshot* snap) {
++    std::string host, path, raw, key;
++    int port = 0;
++    if (!SplitHttpUrl(url, &host, &port, &path)) return Outcome::kNoServer;
++    if (!ReadKey(&key)) return Outcome::kNoKey;
++    const std::string req = BuildPostRequest(host, port, path, SystemInfo::GetMacAddress(), key, BuildCommandBody(cmd));
++    key.assign(key.size(), '\0');   // not kept around
++    if (req.empty()) return Outcome::kRejected;
++    const bool got = Exchange(host, port, req, &raw);
++    if (!got) return Outcome::kUnreachable;
++    int status = 0;
++    const char* body = nullptr;
++    size_t body_len = 0;
++    if (!SplitHttpResponse(raw.data(), raw.size(), &status, &body, &body_len) || body_len > kMaxPostReply) return Outcome::kBadReply;
++    const Outcome o = ClassifyStatus(status);
++    if (o != Outcome::kOk) return o;
++    return ParseSnapshot(body, body_len, snap) ? Outcome::kOk : Outcome::kBadReply;
++}
++
+ void Chime() {
+     // PlaySound belongs to the main task; and never over a conversation (idle only).
+     Application::GetInstance().Schedule([]() {
+@@ -207,6 +250,7 @@ void Task(void*) {
+     while (NowMs() < kBootSettleMs ||
+            !BootSettled(NowMs(), Application::GetInstance().GetDeviceState() == kDeviceStateIdle))
+         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
++    g_ready.store(true);
+     ESP_LOGI(TAG, "boot settled, overlay running (stack high water %u bytes free)",
+              (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+     Tracker tracker;
+@@ -218,6 +262,9 @@ void Task(void*) {
+     int64_t next_url_ms = 0, next_poll_ms = 0, next_chime_ms = 0;
+     int chimes_left = 0;
+     bool led_on = false;
++    Snapshot last_snap;          // the shared timer as last heard (poll or POST reply), for the Settings page
++    bool have_snap = false;
++    int poll_fails = 0;
+     for (;;) {
+         const int64_t now = NowMs();
+         if (g_dismiss.exchange(false)) tracker.DismissAlert();
+@@ -226,18 +273,60 @@ void Task(void*) {
+             if (!ReadBaseUrl(&url)) url.clear();
+             next_url_ms = now + 30000;
+         }
++        // A Settings press (Request): sent from here, only while she is idle; a press made mid-conversation waits a few seconds.
++        {
++            bool expired = false;
++            Command cmd;
++            {
++                std::lock_guard<std::mutex> l(g_mu);
++                cmd = g_slot.Take(NowMs(), Application::GetInstance().GetDeviceState() == kDeviceStateIdle, &expired);
++                if (expired) g_result = OutcomeText(Outcome::kBusy);
++            }
++            if (cmd.action != Action::kNone) {
++                Snapshot snap;
++                const Outcome o = url.empty() ? Outcome::kNoServer : Send(url, cmd, &snap);
++                if (o == Outcome::kOk) {
++                    tracker.OnSnapshot(snap, NowMs());
++                    last_snap = snap;
++                    have_snap = true;
++                    poll_fails = 0;
++                }
++                ESP_LOGI(TAG, "settings press %s: %s (stack high water %u bytes free)", cmd.action == Action::kStart ? "start" : "stop",
++                         OutcomeText(o), (unsigned)uxTaskGetStackHighWaterMark(nullptr));
++                SetResult(o == Outcome::kOk ? DoneText(cmd) : OutcomeText(o));
++            }
++        }
++
+         if (url.empty()) {
+             tracker.Clear();
++            have_snap = false;
+         } else if (now >= next_poll_ms) {
+             if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+                 Snapshot snap;
+-                if (Poll(url, &snap)) tracker.OnSnapshot(snap, NowMs());
+-                else tracker.OnPollFailed();
++                if (Poll(url, &snap)) {
++                    tracker.OnSnapshot(snap, NowMs());
++                    last_snap = snap;
++                    have_snap = true;
++                    poll_fails = 0;
++                } else {
++                    tracker.OnPollFailed();
++                    if (poll_fails < 100) ++poll_fails;
++                }
+             }
+             next_poll_ms = NowMs() + tracker.NextPollDelayMs(NowMs());
+         }
+ 
+         const Frame f = tracker.Tick(NowMs());
++        {
++            std::string line;
++            if (url.empty()) line = "No server set";
++            else if (poll_fails >= 2) line = OutcomeText(Outcome::kUnreachable);
++            else if (last_snap.state == State::kRunning && f.view != View::kRunning)
++                line = StatusLine(State::kFinished, 0, have_snap);   // the local clock got there first
++            else line = StatusLine(last_snap.state, f.view == View::kRunning ? f.remaining_s : last_snap.remaining_s, have_snap);
++            std::lock_guard<std::mutex> l(g_mu);
++            if (g_status != line) g_status = line;
++        }
+         if (f.alert_now) {
+             ESP_LOGI(TAG, "timer %u is up", (unsigned)f.alert_id);
+             {
+@@ -269,6 +358,20 @@ void Task(void*) {
+ 
+ bool AlertShown() { return g_alert_shown.load(); }
+ 
++void Request(const Command& cmd) {
++    if (!g_ready.load() || g_task == nullptr) { SetResult("Starting up: try again soon"); return; }
++    {
++        std::lock_guard<std::mutex> l(g_mu);
++        g_slot.Submit(cmd, NowMs());
++        g_result = "Sending...";
++    }
++    xTaskNotifyGive(g_task);
++}
++
++std::string StatusText() { std::lock_guard<std::mutex> l(g_mu); return g_status; }
++std::string ResultText() { std::lock_guard<std::mutex> l(g_mu); return g_result; }
++void ClearResult() { SetResult(""); }
++
+ void DismissAlert() {
+     if (!g_alert_shown.load()) return;
+     g_dismiss.store(true);
+@@ -280,8 +383,9 @@ void Start(Display* display, Hooks hooks) {
+     g_display = display;
+     g_hooks = std::move(hooks);
+     // Lowest app priority. The stack must be internal RAM: the task reads/writes NVS, and a flash operation disables the
+-    // cache, which makes a PSRAM stack unreachable. The HTTP client and its 4 KB receive task are gone, which is the real saving.
+-    if (xTaskCreate(Task, "hg_timer", 6144, nullptr, 1, &g_task) != pdPASS) {
++    // cache, which makes a PSRAM stack unreachable. The HTTP client and its 4 KB receive task are gone, which is the real saving. (7168 bytes: 1 KB over the poll-only
++    // build, for the Settings POST path; the high-water mark is logged at boot and on every press.)
++    if (xTaskCreate(Task, "hg_timer", 7168, nullptr, 1, &g_task) != pdPASS) {
+         ESP_LOGE(TAG, "could not start the timer task");
+         g_task = nullptr;
+     }
+diff --git a/main/boards/m5stack/core-s3/hg_timer_overlay.h b/main/boards/m5stack/core-s3/hg_timer_overlay.h
+index 22df57f..366f118 100644
+--- a/main/boards/m5stack/core-s3/hg_timer_overlay.h
++++ b/main/boards/m5stack/core-s3/hg_timer_overlay.h
+@@ -5,6 +5,9 @@
+ #pragma once
+ 
+ #include <functional>
++#include <string>
++
++#include "hg_timer_menu_logic.h"
+ 
+ class Display;
+ 
+@@ -21,6 +24,15 @@ void Start(Display* display, Hooks hooks);
+ 
+ // True while "Time's up" is on screen.
+ bool AlertShown();
++// Settings > Focus timer. Request() only stores the command and wakes the overlay task (safe from the LVGL callback: it never
++// touches the network); the task sends it while she is idle and the page reads the outcome. StatusText() is the timer as she
++// last heard of it ("Running: 24:37 left"), ResultText() the last press's outcome ("Started 25 min", "Pi unreachable", or
++// "" when nothing has been pressed since ClearResult()). All three are safe from any task.
++void Request(const Command& cmd);
++std::string StatusText();
++std::string ResultText();
++void ClearResult();
++
+ // A tap: hide the alert now (and stop its chimes / LED). Safe from any task; no-op when none is shown.
+ void DismissAlert();
+ 
+diff --git a/main/ota.cc b/main/ota.cc
+index 07f9d91..e14f767 100644
+--- a/main/ota.cc
++++ b/main/ota.cc
+@@ -19,6 +19,7 @@
+ #endif
+ 
+ #include <algorithm>
++#include <cctype>
+ #include <charconv>
+ #include <cstring>
+ #include <expected>
+@@ -209,6 +210,23 @@ NetworkResult<> Ota::CheckVersion() {
+         ESP_LOGI(TAG, "No websocket section found!");
+     }
+ 
++    // Focus-timer write key for Settings > Focus timer: the Pi derives it from this device's id and sends it in the OTA reply
++    // ("apps": {"token": "<64 hex>"}). Kept in NVS hg/apps_tok; a server that sends none (older, or the feature off) leaves
++    // what is stored alone. Never logged.
++    cJSON *apps = cJSON_GetObjectItem(root, "apps");
++    if (cJSON_IsObject(apps)) {
++        cJSON *token = cJSON_GetObjectItem(apps, "token");
++        bool valid = cJSON_IsString(token) && token->valuestring != NULL && strlen(token->valuestring) == 64;
++        for (int i = 0; valid && i < 64; ++i) valid = isxdigit((unsigned char)token->valuestring[i]) != 0;
++        if (valid) {
++            Settings hg("hg", true);
++            if (hg.GetString("apps_tok") != token->valuestring) {
++                hg.SetString("apps_tok", token->valuestring);
++                ESP_LOGI(TAG, "stored a new focus-timer key");
++            }
++        }
++    }
++
+     has_server_time_ = false;
+     cJSON *server_time = cJSON_GetObjectItem(root, "server_time");
+     if (cJSON_IsObject(server_time)) {

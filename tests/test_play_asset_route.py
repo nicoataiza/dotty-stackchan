@@ -29,6 +29,7 @@ for _n in (
     "core.api",
     "core.api.ota_handler",
     "core.api.vision_handler",
+    "core.api.robot_apps",
     "core.portal_bridge",
     "core.utils",
 ):

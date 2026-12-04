@@ -23,6 +23,8 @@ Each returns `{"ok", "say"}` to the model. Bad input (0 or 500 minutes, a word i
 
 Every change takes an `flock` on `focus-timer.json.lock`, re-reads the file, applies the change and replaces the file atomically (temp file, fsync, rename). A tap on the phone and "stop the timer" at the same moment are applied one after the other; neither is lost, and a reader never sees half a file. The lock wait is bounded (5 s). A corrupt or hand-edited file reads as "no timer", never as a crash.
 
+- The xiaozhi container (root) is a third writer, for the robot's own Settings > Focus timer page (`POST /xiaozhi/apps/focus-timer`, `custom-providers/xiaozhi-patches/robot_apps.py`). It mounts this package read-only and uses `FocusTimer(path, adopt_dir_owner=True)`: as root it `fchown`s the lock and the temp file to the state directory's owner (mode 600) before the replace, so uid 1000 can still lock and replace the file; a refused chown fails the write instead of leaving a root-owned file. See `docs/nous-girl-firmware.md` section 11.
+
 The timer is wall-clock (`ends_at` is an epoch), so it survives a restart of the dashboard, xiaozhi or Hermes. A timer that ends while nothing is looking is finished the first time anyone reads it.
 
 ## When it ends

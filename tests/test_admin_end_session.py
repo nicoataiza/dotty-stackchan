@@ -61,7 +61,7 @@ def _abort_module():
 class _StubbedModules:
     names = (
         "config", "config.logger", "core", "core.api", "core.api.ota_handler",
-        "core.api.vision_handler", "core.portal_bridge", "core.utils",
+        "core.api.vision_handler", "core.api.robot_apps", "core.portal_bridge", "core.utils",
         "core.utils.device_command", "core.handle", "core.handle.abortHandle",
     )
 
@@ -75,7 +75,7 @@ class _StubbedModules:
         logger_mod = MagicMock()
         logger_mod.setup_logging = lambda: MagicMock()
         for n in ("config", "core", "core.api", "core.api.ota_handler",
-                  "core.api.vision_handler", "core.handle"):
+                  "core.api.vision_handler", "core.api.robot_apps", "core.handle"):
             sys.modules[n] = MagicMock()
         sys.modules["config.logger"] = logger_mod
         sys.modules["core.portal_bridge"] = portal

@@ -35,6 +35,7 @@ BOOL_WORDS = {"true", "false", "1", "0", "yes", "no", "on", "off"}
 # Secrets handed to the xiaozhi container (and nothing else from the Hermes profile .env).
 VOICE_ENV_KEYS = ("API_SERVER_KEY", "DEEPSEEK_API_KEY")
 ENV_VALUE_RE = re.compile(r"[A-Za-z0-9_.~+/=:@-]+")
+APPS_SECRET_KEY = "DOTTY_APPS_SECRET"   # server secret behind the robot's per-device focus-timer write keys; optional
 HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 
 
@@ -65,6 +66,10 @@ def validate(values: dict[str, str]) -> None:
     token = values.get("DOTTY_ADMIN_TOKEN", "")
     if len(token) < MIN_TOKEN_LEN or re.search(r"\s", token):
         raise ConfigError(f"DOTTY_ADMIN_TOKEN must be >= {MIN_TOKEN_LEN} chars with no whitespace")
+    apps_secret = values.get(APPS_SECRET_KEY, "")
+    if apps_secret and not (len(apps_secret) >= MIN_TOKEN_LEN + 8 and ENV_VALUE_RE.fullmatch(apps_secret)):
+        raise ConfigError(f"{APPS_SECRET_KEY} must be >= {MIN_TOKEN_LEN + 8} chars of A-Za-z0-9_.~+/=:@- "
+                          "(leave it empty to turn the robot's timer menu off)")
     if not values.get("API_SERVER_KEY"):
         raise ConfigError("API_SERVER_KEY missing (expected in the Hermes stackchan profile .env)")
     if "<" in values.get("MODELS_DIR", ""):
@@ -162,14 +167,21 @@ def detect_ip() -> str:
 
 
 def init_env(env_path: Path, example_path: Path, detect=detect_ip) -> bool:
-    """Create .env from the example with a fresh token and detected IP. Never overwrites."""
+    """Create .env from the example with a fresh token, a fresh apps secret and the detected IP. Never overwrites a
+    value; an existing .env that predates the apps secret gets one appended (mode kept 600). True when created."""
     if env_path.exists():
         os.chmod(env_path, 0o600)
+        text = env_path.read_text(encoding="utf-8")
+        if not parse_env_file(env_path).get(APPS_SECRET_KEY):
+            kept = [ln for ln in text.splitlines() if ln.strip() != f"{APPS_SECRET_KEY}="]
+            write_private(env_path, "\n".join([*kept, f"{APPS_SECRET_KEY}={secrets.token_urlsafe(32)}"]) + "\n")
         return False
     lines = []
     for line in example_path.read_text(encoding="utf-8").splitlines():
         if line.startswith("DOTTY_ADMIN_TOKEN="):
             line = "DOTTY_ADMIN_TOKEN=" + secrets.token_urlsafe(32)
+        elif line.startswith(f"{APPS_SECRET_KEY}="):
+            line = f"{APPS_SECRET_KEY}=" + secrets.token_urlsafe(32)
         elif line.startswith("PI_IP="):
             line = "PI_IP=" + detect()
         elif line.startswith("MODELS_DIR="):

@@ -2,12 +2,13 @@
 # AI-drafted (Claude Sonnet 5.5); human review pending.
 # Prepare a copy of the nous-girl-stackchan v3.6.7-dj7 firmware tree and build it. Never flashes anything.
 #
-# usage: IDF_PATH=<esp-idf v6.1 checkout> build.sh <nous-girl-stackchan checkout> <work dir> [--prepare-only] [--no-patch] [--no-timer-patch]
+# usage: IDF_PATH=<esp-idf v6.1 checkout> build.sh <nous-girl-stackchan checkout> <work dir> [--prepare-only] [--no-patch] [--no-timer-patch] [--no-menu-patch]
 #
 #   <work dir>/fw   is created as a COPY of <checkout>/firmware-src/v3.6.7-dj7 (the checkout is only read).
 #   The personal-use tribute art is overlaid if, and only if, the checkout has faces/tribute/nous-girl/.
-#   jenny-wake-word.patch, then focus-timer-overlay.patch (both next to this script) are applied unless --no-patch is
-#   given; --no-timer-patch applies only the wake-word patch (the build that was flashed before the focus timer).
+#   jenny-wake-word.patch, then focus-timer-overlay.patch, then focus-timer-menu.patch (all next to this script) are applied
+#   unless --no-patch is given; --no-timer-patch applies only the wake-word patch (the build before the focus timer);
+#   --no-menu-patch stops after the overlay (the focus timer without the Settings > Focus timer page, i.e. jenny-timer-run2).
 #   --prepare-only stops before the build, so you can diff the tree.
 set -euo pipefail
 
@@ -15,12 +16,13 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${IDF_PATH:?set IDF_PATH to your ESP-IDF v6.1 checkout (the one install.sh esp32s3 was run in)}"
 [[ $# -ge 2 ]] || { sed -n '2,11p' "${BASH_SOURCE[0]}" >&2; exit 2; }
 checkout="$(cd "$1" && pwd)"; work="$2"; shift 2
-prepare_only=0; patch_it=1; timer_patch=1
+prepare_only=0; patch_it=1; timer_patch=1; menu_patch=1
 for a in "$@"; do
   case "$a" in
     --prepare-only) prepare_only=1 ;;
     --no-patch) patch_it=0 ;;
     --no-timer-patch) timer_patch=0 ;;
+    --no-menu-patch) menu_patch=0 ;;
     *) echo "unknown option $a" >&2; exit 2 ;;
   esac
 done
@@ -43,6 +45,9 @@ if [[ $patch_it -eq 1 ]]; then
   (cd "$fw" && patch -p1 < "$here/jenny-wake-word.patch")
   if [[ $timer_patch -eq 1 ]]; then
     (cd "$fw" && patch -p1 < "$here/focus-timer-overlay.patch")
+    if [[ $menu_patch -eq 1 ]]; then
+      (cd "$fw" && patch -p1 < "$here/focus-timer-menu.patch")
+    fi
   fi
 fi
 [[ $prepare_only -eq 0 ]] || { echo "prepared $fw"; exit 0; }

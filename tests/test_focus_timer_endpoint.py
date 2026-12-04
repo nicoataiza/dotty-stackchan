@@ -29,6 +29,10 @@ _dc = ilu.module_from_spec(_dc_spec)
 _dc_spec.loader.exec_module(_dc)
 sys.modules["core.utils"].device_command = _dc
 sys.modules["core.utils.device_command"] = _dc
+_ra_spec = ilu.spec_from_file_location("core.api.robot_apps", ROOT / "custom-providers" / "xiaozhi-patches" / "robot_apps.py")
+ra = ilu.module_from_spec(_ra_spec)
+_ra_spec.loader.exec_module(ra)
+sys.modules["core.api.robot_apps"] = ra   # the real one: http_server imports its names at load
 _spec = ilu.spec_from_file_location("http_server_focus_under_test", SERVER_PY)
 hs = ilu.module_from_spec(_spec)
 _spec.loader.exec_module(hs)
@@ -368,10 +372,11 @@ def test_works_in_a_read_only_directory(env, state, timer):
 
 
 def test_source_has_no_write_path():
-    """The handler and its helpers contain no write, lock, replace or chown calls."""
+    """The GET handler and its helpers contain no write, lock, replace or chown calls. (The robot's POST is a separate
+    method that goes only through robot_apps.FocusWriter; tests/test_robot_apps_write.py covers it.)"""
     src = SERVER_PY.read_text()
     block = src[src.index("# DOTTY-PATCH: GET /xiaozhi/apps/focus-timer"):src.index("# States whose admin transition")]
-    block += src[src.index("async def _dotty_focus_timer"):src.index("# END DOTTY-PATCH", src.index("async def _dotty_focus_timer"))]
+    block += src[src.index("async def _dotty_focus_timer(self"):src.index("async def _dotty_focus_timer_write")]
     code = "\n".join(ln for ln in block.splitlines() if not ln.lstrip().startswith("#"))
     for needle in ("open(path, \"w", "write", "flock", "os.replace", "chown", "mkstemp", "unlink", "FocusTimer"):
         assert needle not in code, needle

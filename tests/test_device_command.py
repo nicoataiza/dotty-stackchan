@@ -222,7 +222,7 @@ class TestHttpServerWiring(unittest.TestCase):
     def setUpClass(cls):
         stubbed = (
             "config", "config.logger", "core", "core.api",
-            "core.api.ota_handler", "core.api.vision_handler",
+            "core.api.ota_handler", "core.api.vision_handler", "core.api.robot_apps",
             "core.portal_bridge", "core.utils", "core.utils.device_command",
         )
         missing = object()
@@ -235,7 +235,7 @@ class TestHttpServerWiring(unittest.TestCase):
         logger_mod = MagicMock()
         logger_mod.setup_logging = lambda: MagicMock()
         for n in ("config", "core", "core.api", "core.api.ota_handler",
-                  "core.api.vision_handler"):
+                  "core.api.vision_handler", "core.api.robot_apps"):
             sys.modules[n] = MagicMock()
         sys.modules["config.logger"] = logger_mod
         sys.modules["core.portal_bridge"] = portal

@@ -537,6 +537,58 @@ async def _xiaozhi_connected_devices() -> list[str] | None:
     return result
 
 
+_presence_cache: tuple[float, list[dict] | None] | None = None
+IDLE_ONLINE_WINDOW_S = 60   # an idle robot polls the voice server about every 5 s; silent this long = offline
+
+
+def _seen_s(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+async def _xiaozhi_presence() -> list[dict] | None:
+    """Per-device presence from the admin devices route: ``{"device_id", "last_seen_s", "ws"}``. ``last_seen_s`` is
+    seconds since the idle robot's last poll (None if never). None when xiaozhi is unreachable or predates the field.
+    Cached for _PROBE_TTL like the connection list."""
+    global _presence_cache
+    if not XIAOZHI_HOST:
+        return None
+    now = time.monotonic()
+    if _presence_cache and now - _presence_cache[0] < _PROBE_TTL:
+        return _presence_cache[1]
+    url = f"http://{XIAOZHI_HOST}:{XIAOZHI_OTA_PORT}/xiaozhi/admin/devices"
+    import urllib.request
+
+    def _fetch() -> list[dict] | None:
+        try:
+            req = urllib.request.Request(url, headers=_xiaozhi_admin_headers())
+            with urllib.request.urlopen(req, timeout=2) as r:
+                rows = json.loads(r.read()).get("presence") if r.status == 200 else None
+        except Exception:
+            return None
+        if not isinstance(rows, list):
+            return None
+        return [{"device_id": str(x.get("device_id", "")), "ws": x.get("ws") is True, "last_seen_s": _seen_s(x.get("last_seen_s"))}
+                for x in rows if isinstance(x, dict)]
+
+    result = await asyncio.to_thread(_fetch)
+    _presence_cache = (time.monotonic(), result)
+    return result
+
+
+def robot_presence(ws: list[str] | None, presence: list[dict] | None) -> dict[str, Any]:
+    """The robot's state for the dashboard: ``talking`` (a live WebSocket, so the controls work), ``idle`` (no
+    WebSocket but it polled within IDLE_ONLINE_WINDOW_S; ``last_seen_s`` says how long ago), ``offline`` (neither),
+    or ``unknown`` (the voice server cannot be asked)."""
+    if ws is None and presence is None:
+        return {"state": "unknown", "last_seen_s": None}
+    if ws or any(p["ws"] for p in presence or []):
+        return {"state": "talking", "last_seen_s": None}
+    ages = [p["last_seen_s"] for p in presence or [] if p["last_seen_s"] is not None]
+    if ages and min(ages) < IDLE_ONLINE_WINDOW_S:
+        return {"state": "idle", "last_seen_s": min(ages)}
+    return {"state": "offline", "last_seen_s": None}
+
+
 async def _xiaozhi_device_count() -> int | None:
     """Count active StackChan WS connections via the admin endpoint.
     Returns None if xiaozhi is unreachable."""
@@ -1725,6 +1777,10 @@ async def status_strip(request: Request, placement: str = "header") -> Any:
             sc_status = "ok" if connected else "unknown"
             sc_tip = (f"Dotty: connected ({len(connected)} device)" if connected
                       else "Dotty: not connected")
+            if not connected:
+                idle = robot_presence(connected, await _xiaozhi_presence())
+                if idle["state"] == "idle":   # no conversation open, but she is up and polling
+                    sc_status, sc_tip = "ok", f"Dotty: idle, online (seen {idle['last_seen_s']}s ago)"
 
         # Perception bus liveness — kept as a warn-only signal because a
         # stale bus genuinely indicates a hung firmware perception path

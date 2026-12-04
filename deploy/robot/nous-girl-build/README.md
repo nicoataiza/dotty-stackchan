@@ -7,11 +7,13 @@ anything. The runbook, toolchain record and image checksums are in [`docs/nous-g
 
 | File | What it is |
 |---|---|
-| `build.sh` | copies the dj7 tree to a work directory, overlays the tribute art if the checkout has it, applies the wake-word patch, then the focus-timer patch, builds with ESP-IDF |
+| `build.sh` | copies the dj7 tree to a work directory, overlays the tribute art if the checkout has it, applies the wake-word patch, then the focus-timer overlay patch, then the focus-timer menu patch, builds with ESP-IDF |
 | `collect.sh` | copies the five images of a finished build into a new directory and writes the `SHA256SUMS` that `flash_firmware.py` requires |
 | `jenny-wake-word.patch` | the wake-word change: "Hey Jenny" instead of "Hey Nous-Girl" (see below) |
 | `focus-timer-overlay.patch` | the focus timer on her screen: countdown badge, local alert at zero, Pi polling (see below) |
+| `focus-timer-menu.patch` | Settings > Focus timer: presets 5, 15, 25, 50 min and Stop, sent to the Pi with a per-device key (see below) |
 | `host-tests/test_hg_timer.cc` | host-side (g++) test of the overlay's pure logic; run by `tests/test_focus_timer_firmware_patch.py` |
+| `host-tests/test_hg_timer_menu.cc` | host-side test of the menu's pure logic (request, reply classes, page text, queue); run by `tests/test_focus_timer_menu_patch.py` |
 
 ## What is not in this repository
 
@@ -33,7 +35,7 @@ outside git (`~/stackchan-fw-build/` is the convention here). The nous-girl chec
    IDF_PATH=~/esp/esp-idf-v6.1 deploy/robot/nous-girl-build/build.sh <NOUS_GIRL_CHECKOUT> ~/stackchan-fw-build/src-jenny
    ```
    The tree is built in `~/stackchan-fw-build/src-jenny/fw`. `build.sh` refuses to reuse an existing directory, so a build always starts from a clean copy.
-   `--prepare-only` stops after the copy, overlay and patch so you can inspect the tree; `--no-patch` builds stock dj7 ("Hey Nous-Girl"); `--no-timer-patch` applies only the wake-word patch (the previous Jenny build).
+   `--prepare-only` stops after the copy, overlay and patch so you can inspect the tree; `--no-patch` builds stock dj7 ("Hey Nous-Girl"); `--no-timer-patch` applies only the wake-word patch (the previous Jenny build); `--no-menu-patch` stops after the overlay (`jenny-timer-run2`).
 4. **Collect** the five images and their checksums:
    ```sh
    deploy/robot/nous-girl-build/collect.sh ~/stackchan-fw-build/src-jenny ~/stackchan-fw-build/out/jenny-run1
@@ -64,5 +66,16 @@ To check the spelling before a build: `pip install g2p_en pandas numpy`, then `p
 **History: `jenny-timer-run1` crash-looped on the robot** (use-after-free in the ml307 `HttpClient` the first version polled with: its receive task outlived the client); it was rolled back to `jenny-run1`. This patch is the fixed version, built as `jenny-timer-run2` (plain socket, 30 s boot settle). Root cause and evidence: `docs/nous-girl-firmware.md` section 10. Not yet verified on the robot.
 
 No sound, picture or model is added, so the assets image does not change and `flash_firmware.py --update` writes the app only. Design, limits and the owner's check list: `docs/nous-girl-firmware.md` section 10. Run the host test alone: extract the header (`tests/test_focus_timer_firmware_patch.py` does it from the patch) and `g++ -std=c++17 -fsanitize=address,undefined -I <dir> host-tests/test_hg_timer.cc`.
+
+## The focus-timer menu patch
+
+`focus-timer-menu.patch` (applied third, `patch -p1` from the tree root; it builds on the files the overlay patch creates) adds a **Focus timer** page to her Settings and the key plumbing it needs:
+
+* `hg_timer_menu_logic.h` (new, pure C++, host-tested): the POST request builder (refuses to build one without a 64-hex key, a device id and a valid body), the reply splitter and status classes (ok, not authorised, too fast, refused, Pi error, unreachable...), the one-line texts for the 2" screen, and `ActionSlot`, the one-place queue between the tap and the overlay task (a newer press replaces an older one; a press made mid-conversation waits up to 8 s for her to be idle).
+* `hg_timer_overlay.cc/.h`: the overlay task's socket code is now `Exchange()` (the same proven plain-socket code the poll used, shared), the poll and a new `Send()` sit on top of it. `Request()` only stores a command and wakes the task (safe from the LVGL tap, never touches the network); the task sends it while she is idle and updates the badge from the reply. The key is read from NVS `hg/apps_tok` at send time and wiped from the buffer after the request is built; it is never logged. Stack 6144 to 7168 bytes.
+* `hg_settings.cc`: the tile, the page (presets, Stop, a status line and a result line that follow the overlay once a second through an LVGL timer that dies with the page) and the voice tool's page list.
+* `ota.cc`: stores `apps.token` from the OTA reply into NVS `hg/apps_tok` when it is exactly 64 hex digits and differs from what is stored; an OTA reply without it leaves the stored key alone.
+
+Security design, the exposure of plain-HTTP key delivery and the owner's steps: `docs/nous-girl-firmware.md` section 11.
 
 To regenerate the patch after editing a built tree: `git diff --no-index` the pristine tree against it, once per file (new files against `/dev/null`), and rewrite the paths to `a/main/...` and `b/main/...`.
