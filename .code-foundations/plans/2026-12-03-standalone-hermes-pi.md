@@ -312,13 +312,13 @@ Research: `~/projects/stackchan/.code-foundations/research/2026-12-03-standalone
 **Model:** sonnet
 **Gate:** Full
 **Security-sensitive:** yes -- writes firmware to the owner's device
-**Depends on:** Phase 8 | **Unlocks:** none
+**Depends on:** Phase 7 (build, DW-9.1–9.3); Phase 8 + owner go (flash, DW-9.4) | **Unlocks:** none
 **File scope:** `deploy/robot/**`, `docs/nous-girl-firmware.md`, `tests/test_robot_firmware*.py`
 
 **Goal:** Give StackChan Nous-Girl's face (and her firmware's face tracking / lip sync) by building nous-girl-stackchan's firmware locally with the tribute face, pointing it at the Pi, and preparing a verified flash + restore runbook. The flash itself is an owner step, done only when the owner says go (owner decision #21).
 
 **Scope:**
-- IN: reproducible local build of nous-girl `firmware-src/v3.6.7-dj7` with the Nous-Girl tribute face (ESP-IDF in Docker; art stays outside git); OTA URL preset to the Pi; checksums; compatibility check of its device protocol and tool list against the Pi's xiaozhi server and the Phase 4 robot tools (port gaps); a flash script with the same guards as `set_ota_url.py` (fresh full backup, sha-checked, chip/encryption checks) and a one-command restore to the 2026-12-04 stock backup; docs.
+- IN: reproducible local build of nous-girl `firmware-src/v3.6.7-dj7` with the Nous-Girl tribute face (ESP-IDF v6.1 installed in the owner's home dir — the workstation has no Docker; art stays outside git); OTA URL preset to the Pi; checksums; compatibility check of its device protocol and tool list against the Pi's xiaozhi server and the Phase 4 robot tools (port gaps); a flash script with the same guards as `set_ota_url.py` (fresh full backup, sha-checked, chip/encryption checks) and a one-command restore to the 2026-12-04 stock backup; docs.
 - OUT: flashing without the owner's explicit go in that session; publishing builds; committing the tribute art.
 
 **Rollback:** `esptool write-flash 0x0 ~/stackchan-robot-backup/20261204-011757/full-flash.bin` restores stock V1.6.2 byte-exact (ROM download mode, flash encryption off).
@@ -432,6 +432,7 @@ _Filled by /code-foundations:build — one row per decision an agent made or que
 | 38 | 7 | Phase 6 review notes: (1) dashboard memory edits should run Hermes's `scan_for_threats(strict)` rules so saved entries aren't silently [BLOCKED]; (2) Compress releases the lock while Hermes works — a fact written then can be lost on revert; (3) `/docs`/`/openapi.json` unauthenticated on the Pi profile — disable them | Phase 6 review | decided (fixed in Phase 7) |
 | 39 | 7 | Calendar hostile-feed residual, accepted by the owner after a 4th review (agreed: one more fix round, then commit with the limit documented): roughly 100 or more never-matching or INTERVAL=0 repeating events can starve normal repeating events (one-offs always survive; time, memory and processes stay bounded); an unterminated VEVENT fails the whole feed. Follow-up: reject INTERVAL<1, cap total failed-alarm time, recover partial feeds | Phase 7 review-4 + owner | decided (documented limit; follow-up open) |
 | 40 | 7 | Indicator: LED "restore" = off (stock has no LED getter); `tool_describe`/`tool_search` quiet; "Let me check." filler for web_/calendar_ tools, never counted as the reply; optional tools gated by `.env` in apply_overlay; ICS parsed in a killable child process with per-event cost estimates; private-address fetches refused unless STACKCHAN_CALENDAR_ALLOW_PRIVATE=1 | Phase 7 build | assumed |
+| 41 | 9 | Split Phase 9: the local build, compatibility report and flash tooling (DW-9.1–9.3) run now; the flash (DW-9.4) still waits for Phase 8 and the owner's explicit go. First install of nous-girl firmware is a full flash (different partition layout `16m_hg36`), which wipes Wi-Fi/NVS; its own Settings > Server sets the Pi URL afterwards | orchestrator (owner: "continue") | decided |
 ---
 ## Execution Log
 _To be filled during /code-foundations:build_
