@@ -537,7 +537,11 @@ def test_DW_7_1_empty_or_placeholder_search_key_does_not_turn_web_on(fake_home, 
 def test_DW_7_1_web_results_are_kept_voice_sized_and_nothing_goes_out_keyless():
     web = yaml.safe_load(OVERLAY.read_text())["web"]
     assert web == {"extract_char_limit": 4000, "keyless_fallback": False, "keyless_rescue": False}
-    assert "limit 3" in (SRC / "soul" / "web.md").read_text()
+    soul = (SRC / "soul" / "web.md").read_text()
+    assert "limit 3" in soul
+    # Speed: answer from snippets; extract only when the snippets cannot answer.
+    assert "Do not call web_extract for these" in soul
+    assert "only one page" in soul
 
 
 def _web_cfg(prof):
