@@ -1,0 +1,45 @@
+diff --git a/main/audio/wake_words/custom_wake_word.cc b/main/audio/wake_words/custom_wake_word.cc
+--- a/main/audio/wake_words/custom_wake_word.cc
++++ b/main/audio/wake_words/custom_wake_word.cc
+@@ -102,7 +102,8 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list)
+ 
+     // headphone-girl v3: our English phrases (NVS "hg"), spelled the way
+     // MultiNet7's built-in English G2P (flite) says them.
+-    //   ww_nous  "Hey Nous-Girl" -> "hey noose girl" (+ near-homophone "hey news girl")
++    //   ww_nous  "Hey Jenny" -> "hey jenny" (+ the long-e sound-alike "hey jeannie").
++    //            (Key kept from "Hey Nous-Girl" so saved settings keep working.)
+     //   ww_yub   "Hey YuB"       -> "hey yub" (rhymes with tub). Default OFF: short
+     //            two-syllable phrase, more false wakes until tested on hardware.
+     //   ww_sens  0 low = 0.30, 1 normal = 0.20 (upstream default), 2 high = 0.12
+@@ -113,8 +114,8 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list)
+         language_ = "en";
+         commands_.clear();
+         if (hs.GetInt("ww_nous", 1) != 0) {
+-            commands_.push_back({"hey noose girl", "Hey Nous-Girl", "wake"});
+-            commands_.push_back({"hey news girl", "Hey Nous-Girl", "wake"});
++            commands_.push_back({"hey jenny", "Hey Jenny", "wake"});
++            commands_.push_back({"hey jeannie", "Hey Jenny", "wake"});
+         }
+         if (hs.GetInt("ww_yub", 0) != 0) {
+             commands_.push_back({"hey yub", "Hey YuB", "wake"});
+diff --git a/main/boards/m5stack/core-s3/hg_settings.cc b/main/boards/m5stack/core-s3/hg_settings.cc
+--- a/main/boards/m5stack/core-s3/hg_settings.cc
++++ b/main/boards/m5stack/core-s3/hg_settings.cc
+@@ -459,7 +459,7 @@ void PageWake() {
+     Settings s("hg", false);
+     bool all = s.GetInt("ww_on", 1) != 0;
+     SwitchRow("Wake words on", all, [](bool on) { Settings w("hg", true); w.SetInt("ww_on", on); });
+-    SwitchRow("\"Hey Nous-Girl\"", s.GetInt("ww_nous", 1) != 0,
++    SwitchRow("\"Hey Jenny\"", s.GetInt("ww_nous", 1) != 0,
+               [](bool on) { Settings w("hg", true); w.SetInt("ww_nous", on); });
+     SwitchRow("\"Hey Jarvis\"", s.GetInt("ww_jarvis", 1) != 0,
+               [](bool on) { Settings w("hg", true); w.SetInt("ww_jarvis", on); });
+@@ -473,7 +473,7 @@ void PageWake() {
+             hg_barge::SetEnabled(on);
+             ESP_LOGI(TAG, "settings: interrupt with wake word -> %s", on ? "on" : "off");
+         });
+-        Label("On: say \"Hey Nous-Girl\" while she talks to stop her and listen. "
++        Label("On: say \"Hey Jenny\" while she talks to stop her and listen. "
+               "No echo cancel: her own voice can cause a false stop or a missed one.", true);
+     } else {
+         // v3.6.6: hidden; it did not work and is a crash risk while she talks.

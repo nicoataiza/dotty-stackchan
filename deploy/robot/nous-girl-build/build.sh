@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# AI-drafted (Claude Sonnet 5.5); human review pending.
+# Prepare a copy of the nous-girl-stackchan v3.6.7-dj7 firmware tree and build it. Never flashes anything.
+#
+# usage: IDF_PATH=<esp-idf v6.1 checkout> build.sh <nous-girl-stackchan checkout> <work dir> [--prepare-only] [--no-patch]
+#
+#   <work dir>/fw   is created as a COPY of <checkout>/firmware-src/v3.6.7-dj7 (the checkout is only read).
+#   The personal-use tribute art is overlaid if, and only if, the checkout has faces/tribute/nous-girl/.
+#   jenny-wake-word.patch (next to this script) is applied unless --no-patch is given.
+#   --prepare-only stops before the build, so you can diff the tree.
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+: "${IDF_PATH:?set IDF_PATH to your ESP-IDF v6.1 checkout (the one install.sh esp32s3 was run in)}"
+[[ $# -ge 2 ]] || { sed -n '2,10p' "${BASH_SOURCE[0]}" >&2; exit 2; }
+checkout="$(cd "$1" && pwd)"; work="$2"; shift 2
+prepare_only=0; patch_it=1
+for a in "$@"; do
+  case "$a" in
+    --prepare-only) prepare_only=1 ;;
+    --no-patch) patch_it=0 ;;
+    *) echo "unknown option $a" >&2; exit 2 ;;
+  esac
+done
+
+src="$checkout/firmware-src/v3.6.7-dj7"
+[[ -d "$src" ]] || { echo "$src not found: is $checkout a nous-girl-stackchan checkout?" >&2; exit 1; }
+fw="$work/fw"
+[[ ! -e "$fw" ]] || { echo "$fw already exists; remove it or pick a new work dir (the build must start from a clean copy)" >&2; exit 1; }
+mkdir -p "$work"
+cp -a "$src" "$fw"
+
+art="$checkout/faces/tribute/nous-girl"
+if [[ -d "$art" ]]; then
+  cp "$art"/gifs/* "$fw/fairy-assets/"
+  cp "$art/hg_mouth_frames.h" "$fw/main/boards/m5stack/core-s3/"
+  echo "overlaid the tribute art from the checkout (personal use only; do not publish the result)"
+fi
+
+if [[ $patch_it -eq 1 ]]; then
+  (cd "$fw" && patch -p1 < "$here/jenny-wake-word.patch")
+fi
+[[ $prepare_only -eq 0 ]] || { echo "prepared $fw"; exit 0; }
+
+# keep the checked-in lock files honest: they must not change during the build
+( cd "$fw" && sha256sum sdkconfig dependencies.lock ) > "$work/inputs-before.sha256"
+
+# shellcheck disable=SC1091
+. "$IDF_PATH/export.sh" >/dev/null
+cd "$fw"
+idf.py --version
+idf.py -B build -DIDF_TARGET=esp32s3 '-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.cores3-k151' -DBOARD_NAME=m5stack-core-s3 build
+
+( sha256sum sdkconfig dependencies.lock | diff - "$work/inputs-before.sha256" ) \
+  || echo "WARNING: sdkconfig or dependencies.lock changed during the build" >&2

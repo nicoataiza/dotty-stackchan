@@ -5,6 +5,7 @@ import struct
 import subprocess
 import sys
 import types
+import zlib
 from pathlib import Path
 
 import pytest
@@ -567,3 +568,209 @@ def test_undo_hint_names_stock_only_for_a_stock_device_and_points_at_the_origina
     _, nous_out = run(["--write", "--images", str(make_build(tmp_path / "again")), "--backup-now"],
                       FakeFlash(table=NOUS_TABLE), tmp_path / "again")
     assert "stock firmware back" not in nous_out and "before this run" in nous_out and "20261204-011757" in nous_out
+
+
+# ---- --update: app-only, no erase -------------------------------------------------------------------
+
+def ota_entry(seq, state=2, good_crc=True):
+    crc = zlib.crc32(struct.pack("<I", seq), 0xFFFFFFFF) if good_crc else 0x12345678
+    return struct.pack("<I20sII", seq, b"\xff" * 20, state, crc).ljust(ff.OTA_SECTOR, b"\xff")
+
+
+def nous_flash(otadata=None, assets_match=False, **kw):
+    """A robot that already runs 16m_hg36 (the app and assets of an earlier build, Wi-Fi in NVS)."""
+    flash = FakeFlash(table=NOUS_TABLE, **kw)
+    flash.mem[0x20000:0x20100] = b"OLDAPP" * 40 + b"\0" * 16
+    if otadata is not None:
+        flash.mem[0xD000:0xD000 + 0x2000] = otadata
+    if assets_match:
+        flash.mem[0xB00000:0xB00000 + 0x2000] = bytes([3]) * 0x2000
+    return flash
+
+
+UPDATE = ["--update", "--backup-now"]
+
+
+def test_update_writes_only_the_app_and_keeps_settings(tmp_path):
+    build, flash = make_build(tmp_path), nous_flash(assets_match=True)
+    before = bytes(flash.mem)
+    rc, out = run(UPDATE + ["--images", str(build)], flash, tmp_path)
+    assert rc == 0
+    assert flash.erases == 0 and flash.resets == 1
+    assert flash.writes == [(0x20000, 0x3000)]  # assets identical on the device: not rewritten
+    assert bytes(flash.mem[0x20000:0x23000]) == (build / "xiaozhi.bin").read_bytes()
+    assert bytes(flash.mem[:0x20000]) == before[:0x20000]  # bootloader, table, NVS, otadata, phy_init untouched
+    assert bytes(flash.mem[0x9000:0x9010]) == b"WIFI-CREDENTIALS"
+    assert bytes(flash.mem[0x23000:]) == before[0x23000:]
+    assert "wrote and verified app at 0x20000" in out and "settings kept" in out
+    backup_dir = next((tmp_path / "bk").iterdir())
+    assert (backup_dir / "full-flash.bin").read_bytes() == before
+    assert f"--restore {backup_dir}" in out
+    assert "nothing is written until" not in out  # the footer belongs to --plan only
+
+
+def test_update_writes_changed_assets_too(tmp_path):
+    build, flash = make_build(tmp_path), nous_flash()
+    rc, _ = run(UPDATE + ["--images", str(build)], flash, tmp_path)
+    assert rc == 0
+    assert flash.writes == [(0x20000, 0x3000), (0xB00000, 0x2000)]
+    assert bytes(flash.mem[0xB00000:0xB02000]) == bytes([3]) * 0x2000
+    assert flash.erases == 0
+
+
+def test_update_with_confirmed_backup(tmp_path):
+    flash = nous_flash()
+    backup = make_confirmed_backup(flash, tmp_path)
+    rc, out = run(["--update", "--confirm-backup", str(backup), "--images", str(make_build(tmp_path))], flash, tmp_path)
+    assert rc == 0 and "confirmed backup" in out and not (tmp_path / "bk").exists()
+
+
+def test_update_needs_a_backup_option(tmp_path, capsys):
+    flash = nous_flash()
+    assert run(["--update", "--images", str(make_build(tmp_path))], flash, tmp_path)[0] == 2
+    assert "exactly one of --backup-now or --confirm-backup" in refused(capsys)
+    assert flash.writes == []
+
+
+def test_update_needs_images(tmp_path, capsys):
+    assert run(UPDATE, nous_flash(), tmp_path)[0] == 2
+    assert "--images" in refused(capsys)
+
+
+@pytest.mark.parametrize("table,message", [(STOCK_TABLE, "16m_hg36"), (ODD_TABLE, "neither the stock")])
+def test_update_refuses_any_layout_but_16m_hg36(tmp_path, capsys, table, message):
+    flash = FakeFlash(table=table)
+    assert run(UPDATE + ["--images", str(make_build(tmp_path))], flash, tmp_path)[0] == 2
+    assert message in refused(capsys)
+    assert flash.writes == [] and flash.erases == 0 and not (tmp_path / "bk").exists()
+
+
+@pytest.mark.parametrize("otadata,message", [
+    (ota_entry(2) + b"\xff" * 0x1000, "boot slot is ota_1"),  # seq 2 -> ota_1
+    (ota_entry(1) + ota_entry(2), "boot slot is ota_1"),  # newest entry wins
+    (ota_entry(1, good_crc=False) + b"\xff" * 0x1000, "neither blank nor a valid entry"),
+    (b"\x00" * 0x1000 + b"\xff" * 0x1000, "neither blank nor a valid entry"),
+    (ota_entry(3) + ota_entry(3), "ambiguous"),
+    (ota_entry(0) + b"\xff" * 0x1000, "ambiguous"),
+    (ota_entry(1, state=1) + b"\xff" * 0x1000, "not valid"),  # pending verify
+    (ota_entry(1, state=3) + b"\xff" * 0x1000, "not valid"),  # invalid
+])
+def test_update_refuses_unless_otadata_clearly_says_ota_0(tmp_path, capsys, otadata, message):
+    flash = nous_flash(otadata)
+    assert run(UPDATE + ["--images", str(make_build(tmp_path))], flash, tmp_path)[0] == 2
+    assert message in refused(capsys)
+    assert flash.writes == [] and flash.erases == 0 and not (tmp_path / "bk").exists()
+
+
+@pytest.mark.parametrize("otadata", [
+    b"\xff" * 0x2000,  # fresh flash: blank otadata boots ota_0
+    ota_entry(1) + b"\xff" * 0x1000,
+    b"\xff" * 0x1000 + ota_entry(1),  # only the second sector is valid
+    ota_entry(3) + ota_entry(2),  # seq 3 -> ota_0
+    ota_entry(1, state=0xFFFFFFFF) + b"\xff" * 0x1000,
+])
+def test_boot_slot_ota_0_cases(otadata):
+    assert ff.boot_slot(otadata) == "ota_0"
+
+
+def test_boot_slot_refuses_wrong_size():
+    with pytest.raises(ff.Refusal, match="expected 8192"):
+        ff.boot_slot(b"\xff" * 100)
+
+
+def test_update_refuses_bad_images_before_touching_the_device(tmp_path, capsys):
+    flash = nous_flash()
+    assert run(UPDATE + ["--images", str(make_build(tmp_path, corrupt="xiaozhi.bin"))], flash, tmp_path)[0] == 2
+    assert "does not match its SHA256SUMS" in refused(capsys)
+    assert flash.writes == [] and not (tmp_path / "bk").exists()
+
+
+def test_update_honours_the_pinned_sums_sha(tmp_path, capsys):
+    flash = nous_flash()
+    assert run(UPDATE + ["--images", str(make_build(tmp_path)), "--expect-sums-sha256", "0" * 64], flash, tmp_path)[0] == 2
+    assert "pinned" in refused(capsys)
+    assert flash.writes == []
+
+
+def test_update_readback_mismatch_names_the_restore_command(tmp_path, capsys):
+    flash = nous_flash(corrupt_write_at=0x20000)
+    assert run(UPDATE + ["--images", str(make_build(tmp_path))], flash, tmp_path)[0] == 2
+    err = refused(capsys)
+    backup_dir = next((tmp_path / "bk").iterdir())
+    assert "read-back of app does not match" in err and f"--restore {backup_dir}" in err and "Restore NOW" in err
+    assert flash.resets == 0 and flash.erases == 0
+
+
+def test_update_write_error_names_the_restore_command(tmp_path, capsys):
+    flash = nous_flash()
+    flash.raise_on_write[0x20000] = subprocess.TimeoutExpired("esptool", 1)
+    assert run(UPDATE + ["--images", str(make_build(tmp_path))], flash, tmp_path)[0] == 2
+    assert "Restore NOW" in refused(capsys)
+    assert flash.erases == 0
+
+
+def test_update_detects_nvs_changed_underneath(tmp_path, capsys):
+    flash = nous_flash()
+    real_write = flash.write
+
+    def write_and_clobber(offset, data):
+        real_write(offset, data)
+        flash.mem[0x9000:0x9004] = b"XXXX"
+
+    flash.write = write_and_clobber
+    assert run(UPDATE + ["--images", str(make_build(tmp_path))], flash, tmp_path)[0] == 2
+    err = refused(capsys)
+    assert "NVS / otadata / phy_init changed" in err and "Restore NOW" in err
+    assert flash.resets == 0
+
+
+def test_update_reboot_failure_is_reported_after_a_verified_write(tmp_path, capsys):
+    flash = nous_flash()
+    flash.raise_on_reset = OSError("usb gone")
+    assert run(UPDATE + ["--images", str(make_build(tmp_path))], flash, tmp_path)[0] == 2
+    assert "written and verified, but the reboot failed" in refused(capsys)
+
+
+@pytest.mark.parametrize("argv", [["--update", "--restore", "x"], ["--update", "--write"], ["--update", "--plan"]])
+def test_update_is_exclusive_with_the_other_modes(tmp_path, argv):
+    with pytest.raises(SystemExit):
+        run(argv, nous_flash(), tmp_path)
+
+
+# ---- --plan names the mode that applies ----------------------------------------------------------
+
+def test_plan_on_a_set_up_robot_shows_update_mode_and_writes_nothing(tmp_path):
+    build, flash = make_build(tmp_path), nous_flash(assets_match=True)
+    before = bytes(flash.mem)
+    rc, out = run(["--plan", "--images", str(build)], flash, tmp_path)
+    assert rc == 0 and bytes(flash.mem) == before
+    assert flash.writes == [] and flash.erases == 0 and flash.resets == 0
+    assert "mode: update (--update --backup-now)" in out and "boot slot ota_0" in out and "NO erase" in out
+    assert out.endswith("nothing is written until you run --update")
+    assert "0x0020000" in out and "0x0b00000" not in out
+    assert "assets: the device already holds exactly these bytes" in out
+    assert "never written in update mode: bootloader, partition table, otadata, NVS (0x9000)" in out
+    assert "nothing is written until you run --update" in out
+
+
+def test_plan_update_lists_assets_when_they_differ(tmp_path):
+    rc, out = run(["--plan", "--images", str(make_build(tmp_path))], nous_flash(), tmp_path)
+    assert rc == 0 and "0x0b00000" in out and "already holds" not in out
+
+
+def test_plan_on_a_stock_robot_shows_first_install_mode(tmp_path):
+    rc, out = run(["--plan", "--images", str(make_build(tmp_path))], FakeFlash(), tmp_path)
+    assert rc == 0 and "mode: first install (--write)" in out and "wiped" in out
+    assert "nothing is written until you run --write" in out
+
+
+def test_plan_says_when_update_is_not_possible(tmp_path):
+    flash = nous_flash(ota_entry(2) + b"\xff" * 0x1000)
+    rc, out = run(["--plan", "--images", str(make_build(tmp_path))], flash, tmp_path)
+    assert rc == 0 and "--update is NOT possible here" in out and "boot slot is ota_1" in out
+    assert "do not use it on a robot that is set up" in out
+
+
+def test_write_no_longer_claims_nothing_is_written(tmp_path):
+    rc, out = run(["--write", "--images", str(make_build(tmp_path)), "--backup-now"], FakeFlash(), tmp_path)
+    assert rc == 0 and "nothing is written until" not in out

@@ -1,7 +1,7 @@
 <!-- AI-drafted (Claude Sonnet 5.5) from the nous-girl-stackchan v3.6.7-dj7 source; human review pending. -->
 # Nous-Girl firmware on the Pi stack: compatibility, build and flash runbook
 
-> **Status: built and tested against fakes only.** Nothing here has been flashed. The flash is an owner step (plan item DW-9.4), done only on the owner's explicit go and after Phase 8. AI-drafted (Claude Sonnet 5.5); human review pending.
+> **Status:** `tribute-run1` (sections 2 and 5) is the firmware on the robot now. The **Hey Jenny** build (`jenny-run1`, section 9) is built and checked against fakes and a read-only `--plan` of the real robot; it has **not** been flashed. Flashing is an owner step, done only on the owner's explicit go. AI-drafted (Claude Sonnet 5.5); human review pending.
 
 Firmware: [nous-girl-stackchan](https://github.com/dax8it/nous-girl-stackchan) `firmware-src/v3.6.7-dj7` (xiaozhi-esp32 base `5d54beb`, ESP-IDF v6.1, M5Stack CoreS3 / StackChan K151), built locally with the Nous-Girl tribute face. The checkout used: commit `0e38f2a`.
 
@@ -212,7 +212,7 @@ uv run --with esptool deploy/robot/flash_firmware.py --restore ~/stackchan-robot
 ssh <PI_USER>@<PI_HOST> 'cd ~/stackchan-repo/deploy/pi && ./set-firmware.sh stock'
 ```
 
-`--restore` checks the backup's sha256 sidecar, that it is 16 MB with a bootloader and a valid partition table, writes all of it at 0x0, reads all of it back and compares; a timeout or USB error mid-way is reported as "NOT restored, retry". The plain esptool equivalent is `esptool --port /dev/ttyACM0 write-flash 0x0 <backup>/full-flash.bin`. The tool issues only get-security-info, flash-id, read-flash, write-flash, erase-flash and chip-id. Restoring a backup of Nous-Girl firmware needs `set-firmware.sh nous-girl`, a stock backup needs `stock`. If you forget, the 409 above makes the mismatch visible rather than silent.
+After the robot is set up, later builds go on with `--update` (no erase, Wi-Fi and the server URL stay), see section 9. `--restore` checks the backup's sha256 sidecar, that it is 16 MB with a bootloader and a valid partition table, writes all of it at 0x0, reads all of it back and compares; a timeout or USB error mid-way is reported as "NOT restored, retry". The plain esptool equivalent is `esptool --port /dev/ttyACM0 write-flash 0x0 <backup>/full-flash.bin`. The tool issues only get-security-info, flash-id, read-flash, write-flash, erase-flash and chip-id. Restoring a backup of Nous-Girl firmware needs `set-firmware.sh nous-girl`, a stock backup needs `stock`. If you forget, the 409 above makes the mismatch visible rather than silent.
 
 ## 7. Licensing
 
@@ -220,4 +220,67 @@ The tribute face and the Nous-Girl mouth header are **fan art of Nous Research's
 
 ## 8. Tests
 
-`tests/test_robot_firmware_flash.py` (fake 16 MB flash, fake esptool runner; includes restore returning the original bytes), `tests/test_robot_firmware_tools.py` (this manifest and this document), `hermes-mcp/robot/tests/test_robot_profiles.py` (profile selection), `tests/test_device_command.py` (allow-list, ranges, 409), `tests/test_robot_firmware_wiring.py` and `tests/test_deploy_pi.py` (the one switch). Run with `make check`.
+`tests/test_robot_firmware_flash.py` (fake 16 MB flash, fake esptool runner; includes restore returning the original bytes, and the `--update` mode: otadata slot decisions, assets skipped when equal, NVS untouched, failure and restore hints; `flash_firmware.py` is at 100% coverage), `tests/test_robot_firmware_tools.py` (this manifest and this document), `hermes-mcp/robot/tests/test_robot_profiles.py` (profile selection), `tests/test_device_command.py` (allow-list, ranges, 409), `tests/test_robot_firmware_wiring.py` and `tests/test_deploy_pi.py` (the one switch). Run with `make check`.
+
+## 9. The "Hey Jenny" build and the no-erase update
+
+The owner's robot is named Jenny, so she should wake to **"Hey Jenny"**. This is the same dj7 firmware with one change (the wake phrase), built from the scripts and patch in [`deploy/robot/nous-girl-build/`](../deploy/robot/nous-girl-build/README.md) (the README there covers the steps from a nous-girl checkout to the images). Nothing else differs from `tribute-run1`.
+
+**The change** (`jenny-wake-word.patch`, 2 files):
+
+* `custom_wake_word.cc`: the custom phrase on the existing `hg` / `ww_nous` switch is `hey jenny` plus the sound-alike `hey jeannie` (long e; Espressif's `multinet_g2p.py` gives different sounds for the two, `hd qfNm;` and `hd qmNm;`, so the second catches the other way of saying the name). Both are reported to the server as `Hey Jenny`. Spelled for MultiNet7's English G2P as in upstream `docs/WAKE-WORDS.md`. The key stays `ww_nous`, default on, so Hey Jenny is on by default and a saved switch keeps its value. Hey Jarvis (WakeNet9) and Sensitivity are unchanged.
+* `hg_settings.cc`: Settings > Wake words shows "Hey Jenny" (and the, in this build hidden, barge-in help text says it too).
+* Not tested on hardware: how reliably "hey jenny" wakes. It is 3 syllables, which the guide recommends, but the false-wake rate is unknown until it runs. If she wakes too easily set Sensitivity to Low; if she misses, High (Restart to apply).
+
+**Toolchain** is the one in section 2 (ESP-IDF v6.1 `fff9895c...`, xtensa-esp-elf GCC 15.2.0, Python 3.14.10 in the IDF env). Same checked-in `sdkconfig` and `dependencies.lock` (sha256 unchanged after the build, `b3c4a5aa...fb7f0` and `1623e89d...97d80`). The image set was built by `build.sh` from an empty work directory (the dj7 tree copied from the nous-girl checkout, tribute overlay, patch applied, components downloaded), then `collect.sh`.
+
+**Images** in `~/stackchan-fw-build/out/jenny-run1/` (`SHA256SUMS` sha256 `68419b533b12e5804cafe8494c5066cdd08db25cb95862ead2ed52f987d0234c`; pin it with `--expect-sums-sha256`):
+
+| Region | Offset | Bytes | sha256 | vs `tribute-run1` |
+|---|---|---|---|---|
+| bootloader | 0x0 | 16736 | `600c8bddccd925cff9453bbc337c7cec4fa41cab865aa4b5e97e2584418d6574` | differs in 39 bytes (build time and the digests derived from it); not written by `--update` |
+| partition table | 0x8000 | 3072 | `8d6c680f3fdaa917785f0b64c9b5a78a52cfc7477df5d3aea0eef8746d1b48c1` | identical |
+| ota_data | 0xD000 | 8192 | `7d2c7ac4888bfd75cd5f56e8d61f69595121183afc81556c876732fd3782c62f` | identical |
+| app `xiaozhi.bin` | 0x20000 | 5145232 | `f59aeb0fe459fc6a1bf0a3a41353bae43e6c1219ab1034fce72c110bd06600da` | **differs** (wake phrase; 16 bytes smaller) |
+| assets `generated_assets.bin` | 0xB00000 | 4909299 | `c58e727b8aa40a48c93bbc569ca08d9bdaed001ae37a73373f6454fc54cea444` | identical |
+
+Only the app differs in content, as expected: the wake phrase is C++ (the MultiNet model in the assets is the same, the phrases are handed to it at boot), so `--update` writes the app alone and finds the assets already on the robot. The binary holds `Hey Jenny` and no `Hey Nous-Girl`.
+
+**Assets: a first draft build differed, why.** A first build, in a work tree made by copying the old build tree with `rsync`, gave an assets image with a different sha256 (`6871c22c...`) but the same size. The nine model files inside it (`wn9_jarvis_tts`, `mn7_en`, `fst`) were compared one by one and are byte-identical; only their order in the packed `srmodels` blob differed, because `scripts/build_default_assets.py` packs with an unsorted `os.walk`, so the result follows the directory order of the downloaded `managed_components`. The recorded build, from an empty directory through `build.sh`, reproduced the original assets byte for byte. So the assets sha depends on how `managed_components` was populated, not on the code: always flash the recorded set.
+
+### Update the robot (no erase, keeps Wi-Fi and the server URL)
+
+Robot on USB-C, nothing else using the port, her Pi stack unchanged (the server needs no change: the wake word text arrives as `Hey Jenny`).
+
+```sh
+cd ~/projects/stackchan/dotty-stackchan
+# 1. read-only. Names the mode that applies, the boot slot, and what would be written
+uv run --with esptool deploy/robot/flash_firmware.py --plan --images ~/stackchan-fw-build/out/jenny-run1 \
+  --expect-sums-sha256 68419b533b12e5804cafe8494c5066cdd08db25cb95862ead2ed52f987d0234c
+# 2. full verified backup, then app-only write, read-back, reboot
+uv run --with esptool deploy/robot/flash_firmware.py --update --images ~/stackchan-fw-build/out/jenny-run1 \
+  --expect-sums-sha256 68419b533b12e5804cafe8494c5066cdd08db25cb95862ead2ed52f987d0234c --backup-now
+```
+
+What `--update` does and refuses:
+
+* Refuses unless the device partition table is `16m_hg36` (a stock robot needs `--write`) and `otadata`, read from the device, says the boot slot is `ota_0`. Blank otadata (a robot flashed with `--write`) means `ota_0`. It refuses anything it is unsure about: an `ota_1` slot, a corrupt or half-written otadata sector, equal or zero sequence numbers, an image state other than valid.
+* Same backup gate as `--write` (`--backup-now`, or `--confirm-backup` with a backup of this robot).
+* Writes the app at 0x20000, reads it back and compares. Writes the assets at 0xB00000 only when the device's copy is different. Never writes the bootloader, partition table, otadata or NVS, and after the writes it re-reads 0x9000-0x10000 (NVS, otadata, phy_init) and fails if a byte changed.
+* Any failure after the first write stops with `REFUSED: ... Restore NOW: flash_firmware.py --restore <backup dir>`.
+* `--plan` (and any refusal) leaves the robot in download mode with a dark screen: press its reset button or replug USB-C afterwards. This is normal and nothing was written.
+* `--plan` states the mode: `update` on a `16m_hg36` robot, `first install` on a stock one. Do not use `--write` on a robot that is set up: it erases Wi-Fi and the server URL.
+
+After the reboot she should show Settings > Wake words > "Hey Jenny" (on), and wake to "Hey Jenny" and "Hey Jarvis". Check `docker logs -f xiaozhi-esp32-server` for the wake word text.
+
+### Rolling back the update
+
+```sh
+# back to the previous app: run the same update with the earlier image set (assets are identical, so only the app is written)
+uv run --with esptool deploy/robot/flash_firmware.py --update --images ~/stackchan-fw-build/out/tribute-run1 \
+  --expect-sums-sha256 6d9ae3c59a26c77db2c51ac1553741997daf5cf145016f8eca1dc7dcbc9eb95b --backup-now
+# or put back the whole chip exactly as it was before the update (the backup the update printed)
+uv run --with esptool deploy/robot/flash_firmware.py --restore ~/stackchan-robot-backup/<timestamp>
+```
+
+`--restore` rewrites all 16 MB including NVS, so it brings back the Wi-Fi and server URL of the moment the backup was taken.
