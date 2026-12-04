@@ -47,6 +47,10 @@ services:
       # (install.sh generates it into .env). The POST writes through FocusTimer and hands the files to the state
       # directory's owner. Unset (or under 32 characters) turns the write path off; the GET and the badge are unaffected.
       - DOTTY_APPS_SECRET=${DOTTY_APPS_SECRET:-}
+      # The robot's Settings > Flashcards page: GET lists the Anki decks (names are personal, so the same per-device key is
+      # required), POST picks the study deck. The state is shared with the dashboard card and the Anki MCP server on the
+      # host; the POST hands what it writes to the state directory's owner. Unset turns both routes off.
+      - STACKCHAN_ANKI_STUDY_FILE=/data/state/anki-study.json
       # The direct `remember` path writes the same files Hermes uses (decided: cap 6000 chars).
       - STACKCHAN_MEMORY_DIR=/data/hermes-memories
       - STACKCHAN_MEMORY_CHAR_LIMIT=6000
@@ -137,6 +141,8 @@ services:
       # The focus timer's state: Hermes's apps MCP server reads and writes the same file on the host (deploy/pi/data/state).
       # This process also runs the expiry watcher that has the robot say the timer is done.
       - STACKCHAN_FOCUS_TIMER_FILE=/data/state/focus-timer.json
+      # The Flashcards card: which Anki deck Jenny studies, and the deck list the Anki MCP server snapshots (same dir).
+      - STACKCHAN_ANKI_STUDY_FILE=/data/state/anki-study.json
       - DOTTY_VISION_LATEST_URL=http://127.0.0.1:8003/mcp/vision/latest
       - CONVO_LOG_DIR=/tmp/convo
     healthcheck:

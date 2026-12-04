@@ -176,6 +176,7 @@ def env(tmp_path, monkeypatch, stack, hermes):
         vision_url=f"http://127.0.0.1:{stack.port}/mcp/vision/latest")
     monkeypatch.setattr(pi_dashboard, "settings", settings)
     monkeypatch.setattr(pi_apps, "timer", pi_apps.ft.FocusTimer(tmp_path / "state" / "focus-timer.json"))
+    monkeypatch.setattr(pi_apps, "study", pi_apps.st.AnkiStudy(tmp_path / "state" / "anki-study.json"))
     monkeypatch.setattr(pi_dashboard, "_last_photo_at", [float("-inf")])
     monkeypatch.setattr(pi_dashboard, "PHOTO_WAIT_S", 2.0)
     monkeypatch.setattr(pi_dashboard, "PHOTO_POLL_S", 0.05)

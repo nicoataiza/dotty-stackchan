@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import threading
 from typing import Any
 
 if __package__ in (None, ""):  # pragma: no cover - run as a script: make the package importable
@@ -38,6 +39,10 @@ def build_server() -> Any:
     @mcp.tool(name="anki_start", description=desc["anki_start"])
     async def anki_start(deck: str = "") -> dict:
         return await _run("anki_start", deck=deck)
+
+    @mcp.tool(name="anki_select_deck", description=desc["anki_select_deck"])
+    async def anki_select_deck(name: str) -> dict:
+        return await _run("anki_select_deck", name=name)
 
     @mcp.tool(name="anki_check", description=desc["anki_check"])
     async def anki_check(user_answer: str = "") -> dict:
@@ -67,9 +72,12 @@ def build_server() -> Any:
 
 
 def main() -> int:
+    stop = threading.Event()
     try:
+        tools.start_refresher(stop)  # the deck list for the dashboard and the robot, every 30 minutes
         build_server().run()
     finally:
+        stop.set()
         tools.shutdown()  # release the collection lock on the way out
     return 0
 

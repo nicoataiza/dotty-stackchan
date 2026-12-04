@@ -57,6 +57,7 @@ show_missing = true
 "tests/**" = ["E402", "E702", "E731"]
 # Imports the pytest fixtures of test_dashboard_pi.py (the usual pytest idiom: a test argument shadows its import).
 "tests/test_dashboard_pi_apps.py" = ["F811"]
+"tests/test_dashboard_pi_flashcards.py" = ["F811"]
 "custom-providers/pi_voice/tests/**" = ["E402", "E731"]
 # bridge.py has an intentional late `from fastapi import APIRouter` after
 # the admin-router setup block. Refactoring it would just create churn.

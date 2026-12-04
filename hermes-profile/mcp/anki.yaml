@@ -1,5 +1,5 @@
-# stackchan-anki: Anki flashcard review by voice (hermes-mcp/anki): anki_decks, anki_start, anki_check, anki_grade,
-# anki_regrade_last, anki_skip, anki_status, anki_stop. Merged into mcp_servers.anki by hermes-profile/install.sh,
+# stackchan-anki: Anki flashcard review by voice (hermes-mcp/anki): anki_decks, anki_start, anki_select_deck, anki_check,
+# anki_grade, anki_regrade_last, anki_skip, anki_status, anki_stop. Merged into mcp_servers.anki by hermes-profile/install.sh,
 # but ONLY while the profile .env has a non-empty STACKCHAN_ANKI_HKEY (see stackchan_requires_env), which
 # deploy/pi/anki-login.sh writes after the owner logs in to AnkiWeb (the sync key only, never the password).
 # Without it the server is removed from config.yaml and the model is never offered Anki. install.sh strips that
@@ -25,6 +25,9 @@ env:
   STACKCHAN_ANKI_HKEY: ${STACKCHAN_ANKI_HKEY}
   # Set in the profile .env only for a local test server; empty means AnkiWeb.
   STACKCHAN_ANKI_ENDPOINT: ${STACKCHAN_ANKI_ENDPOINT}
+  # The deck picker: the selected study deck and a snapshot of the decks, shared with the dashboard and the robot's
+  # Settings page through deploy/pi/data/state (see hermes-mcp/anki/README.md). No secret in it.
+  STACKCHAN_ANKI_STUDY_FILE: ${userHome}/stackchan-repo/deploy/pi/data/state/anki-study.json
 connect_timeout: 120
 # anki_start may sync first (a few seconds on a first download of a big collection).
 timeout: 60

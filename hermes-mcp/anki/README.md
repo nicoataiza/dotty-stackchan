@@ -14,10 +14,19 @@ Review your Anki flashcards by voice. A headless Anki client on the Pi syncs wit
 | `anki_skip()` | Skips the card (Anki's own skip: buried until tomorrow) |
 | `anki_status()` | Reviewed, right, missed and left |
 | `anki_stop()` | Syncs and reports "Reviewed N: X right, Y missed. M left" |
+| `anki_select_deck(name)` | Sets the **study deck**: the one `anki_start()` uses when no deck is named ("study my X deck from now on"). Fuzzy leaf-name matching; says what it picked or asks which one |
 
 Each returns `{"ok", "say", ...}`; `say` is a plain sentence to speak. Bad arguments, a busy collection and crashes all come back as `ok: false` with a sentence, never an exception. The grading rules Jenny follows are in `hermes-profile/soul/anki.md` (wrong or no answer = again, partly right or needed a hint = hard, right = good, right and instant and exact = easy; default good).
 
-## Safety: what can reach AnkiWeb
+## Choosing the study deck (phone, robot, voice)
+
+`anki_start()` with no deck uses the **study deck** if one is set and still exists, otherwise the deck with the most cards due. The pick lives in `deploy/pi/data/state/anki-study.json` (`STACKCHAN_ANKI_STUDY_FILE`, written by `stackchan_apps.anki_study`: flock on a sibling `.lock`, atomic replace, same rules as the focus timer), together with a **snapshot** of the decks (names and due counts, `updated_at`) that lets the dashboard and the robot show a list without opening the collection.
+
+* The server writes the snapshot whenever the collection is open: after a sync, at `anki_decks`, `anki_start` and `anki_stop`, and every ~30 minutes (first after 45 s) by a refresher thread. The refresher does an incremental sync plus snapshot only when no review is active, never waits for the lock (a busy collection just skips the round), and closes the collection afterwards. Never an upload.
+* Three places set the pick: the dashboard (Apps > Flashcards), the robot (Settings > Flashcards, firmware `jenny-anki-run1`) and voice (`anki_select_deck`). `select` only accepts a name present in the snapshot, spelled exactly.
+* Deck names are the owner's data: they appear only in that state file, the dashboard and the robot's screen, never in logs or the repo. At most 120 decks of 160 bytes each are carried.
+
+## Safety: what can reach AnkiWeb## Safety: what can reach AnkiWeb
 
 * **Never a full upload.** `syncer.py` is the only place that talks to the sync server. A normal incremental sync is allowed (that is how reviews get back). When AnkiWeb asks for a full sync, the only direction ever used is **download** (AnkiWeb overwrites the Pi's copy, after a backup in `backups/`). `FULL_UPLOAD`, and any value the code does not know, is refused with a spoken explanation; nothing is sent. The package has exactly one `full_upload_or_download` call and it passes the literal `upload=False`; a test reads the source to enforce that, and an end-to-end test shows a refused upload leaves a local throwaway server empty.
 * **Credentials.** The password is never stored. `deploy/pi/anki-login.sh` prompts (password hidden), the anki library returns a sync key (hkey), and only the key (plus an endpoint, only for a test server) is written to the Hermes profile `.env`, mode 600. The key is never printed or logged (`Config.__repr__` hides it; sync errors are reduced to a class name).

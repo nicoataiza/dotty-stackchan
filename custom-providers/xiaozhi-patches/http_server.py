@@ -4,6 +4,7 @@ from config.logger import setup_logging
 from core.api.ota_handler import OTAHandler
 from core.api.vision_handler import VisionHandler
 # DOTTY-PATCH: presence of the idle robot (it polls the focus-timer route while it holds no WebSocket).
+from core.api.robot_apps import AnkiDeckApi as _AnkiDeckApi
 from core.api.robot_apps import FocusWriter as _FocusWriter
 from core.api.robot_apps import SeenRegistry as _SeenRegistry
 from core.api.robot_apps import device_ok as _dotty_focus_timer_device_ok
@@ -312,6 +313,9 @@ def _dotty_make_vision_handler(config: dict):
 
 # DOTTY-PATCH: the robot's focus-timer write path (bearer key, rate limits, FocusTimer; see robot_apps.py).
 _dotty_focus_writer = _FocusWriter()
+# DOTTY-PATCH: the robot's flashcard deck picker (Settings > Flashcards): list the decks, select one. Personal data, so
+# both routes need the per-device bearer key (see robot_apps.py AnkiDeckApi).
+_dotty_anki_api = _AnkiDeckApi()
 
 
 class SimpleHttpServer:
@@ -936,6 +940,24 @@ class SimpleHttpServer:
         path = _os_mod.environ.get("STACKCHAN_FOCUS_TIMER_FILE", "").strip()
         return await _dotty_focus_writer.handle(request, request.headers["Device-Id"].strip(), path, _dotty_focus_timer_view)
 
+    async def _dotty_anki_decks(self, request: "web.Request") -> "web.Response":
+        """GET /xiaozhi/apps/anki-decks -- the deck snapshot and the selected deck for the robot's Settings page."""
+        status, why = _dotty_focus_timer_device_ok(
+            request.headers, (self.config.get("server") or {}).get("auth"))
+        if status != 200:
+            return web.json_response({"error": why}, status=status, headers={"Cache-Control": "no-store"})
+        path = _os_mod.environ.get("STACKCHAN_ANKI_STUDY_FILE", "").strip()
+        return await _dotty_anki_api.handle_list(request, request.headers["Device-Id"].strip(), path)
+
+    async def _dotty_anki_deck(self, request: "web.Request") -> "web.Response":
+        """POST /xiaozhi/apps/anki-deck -- the robot picks the deck Jenny studies (or clears the pick)."""
+        status, why = _dotty_focus_timer_device_ok(
+            request.headers, (self.config.get("server") or {}).get("auth"))
+        if status != 200:
+            return web.json_response({"error": why}, status=status, headers={"Cache-Control": "no-store"})
+        path = _os_mod.environ.get("STACKCHAN_ANKI_STUDY_FILE", "").strip()
+        return await _dotty_anki_api.handle_select(request, request.headers["Device-Id"].strip(), path)
+
     # END DOTTY-PATCH --------------------------------------------------------
 
     async def start(self):
@@ -1037,6 +1059,15 @@ class SimpleHttpServer:
                         web.post(
                             "/xiaozhi/apps/focus-timer",
                             self._dotty_focus_timer_write,
+                        ),
+                        # DOTTY-PATCH: the flashcard deck picker (Device-Id + per-device bearer key on both).
+                        web.get(
+                            "/xiaozhi/apps/anki-decks",
+                            self._dotty_anki_decks,
+                        ),
+                        web.post(
+                            "/xiaozhi/apps/anki-deck",
+                            self._dotty_anki_deck,
                         ),
                     ]
                 )

@@ -16,6 +16,12 @@ docs/nous-girl-firmware.md section 11). ``FocusWriter`` checks the key in consta
 and writes through ``stackchan_apps.focus_timer.FocusTimer`` (one set of rules for phone, voice and robot). This
 process is root and the state directory belongs to the host user, so the timer is told to hand every file it
 writes to the directory's owner.
+
+Flashcard deck picker (Settings > Flashcards): ``AnkiDeckApi`` serves ``GET /xiaozhi/apps/anki-decks`` (the deck names, due
+counts and the selected deck) and ``POST /xiaozhi/apps/anki-deck`` (select, or clear with ``null``). Deck names are the
+owner's personal data, so BOTH need the same per-device bearer key as the timer write (a Device-Id alone, which anyone on
+the LAN can send, is not enough), both refuse browsers, and the state lives in ``stackchan_apps.anki_study`` (one set of
+rules for the phone, voice and robot; ``adopt_dir_owner`` because this process is root).
 AI-drafted (Claude Sonnet 5.5); human review pending.
 """
 from __future__ import annotations
@@ -159,6 +165,24 @@ def _json(status: int, body: dict, **headers: str) -> web.Response:
     return web.json_response(body, status=status, headers={**NO_STORE, **headers})
 
 
+def authenticate(request: "web.Request", device_id: str, secret: str, failures: "RateLimiter", what: str) -> "web.Response | None":
+    """The shared door of the robot's authenticated routes: None to let the request through, else the refusal.
+    Browsers are refused (the robot sends neither Origin nor Sec-Fetch-Site), a caller that keeps failing is
+    rate-limited per address, and the bearer key must be this device's, compared in constant time."""
+    if "Origin" in request.headers or "Sec-Fetch-Site" in request.headers:
+        return _json(403, {"error": "browser requests are not accepted"})
+    caller = request.remote or "?"
+    if not failures.allowed(caller):
+        return _json(429, {"error": "too many failed attempts"}, **{"Retry-After": str(int(WINDOW_S))})
+    auth = request.headers.get("Authorization", "")
+    presented = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+    if not hmac.compare_digest(presented.encode("utf-8"), derive_key(secret, device_id).encode("utf-8")):
+        failures.record(caller)
+        log.warning("%s refused: bad or missing key (device=%s)", what, device_id)
+        return _json(401, {"error": "not authorised"}, **{"WWW-Authenticate": "Bearer"})
+    return None
+
+
 class FocusWriter:
     """POST /xiaozhi/apps/focus-timer: ``{"action": "start", "minutes": 25}`` or ``{"action": "stop"}``."""
 
@@ -174,17 +198,9 @@ class FocusWriter:
         secret = apps_secret(self._environ)
         if secret is None or not timer_path:
             return _json(503, {"error": "robot apps are not enabled"})
-        if "Origin" in request.headers or "Sec-Fetch-Site" in request.headers:
-            return _json(403, {"error": "browser requests are not accepted"})   # the robot never sends either
-        caller = request.remote or "?"
-        if not self.failures.allowed(caller):
-            return _json(429, {"error": "too many failed attempts"}, **{"Retry-After": str(int(WINDOW_S))})
-        auth = request.headers.get("Authorization", "")
-        presented = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
-        if not hmac.compare_digest(presented.encode("utf-8"), derive_key(secret, device_id).encode("utf-8")):
-            self.failures.record(caller)
-            log.warning("focus-timer write refused: bad or missing key (device=%s)", device_id)
-            return _json(401, {"error": "not authorised"}, **{"WWW-Authenticate": "Bearer"})
+        refused = authenticate(request, device_id, secret, self.failures, "focus-timer write")
+        if refused is not None:
+            return refused
         if not self.writes.allowed(device_id.lower()):
             return _json(429, {"error": "too many requests"}, **{"Retry-After": str(int(WINDOW_S))})
         self.writes.record(device_id.lower())
@@ -244,3 +260,113 @@ class _Refused(Exception):
     def __init__(self, status: int, say: str) -> None:
         super().__init__(say)
         self.status, self.say = status, say
+
+
+READ_LIMIT = 30                 # deck-list reads per device per minute (the page asks once when it opens)
+MAX_SELECT_BODY = 512           # a name is at most 160 bytes; escapes at most double it
+MAX_REPLY_BYTES = 24000           # the robot reads at most 24576 bytes of body (hg_anki::kMaxReply); stay under with room for the envelope
+
+
+def robot_view(study: dict[str, Any]) -> dict[str, Any]:
+    """What leaves the process for the robot: the selected deck (only if it still exists), the age of the snapshot
+    in seconds (-1: none yet) and the decks as ``{"n": name, "d": due}``. Bounded by ``anki_study`` (at most 120
+    decks of at most 160 bytes) and then trimmed so the encoded reply never exceeds ``MAX_REPLY_BYTES``, the
+    robot's buffer (a worst case of escaped names would otherwise reach about 41 KB and the robot would refuse the
+    whole list). Decks that do not fit are dropped from the end of the list."""
+    out = {"sel": study["selected_deck"] if study["selected_exists"] else "",
+           "age_s": study["age_s"] if study["age_s"] is not None else -1, "decks": []}
+    size = len(json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode()) + 16
+    for d in study["decks"]:
+        row = {"n": d["name"], "d": d["due"]}
+        cost = len(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode()) + 1
+        if size + cost > MAX_REPLY_BYTES:
+            break
+        out["decks"].append(row)
+        size += cost
+    return out
+
+
+def _body_json(status: int, body: dict) -> web.Response:
+    """Unescaped UTF-8 (the robot decodes the few escapes JSON requires, not surrogate pairs)."""
+    return web.Response(text=json.dumps(body, ensure_ascii=False, separators=(",", ":")), status=status,
+                        content_type="application/json", charset="utf-8", headers=NO_STORE)
+
+
+class AnkiDeckApi:
+    """The robot's flashcard deck picker: ``GET /xiaozhi/apps/anki-decks`` and ``POST /xiaozhi/apps/anki-deck``
+    with ``{"deck": "<name from the list>"}`` (select) or ``{"deck": null}`` (ask each time)."""
+
+    def __init__(self, environ: Mapping[str, str] = os.environ, mono: Callable[[], float] = time.monotonic) -> None:
+        self._environ = environ
+        self.failures = RateLimiter(FAIL_LIMIT, clock=mono)
+        self.reads = RateLimiter(READ_LIMIT, clock=mono)
+        self.writes = RateLimiter(WRITE_LIMIT, clock=mono)
+
+    def _gate(self, request: "web.Request", device_id: str, study_path: str, limiter: "RateLimiter") -> "web.Response | None":
+        secret = apps_secret(self._environ)
+        if secret is None or not study_path:
+            return _json(503, {"error": "flashcards are not enabled"})
+        refused = authenticate(request, device_id, secret, self.failures, "anki-deck")
+        if refused is not None:
+            return refused
+        if not limiter.allowed(device_id.lower()):
+            return _json(429, {"error": "too many requests"}, **{"Retry-After": str(int(WINDOW_S))})
+        limiter.record(device_id.lower())
+        return None
+
+    async def handle_list(self, request: "web.Request", device_id: str, study_path: str) -> web.Response:
+        refused = self._gate(request, device_id, study_path, self.reads)
+        if refused is not None:
+            return refused
+        try:
+            study = await asyncio.to_thread(self._read, study_path)
+        except _Refused as exc:
+            return _json(exc.status, {"error": exc.say})
+        return _body_json(200, robot_view(study))
+
+    async def handle_select(self, request: "web.Request", device_id: str, study_path: str) -> web.Response:
+        refused = self._gate(request, device_id, study_path, self.writes)
+        if refused is not None:
+            return refused
+        if (request.content_length or 0) > MAX_SELECT_BODY:
+            return _json(413, {"error": "body too large"})
+        raw = await request.content.read(MAX_SELECT_BODY + 1)
+        if len(raw) > MAX_SELECT_BODY:
+            return _json(413, {"error": "body too large"})
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            body = None
+        if not isinstance(body, dict) or set(body) != {"deck"} or not (body["deck"] is None or isinstance(body["deck"], str)):
+            return _json(400, {"error": 'body must be {"deck": name} or {"deck": null}'})
+        try:
+            study = await asyncio.to_thread(self._write, study_path, body["deck"], device_id)
+        except _Refused as exc:
+            return _json(exc.status, {"error": exc.say})
+        return _body_json(200, robot_view(study))
+
+    @staticmethod
+    def _module() -> Any:
+        try:
+            from stackchan_apps import anki_study
+        except ImportError:
+            log.error("anki-deck: stackchan_apps is not mounted")
+            raise _Refused(503, "flashcards unavailable") from None
+        return anki_study
+
+    @classmethod
+    def _read(cls, study_path: str) -> dict[str, Any]:
+        """Blocking, off the event loop. A lock-free read: the file is replaced atomically, never half written."""
+        return cls._module().AnkiStudy(study_path).status()
+
+    @classmethod
+    def _write(cls, study_path: str, deck: "str | None", device_id: str) -> dict[str, Any]:
+        mod = cls._module()
+        study = mod.AnkiStudy(study_path, adopt_dir_owner=True)
+        try:
+            out = study.clear("robot") if deck is None else study.select(deck, "robot")
+        except mod.StudyError as exc:
+            status = {"bad_deck": 400, "unknown_deck": 409}.get(exc.code, 503)
+            raise _Refused(status, exc.say) from None
+        log.info("anki-deck %s from the robot (device=%s)", "cleared" if deck is None else "selected", device_id)
+        return out

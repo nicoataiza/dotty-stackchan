@@ -6,6 +6,7 @@
 * ``anki_grade(ease)``             record again|hard|good|easy with Anki's scheduler, read the next front
 * ``anki_regrade_last(ease)``      replace the last grade (the user disagreed); Anki's undo, never doubled
 * ``anki_skip()``                  bury this card until tomorrow, next card
+* ``anki_select_deck(name)``       remember which deck to study when none is named (shown on the dashboard and the robot too)
 * ``anki_status()`` / ``anki_stop()``
 
 Each returns ``{"ok": bool, "say": str, ...}``. Arguments come from untrusted model output and are
@@ -29,8 +30,12 @@ EASE_LIST = "|".join(EASES)
 TOOLS: dict[str, dict[str, Any]] = {
     "anki_decks": {"description": "List the user's Anki decks that have cards due, with the counts. Say it briefly."},
     "anki_start": {"description": (
-        "Start an Anki flashcard review, or resume the one running. Optional deck name as the user said it. "
+        "Start an Anki flashcard review, or resume the one running. Optional deck name as the user said it; leave it "
+        "out when they did not name one (it then uses the deck they picked as their study deck, else the busiest). "
         "Returns the first card's front to read aloud, then wait for the user's spoken answer.")},
+    "anki_select_deck": {"description": (
+        "Remember which deck the user wants to study from now on ('study my Spanish deck', 'use the C plus plus "
+        "references deck'). Name as the user said it; it need not be exact. Does not start a review.")},
     "anki_check": {"description": (
         "Call this with what the user said as their answer (empty if they don't know). It reveals the card's back "
         "and returns a comparison aid. Judge the answer yourself, tell the user briefly whether it was right "
@@ -64,6 +69,32 @@ def shutdown() -> None:
         _reviewer.shutdown()
 
 
+REFRESH_FIRST_S = 45.0       # soon after the server starts, so the dashboard has a deck list within a minute
+REFRESH_EVERY_S = 1800.0
+
+
+def start_refresher(stop: threading.Event, first: float = REFRESH_FIRST_S, every: float = REFRESH_EVERY_S,
+                    reviewer: Reviewer | None = None) -> threading.Thread | None:
+    """Keep the deck snapshot fresh while the server runs: ``Reviewer.refresh_snapshot`` shortly after start and every
+    30 minutes. None (no thread) when Anki or the picker is not set up. Set ``stop`` to end it."""
+    r = reviewer or get_reviewer()
+    if not r.cfg.enabled or r._study is None:
+        return None
+
+    def loop() -> None:
+        wait = first
+        while not stop.wait(wait):
+            wait = every
+            try:
+                r.refresh_snapshot()
+            except Exception as exc:  # noqa: BLE001 - housekeeping must never take the server down
+                log.warning("snapshot refresh failed (%s)", type(exc).__name__)
+
+    thread = threading.Thread(target=loop, name="anki-snapshot", daemon=True)
+    thread.start()
+    return thread
+
+
 def _text(args: dict, key: str, limit: int = MAX_ANSWER_CHARS) -> str:
     value = args.get(key)
     return value[:limit] if isinstance(value, str) else ""
@@ -87,6 +118,8 @@ def call(tool: str, args: dict | None = None, reviewer: Reviewer | None = None) 
             return r.decks()
         if tool == "anki_start":
             return r.start(_text(args, "deck", 80) or None)
+        if tool == "anki_select_deck":
+            return r.select_deck(_text(args, "name", 80))
         if tool == "anki_check":
             return r.check(_text(args, "user_answer"))
         if tool == "anki_grade":

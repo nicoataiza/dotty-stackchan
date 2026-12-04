@@ -12,6 +12,7 @@ anything. The runbook, toolchain record and image checksums are in [`docs/nous-g
 | `jenny-wake-word.patch` | the wake-word change: "Hey Jenny" instead of "Hey Nous-Girl" (see below) |
 | `focus-timer-overlay.patch` | the focus timer on her screen: countdown badge, local alert at zero, Pi polling (see below) |
 | `focus-timer-menu.patch` | Settings > Focus timer: presets 5, 15, 25, 50 min and Stop, sent to the Pi with a per-device key (see below) |
+| `anki-deck-menu.patch` | Settings > Flashcards: pick the Anki study deck from a scrollable list (applied fourth; `--no-anki-patch` leaves it out; see `docs/nous-girl-firmware.md` section 12) |
 | `host-tests/test_hg_timer.cc` | host-side (g++) test of the overlay's pure logic; run by `tests/test_focus_timer_firmware_patch.py` |
 | `host-tests/test_hg_timer_menu.cc` | host-side test of the menu's pure logic (request, reply classes, page text, queue); run by `tests/test_focus_timer_menu_patch.py` |
 

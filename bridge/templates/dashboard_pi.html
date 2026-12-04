@@ -104,6 +104,35 @@
   @keyframes ft-flash { from { box-shadow: 0 0 0 0.5rem oklch(var(--wa) / 0.35); } to { box-shadow: 0 0 0 0 transparent; } }
   @media (prefers-reduced-motion: reduce) { .ft[data-state="finished"][data-fresh] { animation: none; } }
   @media (min-width: 640px) { .ft-clock { font-size: 6rem; } }
+  /* Flashcards: the deck picker (pi/flashcards.html). Phone first: whole-row 44px targets, the page scrolls; from 640px the tree scrolls inside the card. */
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .fc { border-radius: 1rem; display: flex; flex-direction: column; gap: 0.75rem; width: 100%; }
+  .fc-current { display: flex; flex-direction: column; gap: 0.5rem; text-align: center; padding-top: 0.25rem; }
+  .fc-leaf { font-size: 1.5rem; line-height: 1.2; font-weight: 600; overflow-wrap: anywhere; }
+  .fc-parents { font-size: 0.875rem; color: oklch(var(--bc) / 0.6); overflow-wrap: anywhere; margin-top: -0.25rem; }
+  .fc-meta { min-height: 0; }
+  .fc-say { font-size: 0.875rem; min-height: 0; }
+  .fc-tools { display: flex; flex-direction: column; gap: 0.5rem; padding-top: 0.5rem; border-top: 1px solid oklch(var(--bc) / 0.12); }
+  .fc-kids { list-style: none; margin: 0; padding: 0; }
+  .fc-kids .fc-kids { padding-left: 1.25rem; }
+  .fc-row { display: flex; align-items: stretch; min-height: 2.75rem; border-radius: 0.625rem; }
+  .fc-row:hover { background: oklch(var(--bc) / 0.06); }
+  .fc-row.fc-on { background: oklch(var(--p) / 0.16); }
+  summary.fc-row { cursor: pointer; list-style: none; }
+  summary.fc-row::-webkit-details-marker { display: none; }
+  .fc-chev { flex: none; width: 2.5rem; display: flex; align-items: center; justify-content: center; color: oklch(var(--bc) / 0.55); }
+  .fc-chev .ico { width: 1.125rem; height: 1.125rem; transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1); }
+  details[open] > summary .fc-chev .ico { transform: rotate(90deg); }
+  .fc-pick { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 0.5rem; text-align: left; padding: 0.5rem 0.75rem 0.5rem 0;
+             background: none; border: 0; color: inherit; font-size: 1rem; cursor: pointer; border-radius: 0.625rem; min-height: 2.75rem; }
+  .fc-pick:disabled { opacity: 0.6; cursor: progress; }
+  .fc-name { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+  .fc-plain { align-self: center; padding: 0.5rem 0.75rem 0.5rem 0; color: oklch(var(--bc) / 0.7); }
+  .fc-tick { flex: none; width: 1.125rem; height: 1.125rem; color: oklch(var(--p)); }
+  .fc-due { flex: none; min-width: 2rem; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; font-feature-settings: "tnum"; }
+  .fc-due-0 { color: oklch(var(--bc) / 0.4); font-weight: 400; }
+  .fc-age { font-size: 0.8125rem; color: oklch(var(--bc) / 0.6); }
+  @media (min-width: 640px) { .fc-tree { max-height: 26rem; overflow-y: auto; overscroll-behavior: contain; } }
 </style>
 </head>
 <body class="dotty-body bg-base-200">
@@ -184,6 +213,13 @@
             <span class="text-sm">Sound and vibration on this device when it ends</span>
           </label>
           <button type="button" id="ft-alert-test" class="btn btn-ghost btn-sm">Test</button>
+        </div>
+      </div>
+    </div>
+    <div id="app-flashcards" class="card bg-base-100 shadow-sm w-full max-w-xl">
+      <div class="card-body p-4 gap-3">
+        <div hx-get="/ui/pi/apps/flashcards" hx-trigger="load" hx-swap="outerHTML">
+          <div class="animate-pulse"><div class="h-4 bg-base-300 rounded w-1/4"></div></div>
         </div>
       </div>
     </div>
@@ -321,6 +357,49 @@
     toggle.checked = wanted();
     toggle.addEventListener('change', function () { try { localStorage.setItem(KEY, toggle.checked ? 'on' : 'off'); } catch (e) { /* keep the in-page state */ } });
     document.getElementById('ft-alert-test').addEventListener('click', function () { unlock(); alertNow(); });
+  })();
+  // Flashcards: the search box filters the deck tree (a match keeps its parents and opens them; a parent's name
+  // matches its whole subtree because every path contains it), and "updated N min ago" keeps moving between polls.
+  (function () {
+    var wasOpen = null;
+    function apply() {
+      var input = document.getElementById('fc-search'), tree = document.getElementById('fc-tree');
+      if (!input || !tree) { return; }
+      var q = input.value.trim().toLowerCase();
+      var nodes = Array.prototype.slice.call(tree.querySelectorAll('.fc-node'));
+      var groups = Array.prototype.slice.call(tree.querySelectorAll('details'));
+      var none = document.getElementById('fc-none');
+      if (!q) {
+        nodes.forEach(function (n) { n.hidden = false; });
+        if (wasOpen) { groups.forEach(function (d, i) { d.open = wasOpen[i]; }); wasOpen = null; }
+        if (none) { none.hidden = true; }
+        return;
+      }
+      if (!wasOpen) { wasOpen = groups.map(function (d) { return d.open; }); }
+      nodes.forEach(function (n) { n.hidden = true; });
+      var hits = nodes.filter(function (n) { return n.dataset.key.indexOf(q) !== -1; });
+      hits.forEach(function (n) {
+        if (n.firstElementChild && n.firstElementChild.tagName === 'DETAILS') { n.firstElementChild.open = true; }
+        for (var p = n; p && p !== tree; p = p.parentNode) {
+          if (p.classList && p.classList.contains('fc-node')) { p.hidden = false; }
+          if (p.tagName === 'DETAILS') { p.open = true; }
+        }
+      });
+      if (none) { none.hidden = hits.length > 0; }
+    }
+    function ago(s) {
+      return s < 60 ? 'just now' : s < 3600 ? Math.floor(s / 60) + ' min ago' : s < 86400 ? Math.floor(s / 3600) + ' h ago' : Math.floor(s / 86400) + ' days ago';
+    }
+    document.addEventListener('input', function (e) { if (e.target && e.target.id === 'fc-search') { apply(); } });
+    document.body.addEventListener('htmx:afterSettle', function () { wasOpen = null; apply(); });
+    setInterval(function () {
+      document.querySelectorAll('[data-age-s]').forEach(function (el) {
+        if (el._t0 === undefined) { el._t0 = performance.now(); }
+        var out = el.querySelector('[data-age]');
+        var text = ago(Number(el.dataset.ageS) + Math.floor((performance.now() - el._t0) / 1000));
+        if (out && out.textContent !== text) { out.textContent = text; }
+      });
+    }, 30000);
   })();
   // Re-fetch the cards when the tab comes back so nothing shows stale numbers.
   document.addEventListener('visibilitychange', function () {

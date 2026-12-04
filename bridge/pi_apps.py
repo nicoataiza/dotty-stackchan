@@ -1,4 +1,4 @@
-"""The Pi dashboard's Apps pane: the focus timer's routes and its expiry watcher.
+"""The Pi dashboard's Apps pane: the focus timer's routes and its expiry watcher, and the Flashcards deck picker.
 
 The state itself is ``stackchan_apps.focus_timer`` (``hermes-mcp/apps``), one JSON file in the state
 directory shared with the Hermes host, so a tap on the phone and "stop the timer" to the robot change the
@@ -15,6 +15,13 @@ same timer. This module only renders it and lets the phone change it.
   the two cannot disagree. The robot can only be told while it is in a conversation: xiaozhi's WebSocket
   opens on the wake word and closes afterwards, and ``say`` answers 503 with no connection; the outcome is
   then ``robot_offline`` and the phone says so.
+
+Flashcards: ``stackchan_apps.anki_study`` (the same state file the Anki MCP server and the robot's Settings page use)
+holds which deck Jenny studies when the owner names none, and a snapshot of the decks with due counts. The card shows
+the selection, the snapshot's age and the decks as a collapsible, searchable tree; a tap selects (POST, auth + CSRF),
+"Ask each time" clears. The card polls with the stored revision (204 while nothing changed), so a pick made on the
+robot or by voice appears here without redrawing a half-typed search. Deck names are the owner's own words: they are
+only ever rendered through Jinja autoescape.
 
 Everything sits behind the dashboard's Basic auth, and every POST behind its CSRF check. Blocking work (file
 lock, HTTP) runs on a thread. AI-drafted (Claude Sonnet 5.5); human review pending.
@@ -36,16 +43,19 @@ from bridge import pi_dashboard
 log = logging.getLogger("pi-apps")
 
 ft = pi_dashboard._import_tools("apps", "stackchan_apps.focus_timer")
+st = pi_dashboard._import_tools("apps", "stackchan_apps.anki_study")
 
 PRESETS = (5, 15, 25, 50)
 EXTEND_MINUTES = 5
 WATCH_TICK_S = 1.0
+STALE_SNAPSHOT_S = 2 * 3600  # the Anki server refreshes the deck list every 30 minutes; older than this is worth a word
 FRESH_FINISH_S = 120.0  # a finished timer older than this does not make a phone beep when the page opens
 SAY_TIMEOUT_S = 5.0
 
 router = APIRouter(prefix="/ui/pi/apps", tags=["dashboard-pi-apps"], dependencies=[Depends(dash._verify_dashboard_auth)])
 
 timer = ft.FocusTimer(os.environ.get(ft.ENV_FILE, "/data/state/focus-timer.json"))
+study = st.AnkiStudy(os.environ.get(st.ENV_FILE, "/data/state/anki-study.json"))
 
 # What the phone says about the robot's part in a finished timer, by recorded outcome.
 ANNOUNCE_TEXT = {
@@ -158,3 +168,76 @@ async def focus_timer_stop(request: Request) -> Any:
 @router.post("/focus-timer/extend", response_class=HTMLResponse, include_in_schema=False)
 async def focus_timer_extend(request: Request, minutes: str = Form(str(EXTEND_MINUTES))) -> Any:
     return await _run(request, lambda: timer.extend(minutes, "phone"))
+
+
+# --- flashcards: the deck picker ----------------------------------------------------------------------------
+def _label(segment: str) -> str:
+    """A deck name part as the owner reads it (Anki shows an escaped colon as a colon)."""
+    return segment.replace("\\:", ":") or "(unnamed)"
+
+
+def deck_tree(decks: list[dict[str, Any]], selected: str | None) -> list[dict[str, Any]]:
+    """The flat snapshot (``::``-nested names, parents before children) as a tree for the card. Each node has
+    ``label``, ``key`` (the lower-cased path, what the search box matches), ``name`` (the full deck name, None for a parent the snapshot lacks, which then cannot be picked),
+    ``due``, ``children``, ``selected`` and ``open`` (the picked deck is inside it, so it starts expanded)."""
+    top: list[dict[str, Any]] = []
+    index: dict[str, dict[str, Any]] = {}
+    for deck in decks:
+        parts = deck["name"].split("::")
+        for depth in range(len(parts)):
+            path = "::".join(parts[:depth + 1])
+            if path not in index:
+                node = {"label": _label(parts[depth]), "key": path.lower(), "name": None, "due": None,
+                        "children": [], "selected": False, "open": False}
+                index[path] = node
+                (index["::".join(parts[:depth])]["children"] if depth else top).append(node)
+        node = index[deck["name"]]
+        node["name"], node["due"] = deck["name"], deck["due"]
+        if deck["name"] == selected:
+            node["selected"] = True
+            for depth in range(len(parts) - 1):
+                index["::".join(parts[:depth + 1])]["open"] = True
+    return top
+
+
+def _selected_parts(name: str) -> tuple[str, str]:
+    """(leaf, parent path) of a deck name, for the header line."""
+    *parents, leaf = [_label(p) for p in name.split("::")]
+    return leaf, " / ".join(parents)
+
+
+def _flash_panel(request: Request, view: dict[str, Any], error: str = "") -> HTMLResponse:
+    chosen = view["selected_deck"]
+    leaf, parents = _selected_parts(chosen) if chosen else ("", "")
+    ctx: dict[str, Any] = {"v": view, "error": error, "leaf": leaf, "parents": parents,
+                           "tree": deck_tree(view["decks"], chosen if view["selected_exists"] else None),
+                           "stale_s": STALE_SNAPSHOT_S}
+    return dash.templates.TemplateResponse(request, "pi/flashcards.html", ctx, headers={"Cache-Control": "no-store"})
+
+
+async def _flash_run(request: Request, op: Callable[[], dict[str, Any]]) -> HTMLResponse:
+    """Run one picker operation on a thread and render the card; a refusal shows as a message on it."""
+    try:
+        return _flash_panel(request, await asyncio.to_thread(op))
+    except st.StudyError as exc:  # status() is a plain read: it cannot fail the way a write does
+        return _flash_panel(request, await asyncio.to_thread(study.status), error=exc.say)
+
+
+@router.get("/flashcards", response_class=HTMLResponse, include_in_schema=False)
+async def flashcards_panel(request: Request, rev: int | None = None, at: int | None = None) -> Any:
+    view = await asyncio.to_thread(study.status)
+    # 204 only while BOTH the revision and the snapshot time are what the page already shows: a refresh that found the
+    # same decks keeps `rev` but moves the time, and the page's "updated N ago" must follow it.
+    if rev is not None and rev == view["rev"] and at == int(view["decks_updated_at"]):
+        return Response(status_code=204)  # unchanged: the search box and the open groups stay as they are
+    return _flash_panel(request, view)
+
+
+@router.post("/flashcards/select", response_class=HTMLResponse, include_in_schema=False)
+async def flashcards_select(request: Request, deck: str = Form("")) -> Any:
+    return await _flash_run(request, lambda: study.select(deck, "phone"))
+
+
+@router.post("/flashcards/clear", response_class=HTMLResponse, include_in_schema=False)
+async def flashcards_clear(request: Request) -> Any:
+    return await _flash_run(request, lambda: study.clear("phone"))

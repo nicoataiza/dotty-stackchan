@@ -671,7 +671,7 @@ def test_apps_server_is_wired_to_the_dashboards_state_file_and_the_soul_names_it
 
 # ---- Anki by voice: on only while the sync key is in the profile .env -------------------------------------
 
-ANKI_TOOLS = ("anki_decks", "anki_start", "anki_check", "anki_grade", "anki_regrade_last", "anki_skip",
+ANKI_TOOLS = ("anki_decks", "anki_start", "anki_select_deck", "anki_check", "anki_grade", "anki_regrade_last", "anki_skip",
               "anki_status", "anki_stop")
 
 
@@ -684,6 +684,7 @@ def test_anki_is_off_without_the_sync_key_and_removed_again_when_it_goes(fake_ho
     assert r.returncode == 0, r.stderr
     anki = _servers(prof)["anki"]
     assert ao.MCP_REQUIRES_KEY not in anki and anki["env"]["STACKCHAN_ANKI_HKEY"] == "${STACKCHAN_ANKI_HKEY}"
+    assert anki["env"]["STACKCHAN_ANKI_STUDY_FILE"].endswith("/stackchan-repo/deploy/pi/data/state/anki-study.json")
     assert "anki=on" in r.stdout and "anki>=25,<27" in anki["args"] and "mcp>=1.2,<2" in anki["args"]
     soul = (prof / "SOUL.md").read_text()
     assert "Anki review" in soul and all(t in soul for t in ANKI_TOOLS)
@@ -707,7 +708,7 @@ def test_anki_server_file_marker_and_soul_cover_every_tool():
     assert cfg[ao.MCP_REQUIRES_KEY] == ["STACKCHAN_ANKI_HKEY"]
     assert cfg["args"][-1] == "${userHome}/stackchan-repo/hermes-mcp/anki/stackchan_anki/server.py"
     assert (ROOT / "hermes-mcp" / "anki" / "stackchan_anki" / "server.py").is_file()
-    assert set(cfg["env"]) == {"STACKCHAN_ANKI_HKEY", "STACKCHAN_ANKI_ENDPOINT"}  # never the password
+    assert set(cfg["env"]) == {"STACKCHAN_ANKI_HKEY", "STACKCHAN_ANKI_ENDPOINT", "STACKCHAN_ANKI_STUDY_FILE"}  # never the password
     assert "PASSWORD" not in str(cfg).upper()
     soul = (SRC / "soul" / "anki.md").read_text()
     for tool in ANKI_TOOLS:

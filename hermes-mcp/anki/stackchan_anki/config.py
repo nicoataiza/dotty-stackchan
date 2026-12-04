@@ -5,6 +5,7 @@ Everything comes from the environment (set by ``hermes-profile/mcp/anki.yaml`` f
 * ``STACKCHAN_ANKI_HKEY``      the sync key from the owner's login (never the password); absent = feature off
 * ``STACKCHAN_ANKI_ENDPOINT``  optional sync server URL (a local test server); empty = AnkiWeb
 * ``STACKCHAN_ANKI_DIR``       the local profile directory, default ``~/.local/share/stackchan-anki``
+* ``STACKCHAN_ANKI_STUDY_FILE`` the deck picker's shared state (selected deck, deck snapshot); empty = picker off
 
 ``Config`` never prints or logs the hkey: ``repr`` hides it.
 AI-drafted (Claude Sonnet 5.5); human review pending.
@@ -19,6 +20,7 @@ from typing import Mapping
 HKEY_ENV = "STACKCHAN_ANKI_HKEY"
 ENDPOINT_ENV = "STACKCHAN_ANKI_ENDPOINT"
 DIR_ENV = "STACKCHAN_ANKI_DIR"
+STUDY_ENV = "STACKCHAN_ANKI_STUDY_FILE"
 DEFAULT_DIR = "~/.local/share/stackchan-anki"
 
 
@@ -33,12 +35,15 @@ class Config:
     data_dir: Path
     hkey: str = field(default="", repr=False)  # a secret: kept out of repr and logs
     endpoint: str = ""
+    study_file: Path | None = None   # the deck picker's state file; None = no picker
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Config":
         env = os.environ if env is None else env
         data_dir = env_value(env, DIR_ENV) or DEFAULT_DIR
-        return cls(Path(data_dir).expanduser(), env_value(env, HKEY_ENV), env_value(env, ENDPOINT_ENV))
+        study = env_value(env, STUDY_ENV)
+        return cls(Path(data_dir).expanduser(), env_value(env, HKEY_ENV), env_value(env, ENDPOINT_ENV),
+                   Path(study).expanduser() if study else None)
 
     @property
     def enabled(self) -> bool:

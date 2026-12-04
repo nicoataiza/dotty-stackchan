@@ -13,6 +13,10 @@ Syncs: before the first use, when the last one is over 5 minutes old at ``start`
 5 minutes during a session (done just before a grade is recorded, so the previous card's undo is not needed
 any more), and at ``stop``. A failed sync never stops the review; the reviews stay local until the next one.
 Sync rules (download-only full syncs) live in ``syncer``. The collection closes after 30 idle minutes.
+
+Deck picker: whenever the collection is open and the decks are read (``decks``, ``start``, ``stop``, ``select_deck``,
+and ``refresh_snapshot`` every 30 minutes from ``tools``) the names and due counts are written to the state file shared
+with the dashboard and the robot. ``start`` with no deck uses the deck the owner picked there, when it still exists.
 AI-drafted (Claude Sonnet 5.5); human review pending.
 """
 from __future__ import annotations
@@ -27,9 +31,11 @@ from typing import Any, Callable
 
 from . import syncer
 from .cardtext import CardText, render_card
-from .compare import compare, normalize
+from .compare import compare
 from .config import Config
+from .deckmatch import find_deck
 from .store import CollectionBusy, CollectionLock, open_collection, read_state, write_state
+from .studylink import open_study
 
 log = logging.getLogger("stackchan_anki")
 
@@ -77,8 +83,11 @@ def make_auth(cfg: Config) -> Any:
 class Reviewer:
     def __init__(self, cfg: Config, *, clock: Callable[[], float] = time.time,
                  auth_factory: Callable[[Config], Any] = make_auth,
-                 opener: Callable[[Config, CollectionLock], Any] = open_collection) -> None:
+                 opener: Callable[[Config, CollectionLock], Any] = open_collection,
+                 study: Any = None) -> None:
+        """``study``: the deck picker state (``AnkiStudy``); by default the one ``cfg.study_file`` names, if any."""
         self.cfg, self._clock, self._auth_factory, self._opener = cfg, clock, auth_factory, opener
+        self._study = study if study is not None else open_study(cfg)
         self._mutex = threading.Lock()
         self._flock = CollectionLock(cfg.lock_path)
         self._col: Any = None
@@ -195,6 +204,7 @@ class Reviewer:
             result = self._sync()
         except syncer.SyncRefused as exc:
             return {"ok": False, "say": str(exc)}
+        self._publish(self._deck_rows())
         return {"ok": True, "result": result, "say": "Synced."}
 
     # -- decks -------------------------------------------------------------------------------
@@ -212,25 +222,30 @@ class Reviewer:
         walk(col.sched.deck_due_tree(), "")
         return rows
 
-    def _find_deck(self, wanted: str, rows: list[dict]) -> tuple[dict | None, str]:
-        """Match a spoken deck name (case-insensitive, then unique substring, ignoring ``::`` parents)."""
-        want = normalize(wanted)
-        if not want:
-            return None, ""
-        for test in (lambda r: normalize(r["name"]) == want,
-                     lambda r: normalize(r["name"].rsplit("::", 1)[-1]) == want,
-                     lambda r: want in normalize(r["name"])):
-            hits = [r for r in rows if test(r)]
-            if len(hits) == 1:
-                return hits[0], ""
-            if hits:
-                return None, "Which one: " + ", ".join(r["name"].replace("::", " then ") for r in hits[:5]) + "?"
-        return None, f"I couldn't find a deck called {wanted}."
+    # -- the deck picker -----------------------------------------------------------------------
+    def _publish(self, rows: list[dict]) -> None:
+        """Write the deck snapshot for the dashboard and the robot. Best effort: a review never fails over it."""
+        if self._study is None:
+            return
+        try:
+            self._study.update_decks([r for r in rows if r["name"] != "Default" or r["due"]])
+        except Exception as exc:  # noqa: BLE001 - the state file is a convenience, not the review
+            log.warning("deck snapshot not written (%s)", type(exc).__name__)
+
+    def _selected_row(self, rows: list[dict]) -> dict | None:
+        """The row of the deck the owner picked on the dashboard or robot, if it is still in the collection."""
+        if self._study is None:
+            return None
+        name = self._study.status()["selected_deck"]
+        return next((r for r in rows if r["name"] == name), None) if name else None
 
     @_serial
     def decks(self) -> dict:
         note = "" if self._last_sync else self._try_sync()
-        rows = [r for r in self._deck_rows() if r["name"] != "Default" or r["due"]]
+        all_rows = self._deck_rows()
+        self._publish(all_rows)
+        rows = [r for r in all_rows if r["name"] != "Default" or r["due"]]
+        picked = self._selected_row(rows)
         due = [r for r in rows if r["due"]]
         if not due:
             say = "Nothing is due in any deck." if rows else "There are no decks yet."
@@ -238,7 +253,9 @@ class Reviewer:
             shown = [f"{r['name'].replace('::', ' then ')} has {r['due']}" for r in due[:MAX_DECKS_SPOKEN]]
             more = len(due) - len(shown)
             say = "; ".join(shown) + (f"; and {_n(more, 'more deck')} with cards due" if more > 0 else "") + "."
-        return {"ok": True, "say": f"{note} {say}".strip(), "decks": rows}
+        if picked:
+            say += f" Your study deck is {picked['name'].replace('::', ' then ')}."
+        return {"ok": True, "say": f"{note} {say}".strip(), "decks": rows, "selected": picked["name"] if picked else None}
 
     # -- the review --------------------------------------------------------------------------
     def _queue(self) -> Any:
@@ -283,15 +300,18 @@ class Reviewer:
         stale = self._clock() - self._last_sync > SYNC_STALE_S
         note = self._try_sync() if stale else ""
         rows = self._deck_rows()
+        self._publish(rows)
         chosen = None
         if deck:
-            chosen, problem = self._find_deck(deck, rows)
+            chosen, problem = find_deck(deck, rows)
             if chosen is None:
                 return {"ok": False, "say": f"{note} {problem}".strip()}
-        else:
-            chosen = max(rows, key=lambda r: r["due"], default=None)
+        else:  # no deck named: the one the owner picked (dashboard or robot), else whichever has the most due
+            chosen = self._selected_row(rows)
+            deck = chosen["name"] if chosen else None
+            chosen = chosen or max(rows, key=lambda r: r["due"], default=None)
         if chosen is None or not chosen["due"]:
-            where = f"in {chosen['name']}" if deck and chosen else "in any deck"
+            where = f"in {chosen['name'].replace('::', ' then ')}" if deck and chosen else "in any deck"
             return {"ok": True, "done": True, "say": f"{note} Nothing is due {where}.".strip()}
         self._open().decks.select(chosen["id"])
         keep = self._results if self.active else []
@@ -404,9 +424,51 @@ class Reviewer:
         reviewed, right, missed = self._tally()
         left = self._left(self._queue()) if self.active else 0
         note = self._try_sync() if (reviewed or self._since_sync) else ""
+        self._publish(self._deck_rows())  # the counts changed with this review
         say = (f"Reviewed {reviewed}: {right} right, {missed} missed. {left} left in {self._deck_name}."
                if reviewed else "No cards were reviewed.")
         self._close()
         self._reset_session()
         return {"ok": True, "reviewed": reviewed, "right": right, "missed": missed, "left": left,
                 "say": f"{say} {note}".strip()}
+
+    @_serial
+    def select_deck(self, name: str) -> dict:
+        """The owner said which deck to study: remember it for ``start`` with no deck (also shown on the dashboard
+        and the robot). Matched like a spoken deck name; an unclear name asks which one."""
+        if self._study is None:
+            return {"ok": False, "say": "The deck picker isn't set up on this Pi."}
+        rows = self._deck_rows()
+        self._publish(rows)
+        chosen, problem = find_deck(name, rows)
+        if chosen is None:
+            return {"ok": False, "say": problem or "Which deck did you mean?"}
+        try:
+            self._study.select(chosen["name"], "voice")
+        except Exception as exc:  # noqa: BLE001 - the refusal carries a speakable sentence
+            return {"ok": False, "say": getattr(exc, "say", "I couldn't save that choice.")}
+        spoken = chosen["name"].replace("::", " then ")
+        return {"ok": True, "deck": chosen["name"], "due": chosen["due"],
+                "say": f"Okay, {spoken} is your study deck, with {_n(chosen['due'])} due."}
+
+    def refresh_snapshot(self) -> bool:
+        """Periodic housekeeping (every 30 minutes, from ``tools``): sync, write the deck snapshot, close the
+        collection. Returns True when a snapshot was written. It never waits: a tool call in progress, a review
+        running, or the collection open in another program (the flock) all mean "not now", and nothing is touched."""
+        if self._study is None or not self.cfg.enabled or not self._mutex.acquire(blocking=False):
+            return False
+        try:
+            if self.active:
+                return False  # start and stop of that review keep the snapshot fresh
+            if self._since_sync or self._clock() - self._last_sync > SYNC_STALE_S:
+                self._try_sync()
+            self._publish(self._deck_rows())
+            return True
+        except Busy:
+            log.info("snapshot refresh skipped: the collection is in use")
+            return False
+        finally:
+            if not self.active:
+                self._close()   # the owner's own Anki app (or the login script) can have it between refreshes
+                self._touch()   # no collection open: cancels the idle reaper
+            self._mutex.release()
