@@ -49,12 +49,11 @@ diff --git a/main/boards/common/esp_video.cc b/main/boards/common/esp_video.cc
 index 5229028..95ebb36 100644
 --- a/main/boards/common/esp_video.cc
 +++ b/main/boards/common/esp_video.cc
-@@ -392,9 +392,45 @@ EspVideo::EspVideo(const esp_video_init_config_t& config) {
+@@ -392,9 +392,44 @@ EspVideo::EspVideo(const esp_video_init_config_t& config) {
  #else
      ESP_LOGI(TAG, "Camera init success");
      streaming_on_ = true;
-+    hw_stream_ = true;
-+    StreamLocked(false);   // perf-tune.patch: idle until follow faces or a photo needs frames
++    hw_stream_ = true;   // perf-tune.patch (camera fix): the stream stays on from init, as before this patch
  #endif  // CONFIG_ESP_VIDEO_ENABLE_ISP_VIDEO_DEVICE
  }
  
@@ -86,10 +85,10 @@ index 5229028..95ebb36 100644
 +}
 +
 +void EspVideo::SetStreaming(bool on) {
-+    stream_wanted_.store(on);
-+    std::unique_lock<std::mutex> lock(cam_mutex_, std::try_to_lock);
-+    if (!lock.owns_lock()) return;   // a photo or a grab is running: a photo's end stops the stream, the tracker asks again
-+    StreamLocked(on);
++    // Camera fix (2026-12-06): stopping and restarting the stream left the GC0308 sending flat frames (every photo
++    // "blank 3 times", follow faces never saw a face; robot serial log). The stream now stays on: this is a no-op.
++    (void)on;
++    return;
 +}
 +
  EspVideo::~EspVideo() {
@@ -146,7 +145,7 @@ index 2466534..c2d7f6d 100644
      int video_fd_ = -1;
      bool streaming_on_ = false;
 +    bool hw_stream_ = false;                 // perf-tune.patch: the V4L2 stream is running (it is only on while follow faces or a photo needs it)
-+    std::atomic<bool> stream_wanted_{false};  // follow faces wants the stream to stay on between photos
++    std::atomic<bool> stream_wanted_{true};   // camera fix: true, so nothing stops the stream (see SetStreaming)
 +    bool StreamLocked(bool on);              // cam_mutex_ held
      struct MmapBuffer {
          void* start = nullptr;

@@ -85,12 +85,17 @@ def test_perf_tune_eye_tracking_is_off_by_default_has_a_switch_and_stops_the_str
     assert not removed(gaze) and sum('#include "display/hg_perf_logic.h"' in ln for ln in added(gaze).splitlines()) == 1
 
 
-def test_perf_tune_camera_stream_is_gated_safely():
+def test_perf_tune_camera_stream_stays_on():
+    # Camera fix (2026-12-06): gating the stream (STREAMOFF at init, STREAMON for a photo or follow faces) left the GC0308
+    # sending flat frames on the robot, so every photo was refused as blank. The stream must never be stopped again.
     cc = added(hunk(PERF, "main/boards/common/esp_video.cc"))
-    assert "VIDIOC_STREAMOFF" in cc and "VIDIOC_STREAMON" in cc and "VIDIOC_QBUF" in cc          # buffers are queued again before STREAMON
-    assert "std::try_to_lock" in cc                                                                # the Settings thread never waits on a photo
-    assert "StreamGuard" in cc and "stream_wanted_.load()" in cc and "600 * 1000" in cc            # photo: wake, settle on fresh frames, sleep again
-    assert "!hw_stream_" in cc                                                                     # GrabFrame refuses while the stream is off
+    h = added(hunk(PERF, "main/boards/common/esp_video.h"))
+    assert "StreamLocked(false);   // perf-tune.patch: idle" not in cc                            # nothing stops it at init
+    setter = cc[cc.index("void EspVideo::SetStreaming(bool on) {"):]
+    setter = setter[:setter.index("\n}")]
+    assert "StreamLocked" not in setter and "stream_wanted_.store" not in setter                    # SetStreaming is a no-op
+    assert "stream_wanted_{true}" in h                                                              # so the photo guard never stops it
+    assert "hw_stream_ = true;" in cc
     assert not [ln for ln in removed(hunk(PERF, "main/boards/common/esp_video.cc")).splitlines() if ln.strip() and "streaming_on_ || video_fd_ < 0" not in ln]
 
 

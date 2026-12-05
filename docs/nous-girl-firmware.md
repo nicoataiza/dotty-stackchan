@@ -578,3 +578,19 @@ The Flashcards page gets a green **Sync with AnkiWeb** button and a status line 
 
 **After flashing, check the serial log for**: `boot settled, overlay running`; opening Flashcards: `flashcards load: Done (stack high water N bytes free)`; pressing the button: `flashcards sync: Done` for the press itself, then `flashcards sync check: Done, done` (one line, or up to 8 `flashcards sync check: Done` lines while the Pi is still working), each with a stack mark that should stay comfortably above 1000 bytes (section 12 measured 4.4 KB free on the deck path; this adds one small frame); at most 8 `sync check` lines per press; no reboot loop; the app stays responsive while the Pi syncs. Flash with the section 11 commands, `--images` pointing at `jenny-sync-run1`; roll back to `jenny-perf-run1` with the same commands.
 
+
+## 15. Camera fix: the stream stays on (`jenny-camfix-run1`, flashed 2026-12-06)
+
+*AI-drafted (Claude Opus 5.5); human review pending.*
+
+**Symptom.** From `jenny-perf-run2` on (every build with the gated camera stream of `perf-tune.patch`), no photo reached the Pi. On `jenny-final-run2` the serial log showed every frame flat (`luma mean 28 sd x10 0 min 28 max 28 FLAT`), six frames per photo, so `take_photo` failed with "the camera gave no usable frame" in about 2 s; follow faces logged `face no` on every pass. Twice before that (2026-12-05 23:56 and 2026-12-06 04:56) the robot stopped answering MCP calls entirely after a photo request; no serial log exists for those, so their cause is not known.
+
+**Cause (by elimination, then confirmed on the robot).** The only camera change in `perf-tune.patch` was stopping the V4L2 stream after init (`StreamLocked(false)`) and restarting it for follow faces or a photo. After that STREAMOFF/STREAMON cycle the GC0308 delivered flat frames. Eye tracking on or off made no difference (the restart happens either way).
+
+**Fix.** `perf-tune.patch` keeps its other changes; in `esp_video.cc` the stream is no longer stopped at init and `SetStreaming` is a no-op, and in `esp_video.h` `stream_wanted_` starts `true`, so the photo's `StreamGuard` never stops it. The camera driver task is back to running constantly (the 5 to 6% of a core the gating saved). `tests/test_perf_diag_patches.py::test_perf_tune_camera_stream_stays_on` pins this.
+
+**Images**: `~/stackchan-fw-build/out/jenny-camfix-run1/` (`build.sh` from an empty `work-camfix1`; only `esp_video.cc`/`.h` differ from `jenny-final-run2`'s tree; no compiler warning). `SHA256SUMS` sha256 `f232cf50e696c4963d8c39c0e874f3c593409f04683da0076318aa7ebbfe81ef`; `xiaozhi.bin` `c7ee6fa597291e8d3ff1d32070a8edf16fc024b541f21a88d06785884907ee24`; partition table and `generated_assets.bin` identical to `jenny-final-run2`, so `--update` wrote the app only. Backup taken in the same run: `~/stackchan-robot-backup/20261206-052127` (restore with `flash_firmware.py --restore` on it).
+
+**Verified on the robot.** Boot log has no `camera stream off`; a voice "what do you see?" gave `photo: frame ... luma mean 29 sd x10 15 min 28 max 55` (not flat), `take_photo: done in 501 ms`, the Pi's sink kept the JPEG and the reply described the scene (a dark room at 5 am, which matched).
+
+**Not fixed here.** Internal SRAM still dips to about 620 bytes for under a second while MultiNet (`mn7_en`, the "Hey Jenny" detector) loads at boot; steady free is 55 to 65 KB. A lighter wake-word engine is the follow-up.
