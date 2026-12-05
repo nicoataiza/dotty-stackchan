@@ -18,8 +18,15 @@ decks".
 Deck names are the owner's data. They are kept verbatim (a selection must match a snapshot name exactly) but
 bounded: at most ``MAX_DECKS`` decks, ``NAME_MAX_BYTES`` UTF-8 bytes each, no control characters. A deck that
 does not fit is left out of the snapshot (it can still be named by voice). ``rev`` changes only when the
-selection or the deck list changes, never on a refresh that found the same thing, so a polling phone does not
-redraw for nothing. Stdlib only. AI-drafted (Claude Sonnet 5.5); human review pending.
+selection, the deck list or the sync status changes, never on a refresh that found the same thing, so a polling phone
+does not redraw for nothing.
+
+Sync button (dashboard, robot, voice): the phone and the robot cannot open the collection (the Anki server owns it), so
+they leave a **request** in this file (``request_sync``: ``sync_requested_at`` / ``sync_requested_by``) and the Anki
+server, which polls the file, runs the normal incremental sync and writes the **result** (``record_sync``:
+``last_sync_at`` / ``last_sync_result`` / ``last_sync_by``). A request is pending while ``sync_served_at`` differs
+from ``sync_requested_at``; asking again while one is pending changes nothing (duplicates coalesce). ``sync_wait``
+says the server is holding the request until a running review's own sync. Nothing here ever syncs. Stdlib only. AI-drafted (Claude Sonnet 5.5); human review pending.
 """
 from __future__ import annotations
 
@@ -45,6 +52,10 @@ MAX_DUE = 1_000_000
 MAX_FILE_BYTES = 64 * 1024
 LOCK_WAIT_S = 5.0
 SOURCES = ("", "phone", "robot", "voice")
+SYNC_RESULTS = ("", "ok", "network", "auth", "refused", "failed", "busy")   # "" = never synced
+SYNC_WAITS = ("", "review")
+SYNC_STALL_S = 90.0         # a request nobody has answered for this long: the Anki server is not running or is stuck
+SYNC_WAIT_STALL_S = 3600.0  # a request held for a review: the review's idle expiry is 30 minutes, so this is long gone
 
 
 class StudyError(Exception):
@@ -89,7 +100,9 @@ def _num(value: Any) -> float:
 def _coerce(raw: Any) -> dict[str, Any]:
     """A stored record checked field by field; anything odd is the empty record."""
     rec: dict[str, Any] = {"selected_deck": None, "selected_by": "", "selected_at": 0.0, "decks": [],
-                           "decks_updated_at": 0.0, "rev": 0}
+                           "decks_updated_at": 0.0, "rev": 0, "sync_requested_at": 0.0, "sync_requested_by": "",
+                           "sync_served_at": 0.0, "sync_wait": "", "last_sync_at": 0.0, "last_sync_result": "",
+                           "last_sync_by": ""}
     if not isinstance(raw, dict):
         return rec
     rev = raw.get("rev")
@@ -100,12 +113,38 @@ def _coerce(raw: Any) -> dict[str, Any]:
         rec["selected_deck"] = raw["selected_deck"]
         rec["selected_at"] = _num(raw.get("selected_at"))
         rec["selected_by"] = raw.get("selected_by") if raw.get("selected_by") in SOURCES else ""
+    rec["sync_requested_at"] = _num(raw.get("sync_requested_at"))
+    rec["sync_served_at"] = _num(raw.get("sync_served_at"))
+    if rec["sync_requested_at"]:
+        rec["sync_requested_by"] = raw.get("sync_requested_by") if raw.get("sync_requested_by") in SOURCES else ""
+        rec["sync_wait"] = raw.get("sync_wait") if raw.get("sync_wait") in SYNC_WAITS else ""
+    rec["last_sync_at"] = _num(raw.get("last_sync_at"))
+    if rec["last_sync_at"]:
+        rec["last_sync_result"] = raw.get("last_sync_result") if raw.get("last_sync_result") in SYNC_RESULTS else "failed"
+        rec["last_sync_by"] = raw.get("last_sync_by") if raw.get("last_sync_by") in SOURCES else ""
     return rec
+
+
+def sync_pending(rec: dict[str, Any]) -> bool:
+    """A sync was requested and the Anki server has not answered that request yet."""
+    return bool(rec["sync_requested_at"]) and rec["sync_requested_at"] != rec["sync_served_at"]
+
+
+def sync_state(rec: dict[str, Any], now: float) -> str:
+    """``idle`` | ``pending`` (asked, answer expected within seconds) | ``waiting`` (held until the running review
+    syncs) | ``stalled`` (asked long ago, nobody answered: the Anki server is down or stuck)."""
+    if not sync_pending(rec):
+        return "idle"
+    waited = now - rec["sync_requested_at"]
+    if rec["sync_wait"]:
+        return "stalled" if waited > SYNC_WAIT_STALL_S else "waiting"
+    return "stalled" if waited > SYNC_STALL_S else "pending"
 
 
 def view(rec: dict[str, Any], now: float) -> dict[str, Any]:
     """The public picture of a record: adds ``selected_exists`` / ``selected_due`` (looked up in the snapshot),
-    ``age_s`` (whole seconds since the snapshot was taken, None when there is none) and ``now``."""
+    ``age_s`` (whole seconds since the snapshot was taken, None when there is none), ``now`` and the sync picture:
+    ``sync_state`` (see ``sync_state``) and ``sync_age_s`` (whole seconds since the last sync attempt, None for never)."""
     due = {d["name"]: d["due"] for d in rec["decks"]}
     chosen = rec["selected_deck"]
     out = dict(rec)
@@ -113,6 +152,8 @@ def view(rec: dict[str, Any], now: float) -> dict[str, Any]:
     out["selected_due"] = due.get(chosen) if chosen else None
     out["age_s"] = int(max(0.0, now - rec["decks_updated_at"])) if rec["decks_updated_at"] else None
     out["now"] = now
+    out["sync_state"] = sync_state(rec, now)
+    out["sync_age_s"] = int(max(0.0, now - rec["last_sync_at"])) if rec["last_sync_at"] else None
     return out
 
 
@@ -251,6 +292,60 @@ class AnkiStudy:
             if rec["selected_deck"] == name:
                 return False
             rec.update(selected_deck=name, selected_by=source if source in SOURCES else "", selected_at=now)
+            return True
+
+        return self._transact(change)
+
+    # --- the sync button ---------------------------------------------------------------------
+    def request_sync(self, source: str = "") -> dict[str, Any]:
+        """Ask the Anki server for a sync now. A request already pending (and not stalled) is left as it is, so a
+        double tap or two devices asking at once make one sync. Never syncs by itself."""
+        def change(rec: dict[str, Any], now: float) -> bool:
+            if sync_state(rec, now) in ("pending", "waiting"):
+                return False
+            # a clock that has not moved since the last answer must still make a request that differs from it
+            stamp = math.nextafter(now, math.inf) if now <= rec["sync_served_at"] else now
+            rec.update(sync_requested_at=stamp, sync_requested_by=source if source in SOURCES else "", sync_wait="")
+            return True
+
+        return self._transact(change)
+
+    def hold_sync(self) -> bool:
+        """The Anki server cannot sync now (a review is running): note that the request waits for the review's own
+        sync. True when that changed anything (a pending request that was not already marked)."""
+        out = {"changed": False}
+
+        def change(rec: dict[str, Any], now: float) -> bool:
+            out["changed"] = sync_pending(rec) and rec["sync_wait"] != "review"
+            if out["changed"]:
+                rec["sync_wait"] = "review"
+            return out["changed"]
+
+        self._transact(change)
+        return out["changed"]
+
+    def serve_sync(self) -> dict[str, Any]:
+        """Mark the pending request answered without a new result (a sync a moment ago already covers it)."""
+        def change(rec: dict[str, Any], now: float) -> bool:
+            if not sync_pending(rec):
+                return False
+            rec.update(sync_served_at=rec["sync_requested_at"], sync_wait="")
+            return True
+
+        return self._transact(change)
+
+    def record_sync(self, result: str, by: str = "", started: float | None = None) -> dict[str, Any]:
+        """A sync attempt finished, for whatever reason (a request, a review, the 30-minute refresh): store its outcome
+        (``result`` is one of ``SYNC_RESULTS``; anything else is ``failed``). A pending request made no later than
+        ``started`` (any, when ``started`` is None) is answered by it, and its requester is who the sync is credited to."""
+        result = result if result in SYNC_RESULTS[1:] else "failed"
+
+        def change(rec: dict[str, Any], now: float) -> bool:
+            who = by if by in SOURCES else ""
+            if sync_pending(rec) and (started is None or rec["sync_requested_at"] <= started):
+                rec.update(sync_served_at=rec["sync_requested_at"], sync_wait="")
+                who = who or rec["sync_requested_by"]
+            rec.update(last_sync_at=now, last_sync_result=result, last_sync_by=who)
             return True
 
         return self._transact(change)

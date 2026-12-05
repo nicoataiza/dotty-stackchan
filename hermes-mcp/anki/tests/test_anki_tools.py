@@ -21,7 +21,7 @@ except ImportError:  # pragma: no cover
     HAVE_MCP = False
 
 NAMES = {"anki_decks", "anki_start", "anki_select_deck", "anki_check", "anki_grade", "anki_regrade_last", "anki_skip", "anki_status",
-         "anki_stop"}
+         "anki_stop", "anki_sync"}
 
 
 class Recorder:
@@ -52,6 +52,7 @@ class Recorder:
     ("anki_grade", {"ease": 3}, ("grade", ("",))),
     ("anki_regrade_last", {"ease": "again"}, ("regrade_last", ("again",))),
     ("anki_skip", {}, ("skip", ())),
+    ("anki_sync", {"junk": 1}, ("sync_flashcards", ())),
     ("anki_status", {}, ("status", ())),
     ("anki_stop", {}, ("stop", ())),
 ])
@@ -213,7 +214,7 @@ def test_every_server_tool_calls_through_to_tools_call(monkeypatch):
     monkeypatch.setattr(tools, "call", lambda tool, args, reviewer=None: seen.append((tool, args)) or {"ok": True, "say": tool})
     app = server.build_server()
     calls = {"anki_decks": {}, "anki_start": {"deck": "x"}, "anki_select_deck": {"name": "z"}, "anki_check": {"user_answer": "y"}, "anki_grade": {"ease": "good"},
-             "anki_regrade_last": {"ease": "again"}, "anki_skip": {}, "anki_status": {}, "anki_stop": {}}
+             "anki_regrade_last": {"ease": "again"}, "anki_skip": {}, "anki_sync": {}, "anki_status": {}, "anki_stop": {}}
     for name, args in calls.items():
         out = asyncio.run(app.call_tool(name, args))
         content = out[0] if isinstance(out, tuple) else out

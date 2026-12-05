@@ -33,8 +33,8 @@ Configuration (``data/.config.yaml``)::
         timeout_s: 60                    # first reply text, and each later read
         kid_mode_default: false          # used while the Kid Mode state file does not exist
         tool_indicator: true             # LED + thinking face + dashboard chip while a tool runs
-        tool_filler: true                # say "Let me check." before slow tools (web, calendar)
-        tool_filler_tools: [web_, calendar_]   # tool-name fragments that count as slow
+        tool_filler: true                # say "Let me check." before slow tools (web, calendar, flashcard sync)
+        tool_filler_tools: [web_, calendar_, anki_sync]   # tool-name fragments that count as slow
 
     Environment: ``STACKCHAN_ACTIVE_TOOL_FILE`` (chip file; unset = no chip),
     ``STACKCHAN_INDICATOR_LED`` (``0`` = leave the LED alone), ``STACKCHAN_INDICATOR_RGB``
@@ -51,6 +51,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -130,7 +131,9 @@ NOTHING_TO_SAY_LINE = f"{FALLBACK_EMOJI} Sorry, I have nothing to say to that."
 CAMERA_OFF_LINE = f"{FALLBACK_EMOJI} My camera is switched off in Kid Mode."
 TOOL_FAILED_SAY = "I couldn't do that."
 FILLER_SAY = f"{FACE_THINKING} Let me check. "
-DEFAULT_FILLER_TOOLS = ("web_", "calendar_")
+# anki_sync is the one Anki tool that is only a network round trip (seconds to AnkiWeb), so silence would feel like a hang; the review
+# tools stay quiet on purpose (a review has to feel instant, and anki_start's first sync is part of it).
+DEFAULT_FILLER_TOOLS = ("web_", "calendar_", "anki_sync")
 # What the robot says when Hermes cannot answer, by HermesError.kind.
 HERMES_DOWN_LINES = {
     "unreachable": "My brain is offline right now. Try again in a moment.",
@@ -365,6 +368,7 @@ class LLMProvider(LLMProviderBase):
             yield EMPTY_TURN_LINE
             return
         kid_mode = _read_kid_mode(self._kid_default)
+        started = time.monotonic()
         with self._turns.turn(session_id) as turn:
             if turn.superseded:
                 logger.info("HermesVoiceLLM: skipping a turn superseded by a newer utterance")
@@ -383,6 +387,9 @@ class LLMProvider(LLMProviderBase):
                         # answer: the indicator stays up until the first real chunk.
                         if first and not isinstance(chunk, ProviderText):
                             first = False
+                            # Latency evidence for `docker logs`: the LLM stage of the turn, from the
+                            # transcript arriving to the first spoken chunk (the filter buffers in Kid Mode).
+                            logger.info(f"HermesVoiceLLM: first reply chunk after {(time.monotonic() - started) * 1000:.0f} ms")
                             self._notify(self.on_reply_started, session_id)
                         yield chunk
             finally:

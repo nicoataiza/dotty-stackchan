@@ -27,15 +27,22 @@ _DOWNLOAD = frozenset({FULL_SYNC, FULL_DOWNLOAD})
 
 
 class SyncRefused(Exception):
-    """A sync was not done; the message is safe to say aloud."""
+    """A sync was not done; the message is safe to say aloud. ``code`` is the short class the dashboard and the robot
+    show (one of ``stackchan_apps.anki_study.SYNC_RESULTS``)."""
+    code = "failed"
 
 
 class FullUploadRefused(SyncRefused):
     """AnkiWeb asked for a full upload (or something unrecognised): refused by design."""
+    code = "refused"
 
 
 class SyncFailed(SyncRefused):
     """Network, login or server trouble."""
+
+    def __init__(self, message: str, code: str = "failed") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def full_download(col: Any, auth: Any) -> None:
@@ -53,7 +60,7 @@ def sync(col: Any, auth: Any, *, backup_dir: Path | None = None) -> tuple[str, s
     try:
         out = col.sync_collection(auth, False)
     except Exception as exc:  # noqa: BLE001 - turned into a spoken reason, never the backend's text
-        raise SyncFailed(_reason(exc)) from exc
+        raise _failed(exc) from exc
     endpoint = getattr(out, "new_endpoint", "") or ""
     if endpoint:
         auth.endpoint = endpoint
@@ -69,16 +76,16 @@ def sync(col: Any, auth: Any, *, backup_dir: Path | None = None) -> tuple[str, s
             col.create_backup(backup_folder=str(backup_dir), force=True, wait_for_completion=True)
         full_download(col, auth)
     except Exception as exc:  # noqa: BLE001
-        raise SyncFailed(_reason(exc)) from exc
+        raise _failed(exc) from exc
     return "downloaded", endpoint
 
 
-def _reason(exc: Exception) -> str:
+def _failed(exc: Exception) -> SyncFailed:
     kind = str(getattr(getattr(exc, "kind", None), "name", getattr(exc, "kind", "")) or "").upper()
     name = type(exc).__name__
     log.warning("sync failed (%s)", name)  # the class only: backend messages can carry URLs
     if "AUTH" in kind:
-        return "AnkiWeb did not accept the saved login. The owner needs to run the Anki login script again."
+        return SyncFailed("AnkiWeb did not accept the saved login. The owner needs to run the Anki login script again.", "auth")
     if name == "NetworkError" or "NETWORK" in kind or isinstance(exc, (OSError, TimeoutError)):
-        return "I couldn't reach the sync server."
-    return "The sync did not work."
+        return SyncFailed("I couldn't reach the sync server.", "network")
+    return SyncFailed("The sync did not work.")

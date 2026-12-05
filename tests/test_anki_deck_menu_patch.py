@@ -130,7 +130,7 @@ def test_host_tests_for_the_flashcard_logic_pass(tmp_path):
 @pytest.mark.skipif(not os.environ.get("NOUS_GIRL_CHECKOUT"), reason="set NOUS_GIRL_CHECKOUT to prove the patches apply to pristine dj7")
 def test_all_four_patches_apply_cleanly_to_pristine_dj7_through_build_sh(tmp_path):
     work = tmp_path / "work"
-    run = subprocess.run(["bash", str(BUILD / "build.sh"), os.environ["NOUS_GIRL_CHECKOUT"], str(work), "--prepare-only"],
+    run = subprocess.run(["bash", str(BUILD / "build.sh"), os.environ["NOUS_GIRL_CHECKOUT"], str(work), "--prepare-only", "--no-sync-patch"],
                          capture_output=True, text=True, env={**os.environ, "IDF_PATH": "/unused"})
     assert run.returncode == 0, run.stdout + run.stderr
     assert "FAILED" not in run.stdout + run.stderr and "fuzz" not in run.stdout and ".rej" not in run.stdout

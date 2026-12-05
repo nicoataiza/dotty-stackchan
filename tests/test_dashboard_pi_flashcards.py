@@ -55,12 +55,13 @@ def test_the_card_and_its_actions_need_the_login(env, study):
     assert anonymous.get(PANEL).status_code == 401
     assert anonymous.post(f"{PANEL}/select", data={"deck": "x"}).status_code in (401, 403)
     assert anonymous.post(f"{PANEL}/clear").status_code in (401, 403)
+    assert anonymous.post(f"{PANEL}/sync").status_code in (401, 403)
     assert tc((AUTH[0], "wrong password!!")).get(PANEL).status_code == 401
 
 
 def test_every_action_needs_the_csrf_token_and_a_refused_one_changes_nothing(client, page, study, env):
     study.update_decks(DECKS)
-    for action in ("select", "clear"):
+    for action in ("select", "clear", "sync"):
         assert client.post(f"{PANEL}/{action}", data={"deck": "Chess"}).status_code == 403
         assert client.post(f"{PANEL}/{action}", data={"deck": "Chess"}, headers={"X-CSRF-Token": "forged"}).status_code == 403
     assert stored(env)["selected_deck"] is None
@@ -259,3 +260,92 @@ def test_compose_gives_the_xiaozhi_and_dashboard_containers_the_hosts_state_file
     host = (root / "hermes-profile" / "mcp" / "anki.yaml").read_text()
     assert "STACKCHAN_ANKI_STUDY_FILE: ${userHome}/stackchan-repo/deploy/pi/data/state/anki-study.json" in host
     assert "COPY hermes-mcp/apps ./hermes-mcp/apps" in (root / "deploy" / "pi" / "Dockerfile.dashboard").read_text()
+
+
+# --- the Sync button ---------------------------------------------------------------------------------------------------------
+def test_the_card_offers_sync_and_says_never_synced_when_nothing_is_known(client, study):
+    html = client.get(PANEL).text
+    assert 'hx-post="/ui/pi/apps/flashcards/sync"' in html and ">Sync now<" in html and 'data-kind="idle"' in html
+    assert "Not synced yet." in html and "<button type=\"submit\" class=\"btn btn-outline ft-btn fc-sync-btn\">" in html
+    assert "sync my flashcards" in html and 'hx-trigger="every 5s' in html
+
+
+def test_pressing_sync_leaves_a_phone_request_and_shows_syncing(page, study, env):
+    r = page.post(f"{PANEL}/sync")
+    assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+    rec = stored(env)
+    assert rec["sync_requested_by"] == "phone" and rec["sync_requested_at"] > 0 and rec["last_sync_at"] == 0
+    assert 'data-kind="syncing"' in r.text and "Syncing…" in r.text and 'role="status"' in r.text
+    assert re.search(r'<button type="submit" class="btn btn-outline ft-btn fc-sync-btn" disabled>', r.text)   # not twice
+    assert 'hx-trigger="every 1s' in r.text                                                                    # watch for the answer
+
+
+def test_a_second_press_is_the_same_request(page, study, env):
+    page.post(f"{PANEL}/sync")
+    first = stored(env)
+    assert page.post(f"{PANEL}/sync").status_code == 200 and stored(env) == first
+
+
+def test_the_card_shows_the_answer_and_its_age_when_the_anki_server_has_written_it(client, study, clock):
+    study.request_sync("phone")
+    clock.now += 2
+    study.record_sync("ok", "", started=clock.now)
+    clock.now += 125
+    html = client.get(PANEL).text
+    assert 'data-kind="ok"' in html and "Synced <span data-age>2 min ago</span>" in html
+    assert re.search(r'<p class="fc-sync-line" role="status" data-age-s="125">', html) and "disabled" not in html.split("fc-sync-btn")[1][:20]
+    assert 'hx-trigger="every 5s' in html
+
+
+@pytest.mark.parametrize("result,words", [("network", "Couldn't reach AnkiWeb"), ("auth", "Run the Anki login script"),
+                                          ("refused", "which Jenny refuses"), ("failed", "The sync did not work"),
+                                          ("busy", "open in another program")])
+def test_each_failure_is_one_short_reason_with_when_it_was_tried(client, study, clock, result, words):
+    study.record_sync(result, "phone")
+    clock.now += 70
+    html = client.get(PANEL).text.replace("&#39;", "'")
+    assert 'data-kind="error"' in html and words in html and "Tried <span data-age>1 min ago</span>." in html
+    assert 'class="ico fc-warn"' in html
+
+
+def test_waiting_for_a_review_and_a_silent_server_are_said_plainly(client, study, clock):
+    study.request_sync("robot")
+    study.hold_sync()
+    html = client.get(PANEL).text
+    assert 'data-kind="idle"' in html and "A review is running." in html and "fc-sync-btn\" disabled" in html
+    study.serve_sync()
+    study.request_sync("robot")
+    clock.now += st.SYNC_STALL_S + 1
+    html = client.get(PANEL).text
+    assert 'data-kind="error"' in html and "isn't answering" in html.replace("&#39;", "'") and "data-age-s" not in html.split("fc-sync-line")[1].split("</p>")[0]
+    assert "disabled" not in html.split("fc-sync-btn")[1][:20]          # a stalled request can be asked again
+
+
+def test_the_poll_follows_the_sync_state_and_leaves_an_idle_card_alone(client, study):
+    study.update_decks(DECKS)
+    v = study.request_sync("phone")
+    at = int(v["decks_updated_at"])
+    assert client.get(PANEL, params={"rev": v["rev"] - 1, "at": at}).status_code == 200
+    assert client.get(PANEL, params={"rev": v["rev"], "at": at}).status_code == 204
+    study.record_sync("ok", "")
+    r = client.get(PANEL, params={"rev": v["rev"], "at": at})
+    assert r.status_code == 200 and "Synced" in r.text
+
+
+def test_a_storage_failure_on_sync_is_a_message_not_a_crash(page, study, monkeypatch):
+    monkeypatch.setattr(study, "_save", lambda rec: (_ for _ in ()).throw(st.StudyError("storage", "I couldn't save the flashcard settings.")))
+    r = page.post(f"{PANEL}/sync")
+    assert r.status_code == 200 and "couldn&#39;t save" in r.text
+
+
+def test_sync_line_covers_every_state_without_an_age_it_cannot_know():
+    base = {"sync_state": "idle", "sync_age_s": None, "last_sync_result": ""}
+    assert pi_apps.sync_line(base)["before"] == "Not synced yet."
+    assert pi_apps.sync_line({**base, "sync_age_s": 3, "last_sync_result": "ok"}) == {"kind": "ok", "before": "Synced ", "age_s": 3, "after": ""}
+    assert pi_apps.sync_line({**base, "sync_age_s": 3, "last_sync_result": "weird"})["before"] == pi_apps.SYNC_ERRORS["failed"]
+    assert pi_apps.sync_line({**base, "sync_state": "pending", "sync_age_s": 9})["age_s"] is None
+
+
+def test_the_sync_styles_respect_reduced_motion_and_keep_a_44px_target():
+    css = (bridge_app.Path(bridge_app.__file__).parent / "bridge" / "templates" / "dashboard_pi.html").read_text()
+    assert ".fc-sync-btn { min-height: 2.75rem" in css and "prefers-reduced-motion: reduce) { .fc-sync[data-kind=\"syncing\"]" in css

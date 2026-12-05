@@ -13,8 +13,14 @@ anything. The runbook, toolchain record and image checksums are in [`docs/nous-g
 | `focus-timer-overlay.patch` | the focus timer on her screen: countdown badge, local alert at zero, Pi polling (see below) |
 | `focus-timer-menu.patch` | Settings > Focus timer: presets 5, 15, 25, 50 min and Stop, sent to the Pi with a per-device key (see below) |
 | `anki-deck-menu.patch` | Settings > Flashcards: pick the Anki study deck from a scrollable list (applied fourth; `--no-anki-patch` leaves it out; see `docs/nous-girl-firmware.md` section 12) |
+| `anki-sync.patch` | the **Sync with AnkiWeb** button on that page (applied fifth, right after it; `--no-sync-patch` leaves it out; see `docs/nous-girl-firmware.md` section 14) |
+| `perf-tune.patch` | applied last by default (`--no-perf-patch` leaves it out): "Hey Jenny" becomes the only wake word (the Jarvis WakeNet model is no longer built into the assets image, so the `assets` partition must be written too), Eye tracking becomes a Settings > Head switch that is off by default and stops the camera stream when off (a photo wakes it for 0.6 s), and the tracker checks 8x less often while nobody is there; the round-1 LVGL `-O2` and 16 ms refresh and a trial codec trim were measured to do nothing and are gone (see `docs/nous-girl-firmware.md` section 13) |
+| `diag-measure.patch` | optional measurement build (`build.sh ... --diag`, never applied by default): an `HgDiag` log line set every 10 s with per-task CPU, LVGL refresh/flush timing, touch-to-frame latency, scheduler lateness and heap low-water marks, plus the flushed area per refresh and a top-N table of LVGL functions by self time (LVGL's profiler hooks, `main/display/hg_prof_hooks.h`) (section 13) |
 | `host-tests/test_hg_timer.cc` | host-side (g++) test of the overlay's pure logic; run by `tests/test_focus_timer_firmware_patch.py` |
 | `host-tests/test_hg_timer_menu.cc` | host-side test of the menu's pure logic (request, reply classes, page text, queue); run by `tests/test_focus_timer_menu_patch.py` |
+| `host-tests/test_hg_anki_sync.cc` | host-side test of the Sync button's pure logic (reply sync fields, request, texts, the bounded follow-up reads); run by `tests/test_anki_sync_menu_patch.py` on the header the two flashcard patches build |
+| `host-tests/test_hg_diag.cc` | host-side test of the measurement build's pure logic (statistics, CPU-share arithmetic, integer formatting, the profiler table); run by `tests/test_perf_diag_patches.py` |
+| `host-tests/test_hg_perf.cc` | host-side test of `perf-tune.patch`'s idle-throttle logic; run by `tests/test_perf_diag_patches.py` |
 
 ## What is not in this repository
 
@@ -36,7 +42,7 @@ outside git (`~/stackchan-fw-build/` is the convention here). The nous-girl chec
    IDF_PATH=~/esp/esp-idf-v6.1 deploy/robot/nous-girl-build/build.sh <NOUS_GIRL_CHECKOUT> ~/stackchan-fw-build/src-jenny
    ```
    The tree is built in `~/stackchan-fw-build/src-jenny/fw`. `build.sh` refuses to reuse an existing directory, so a build always starts from a clean copy.
-   `--prepare-only` stops after the copy, overlay and patch so you can inspect the tree; `--no-patch` builds stock dj7 ("Hey Nous-Girl"); `--no-timer-patch` applies only the wake-word patch (the previous Jenny build); `--no-menu-patch` stops after the overlay (`jenny-timer-run2`).
+   `--prepare-only` stops after the copy, overlay and patch so you can inspect the tree; `--no-patch` builds stock dj7 ("Hey Nous-Girl"); `--no-timer-patch` applies only the wake-word patch (the previous Jenny build); `--no-menu-patch` stops after the overlay (`jenny-timer-run2`). `--no-perf-patch` leaves out the performance tuning (the build before it is `jenny-anki-run1`); `--diag` adds the measurement patch.
 4. **Collect** the five images and their checksums:
    ```sh
    deploy/robot/nous-girl-build/collect.sh ~/stackchan-fw-build/src-jenny ~/stackchan-fw-build/out/jenny-run1

@@ -47,7 +47,7 @@ def test_render_selects_the_pi_stack_and_fills_placeholders():
     cfg = yaml.safe_load(rc.render((PI / "config.template.yaml").read_text(), VALUES))
     sel = cfg["selected_module"]
     assert (sel["ASR"], sel["LLM"], sel["TTS"], sel["VAD"]) == ("SenseVoiceOnnx", "HermesVoiceLLM", "LocalPiper", "SileroVAD")
-    assert cfg["ASR"]["SenseVoiceOnnx"]["num_threads"] == 2
+    assert cfg["ASR"]["SenseVoiceOnnx"]["num_threads"] == 4
     assert cfg["server"]["websocket"] == "ws://192.0.2.10:8000/xiaozhi/v1/"
     llm = cfg["LLM"]["OpenAICompat"]          # kept as the one-step rollback
     assert llm["url"] == "http://127.0.0.1:8650/v1" and llm["model"] == "hermes-agent"

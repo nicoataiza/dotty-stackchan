@@ -13,7 +13,7 @@ get() { hermes -p "$PROFILE" config get "$1" 2>/dev/null | head -1 | sed 's/^ */
 
 check "model.provider" "deepseek" "$(get model.provider)"
 check "model.default" "deepseek-flash" "$(get model.default)"
-check "agent.reasoning_overrides" "deepseek-flash: low" "$(get agent.reasoning_overrides)"
+check "agent.reasoning_overrides" "deepseek-flash: medium" "$(get agent.reasoning_overrides)"
 # Expected = the allow-list install.sh wrote (the overlay's list, plus `web` while a search key is set).
 want="$(python3 -c 'import sys, yaml; print(" ".join(sorted(yaml.safe_load(open(sys.argv[1]))["platform_toolsets"]["api_server"])))' \
   "$HERMES_HOME/profiles/$PROFILE/config.yaml" 2>/dev/null)"

@@ -1,0 +1,615 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8ae130c..1639fc0 100755
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -5,6 +5,10 @@ cmake_minimum_required(VERSION 3.16)
+ # Add this line to disable the specific warning
+ add_compile_options(-Wno-missing-field-initializers)
+ 
++# diag-measure.patch: LVGL's profiler header (CONFIG_LV_PROFILER_INCLUDE) is included by every component that includes lvgl.h,
++# so its directory has to be on every component's include path.
++add_compile_options("-I${CMAKE_CURRENT_LIST_DIR}/main/display")
++
+ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+ # "Trim" the build. Include the minimal set of components, main, and anything it depends on.
+ idf_build_set_property(MINIMAL_BUILD ON)
+diff --git a/main/boards/m5stack/core-s3/hg_diag.cc b/main/boards/m5stack/core-s3/hg_diag.cc
+new file mode 100644
+index 0000000..be007ec
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_diag.cc
+@@ -0,0 +1,314 @@
++// See hg_diag.h. Everything here is read-only observation; nothing changes how the robot behaves.
++#include "hg_diag.h"
++#include "hg_diag_logic.h"
++
++#include <esp_heap_caps.h>
++#include <esp_log.h>
++#include <esp_timer.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++#include <lvgl.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++
++#define TAG "HgDiag"
++
++namespace hg_diag {
++namespace {
++
++constexpr int64_t kStartAfterUs = 25LL * 1000 * 1000;   // after boot, wake-word init and the overlay's settle: never in the boot SRAM squeeze
++constexpr int kReportMs = 10000;
++constexpr int kProbeMs = 20;                             // the scheduler-lateness probe wakes at 50 Hz
++constexpr int kMaxTasks = 64;     // uxTaskGetSystemState returns 0 if the array is too small
++
++Stat g_refr;      // REFR_START -> REFR_READY, only refreshes that rendered something
++Stat g_strip;     // RENDER_START -> RENDER_READY (one strip of the draw buffer)
++Stat g_flushcb;   // FLUSH_START -> FLUSH_FINISH (byte swap + queueing the SPI transfer)
++Stat g_wait;      // FLUSH_WAIT_START -> FLUSH_WAIT_FINISH (LVGL spinning until the SPI DMA finished)
++Stat g_late;      // wake lateness of the priority-1 probe
++Stat g_seg_poll_read;     // finger seen by the 20 ms poll -> LVGL's input read
++Stat g_seg_read_render;   // LVGL's input read -> first strip rendering starts
++Stat g_seg_read_frame;    // LVGL's input read -> first refresh that rendered, finished
++Stat g_area;      // pixels flushed per refresh that rendered (sum of the flushed strips; the screen is 76800)
++std::atomic<uint32_t> g_full{0};          // refreshes that flushed at least 90% of the screen
++std::atomic<uint32_t> g_polled_n{0}, g_read_n{0}, g_polls{0}, g_poll_fail{0};   // touch-down edges seen by the 20 ms poll / by LVGL's input read
++ProfTable g_prof;                         // LVGL function times; touched only with the LVGL lock held
++std::atomic<bool> g_prof_on{false};
++Display* g_display = nullptr;
++std::atomic<uint32_t> g_refr_all{0};      // every REFR_START, including the empty ones
++std::atomic<uint32_t> g_strips{0};
++std::atomic<uint32_t> g_late50{0}, g_late100{0};
++
++// LVGL-task-only (single thread), no atomics needed.
++int64_t t_refr = 0, t_strip = 0, t_flush = 0, t_wait = 0;
++uint32_t refr_px = 0;
++bool refr_rendered = false;
++
++std::atomic<int64_t> t_polled{0}, t_read{0};   // touch-down stamps; 0 = none pending
++std::atomic<bool> pending_render{false};
++std::atomic<bool> last_polled{false}, last_read{false};
++
++void OnDisplayEvent(lv_event_t* e) {
++    const int64_t now = esp_timer_get_time();
++    switch (lv_event_get_code(e)) {
++        case LV_EVENT_REFR_START:
++            t_refr = now;
++            refr_rendered = false;
++            refr_px = 0;
++            g_refr_all.fetch_add(1, std::memory_order_relaxed);
++            break;
++        case LV_EVENT_RENDER_START:
++            t_strip = now;
++            refr_rendered = true;
++            if (pending_render.exchange(false) && t_read.load()) g_seg_read_render.Add(static_cast<uint32_t>(now - t_read.load()));
++            break;
++        case LV_EVENT_RENDER_READY:
++            g_strip.Add(static_cast<uint32_t>(now - t_strip));
++            g_strips.fetch_add(1, std::memory_order_relaxed);
++            break;
++        case LV_EVENT_FLUSH_START: {
++            t_flush = now;
++            const lv_area_t* a = static_cast<const lv_area_t*>(lv_event_get_param(e));
++            if (a) refr_px += static_cast<uint32_t>(lv_area_get_width(a)) * static_cast<uint32_t>(lv_area_get_height(a));
++            break;
++        }
++        case LV_EVENT_FLUSH_FINISH: g_flushcb.Add(static_cast<uint32_t>(now - t_flush)); break;
++        case LV_EVENT_FLUSH_WAIT_START: t_wait = now; break;
++        case LV_EVENT_FLUSH_WAIT_FINISH: g_wait.Add(static_cast<uint32_t>(now - t_wait)); break;
++        case LV_EVENT_REFR_READY:
++            if (refr_rendered) {
++                g_refr.Add(static_cast<uint32_t>(now - t_refr));
++                g_area.Add(refr_px);
++                if (refr_px >= 69120) g_full.fetch_add(1, std::memory_order_relaxed);
++                const int64_t r = t_read.exchange(0);
++                if (r) {
++                    g_seg_read_frame.Add(static_cast<uint32_t>(now - r));
++                    pending_render.store(false);
++                }
++            }
++            break;
++        default: break;
++    }
++}
++
++struct Snap { char name[configMAX_TASK_NAME_LEN]; uint32_t runtime; int core; };
++
++// Per-core busy list: "name pct" for the heaviest tasks of one core since the previous sample.
++void LogCpu(const TaskStatus_t* now, int n, const Snap* prev, int prev_n, uint32_t dt_total) {
++    if (dt_total == 0) return;
++    struct Row { const char* name; uint32_t pct10; int core; };   // pct10: tenths of a percent of one core
++    Row rows[kMaxTasks];
++    int m = 0;
++    for (int i = 0; i < n && m < kMaxTasks; ++i) {
++        uint32_t before = 0;
++        for (int j = 0; j < prev_n; ++j)
++            if (strncmp(prev[j].name, now[i].pcTaskName, configMAX_TASK_NAME_LEN) == 0) { before = prev[j].runtime; break; }
++        const uint32_t d = now[i].ulRunTimeCounter - before;
++#if CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID   // the diag patch turns this on (it adds one field to each task record)
++        const int core = now[i].xCoreID > 1 ? -1 : static_cast<int>(now[i].xCoreID);   // tskNO_AFFINITY shows as -1
++#else
++        const int core = -1;
++#endif
++        rows[m++] = {now[i].pcTaskName, Pct10(d, dt_total), core};
++    }
++    std::sort(rows, rows + m, [](const Row& a, const Row& b) { return a.pct10 > b.pct10; });
++    for (int core = 0; core <= 1; ++core) {
++        // "IDLEn" only ever runs on core n, so the core's busy share is 100 minus its idle share.
++        uint32_t idle = 0;
++        for (int i = 0; i < m; ++i)
++            if (strncmp(rows[i].name, core ? "IDLE1" : "IDLE0", 5) == 0) idle = rows[i].pct10;
++        char line[200];
++        int len = snprintf(line, sizeof(line), "cpu%d busy " HG_PCF "%% |", core, HG_PC(BusyPct10(idle)));
++        int shown = 0;
++        for (int i = 0; i < m && shown < 7 && len < static_cast<int>(sizeof(line)) - 24; ++i) {
++            if (rows[i].core != core || rows[i].pct10 < 5 || strncmp(rows[i].name, "IDLE", 4) == 0) continue;
++            len += snprintf(line + len, sizeof(line) - len, " %s " HG_PCF, rows[i].name, HG_PC(rows[i].pct10));
++            ++shown;
++        }
++        ESP_LOGI(TAG, "%s", line);
++    }
++    // Tasks without a core pin (they run on whichever core is free).
++    char line[200];
++    int len = snprintf(line, sizeof(line), "unpinned |");
++    int shown = 0;
++    for (int i = 0; i < m && shown < 7 && len < static_cast<int>(sizeof(line)) - 24; ++i) {
++        if (rows[i].core != -1 || rows[i].pct10 < 5) continue;
++        len += snprintf(line + len, sizeof(line) - len, " %s " HG_PCF, rows[i].name, HG_PC(rows[i].pct10));
++        ++shown;
++    }
++    if (shown) ESP_LOGI(TAG, "%s", line);
++}
++
++// Top LVGL functions by self time since the last report (needs the profiler hooks, see hg_prof_hooks.h).
++void LogProf() {
++    ProfTable::Row rows[12];
++    int n = 0;
++    uint32_t lost = 0;
++    {
++        DisplayLockGuard lock(g_display);
++        n = g_prof.Take(rows, 12);
++        lost = g_prof.Lost();
++    }
++    for (int i = 0; i < n; ++i)
++        ESP_LOGI(TAG, "prof %-34s self %5u ms  calls %6u  incl %5u ms", rows[i].tag, (unsigned)(rows[i].self_us / 1000), (unsigned)rows[i].calls,
++                 (unsigned)(rows[i].incl_us / 1000));
++    if (lost) ESP_LOGW(TAG, "prof: %u profiler records lost (stack or table full)", (unsigned)lost);
++}
++
++void Report(TaskStatus_t* now, Snap* prev, int* prev_n, uint32_t* prev_total) {
++    uint32_t total = 0;
++    const int n = uxTaskGetSystemState(now, kMaxTasks, &total);
++    if (n > 0 && *prev_n >= 0) LogCpu(now, n, prev, *prev_n, total - *prev_total);
++    for (int i = 0; i < n; ++i) {
++        strncpy(prev[i].name, now[i].pcTaskName, sizeof(prev[i].name) - 1);
++        prev[i].name[sizeof(prev[i].name) - 1] = 0;
++        prev[i].runtime = now[i].ulRunTimeCounter;
++        prev[i].core = now[i].xCoreID;
++    }
++    *prev_n = n;
++    *prev_total = total;
++
++    uint32_t rn, ra, rm, sn, sa, sm, fn, fa, fm, wn, wa, wm, ln, la, lm;
++    g_refr.Take(&rn, &ra, &rm);
++    g_strip.Take(&sn, &sa, &sm);
++    g_flushcb.Take(&fn, &fa, &fm);
++    g_wait.Take(&wn, &wa, &wm);
++    g_late.Take(&ln, &la, &lm);
++    const uint32_t all = g_refr_all.exchange(0);
++    const uint32_t strips = g_strips.exchange(0);
++    // wait share: how much of the refresh time LVGL spent spinning on the previous SPI transfer.
++    const uint32_t refr_total_ms = static_cast<uint32_t>(static_cast<uint64_t>(ra) * rn / 1000);
++    const uint32_t wait_total_ms = static_cast<uint32_t>(static_cast<uint64_t>(wa) * wn / 1000);
++    ESP_LOGI(TAG, "lvgl: refreshes %u (rendered %u) avg " HG_MSF " max " HG_MSF " ms | strips %u avg " HG_MSF " max " HG_MSF " ms | flush-cb avg " HG_MSF " max " HG_MSF
++             " | flush-wait n %u avg " HG_MSF " max " HG_MSF " ms = %u of %u refresh-ms",
++             (unsigned)all, (unsigned)rn, HG_MS(ra), HG_MS(rm), (unsigned)strips, HG_MS(sa), HG_MS(sm), HG_MS(fa), HG_MS(fm), (unsigned)wn, HG_MS(wa), HG_MS(wm),
++             (unsigned)wait_total_ms, (unsigned)refr_total_ms);
++    uint32_t pn, pa, pm, qn, qa, qm, tn, ta, tm;
++    g_seg_poll_read.Take(&pn, &pa, &pm);
++    g_seg_read_render.Take(&qn, &qa, &qm);
++    g_seg_read_frame.Take(&tn, &ta, &tm);
++    const uint32_t polled = g_polled_n.exchange(0), reads = g_read_n.exchange(0);
++    uint32_t an, aa, am;
++    g_area.Take(&an, &aa, &am);
++    ESP_LOGI(TAG, "area: %u rendered refreshes, flushed px avg %u max %u of 76800, full-screen (>=90%%) %u", (unsigned)an, (unsigned)aa, (unsigned)am,
++             (unsigned)g_full.exchange(0));
++    ESP_LOGI(TAG, "touch events: %u polls (%u failed reads), finger down %u, read by LVGL %u", (unsigned)g_polls.exchange(0), (unsigned)g_poll_fail.exchange(0),
++             (unsigned)polled, (unsigned)reads);
++    if (pn || qn || tn)
++        ESP_LOGI(TAG, "touch (avg/max ms): poll->read " HG_MSF "/" HG_MSF " (n %u) | read->render-start " HG_MSF "/" HG_MSF " (n %u) | read->frame-done " HG_MSF "/" HG_MSF " (n %u)",
++                 HG_MS(pa), HG_MS(pm), (unsigned)pn, HG_MS(qa), HG_MS(qm), (unsigned)qn, HG_MS(ta), HG_MS(tm), (unsigned)tn);
++    LogProf();
++    ESP_LOGI(TAG, "sched: prio-1 task wake lateness avg " HG_MSF " max " HG_MSF " ms (n %u), >50 ms: %u, >100 ms: %u",
++             HG_MS(la), HG_MS(lm), (unsigned)ln, (unsigned)g_late50.exchange(0), (unsigned)g_late100.exchange(0));
++    ESP_LOGI(TAG, "heap: internal free %u min %u largest %u | dma largest %u | psram free %u min %u largest %u",
++             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
++             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
++             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
++             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM),
++             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
++}
++
++// One task, priority 1 (the same as LVGL, the main task and the focus-timer task), on core 0: it is both the
++// sampler and the scheduler-lateness probe. If core 0 is starved, its own wake-ups are late, and that is the number.
++void Task(void*) {
++    TaskStatus_t* now = static_cast<TaskStatus_t*>(heap_caps_malloc(sizeof(TaskStatus_t) * kMaxTasks, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
++    Snap* prev = static_cast<Snap*>(heap_caps_malloc(sizeof(Snap) * kMaxTasks, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
++    if (!now || !prev) {
++        ESP_LOGE(TAG, "no memory for the sampler");
++        heap_caps_free(now);
++        heap_caps_free(prev);
++        vTaskDelete(nullptr);
++        return;
++    }
++    g_prof_on.store(true);   // the profiler hooks stay idle until the sampler runs, so boot is untouched
++    int prev_n = -1;
++    uint32_t prev_total = 0;
++    uxTaskGetSystemState(now, kMaxTasks, &prev_total);   // baseline, so the first report covers exactly one window
++    ESP_LOGI(TAG, "measurement build: reporting every %d s (cpu %% is of one core)", kReportMs / 1000);
++    int64_t next_report = esp_timer_get_time() + kReportMs * 1000LL;
++    for (;;) {
++        const int64_t want = esp_timer_get_time() + kProbeMs * 1000LL;
++        vTaskDelay(pdMS_TO_TICKS(kProbeMs));
++        const int64_t late = esp_timer_get_time() - want;
++        if (late >= 0) {
++            g_late.Add(static_cast<uint32_t>(late));
++            if (late > 50000) g_late50.fetch_add(1);
++            if (late > 100000) g_late100.fetch_add(1);
++        }
++        if (esp_timer_get_time() >= next_report) {
++            Report(now, prev, &prev_n, &prev_total);
++            next_report += kReportMs * 1000LL;
++        }
++    }
++}
++
++void StartTask(void*) {
++    // The esp_timer task calls this once, 25 s after boot, so the sampler's stack is never taken from the boot-time internal
++    // SRAM squeeze (min free was 4.8 KB during the wake-word init). The stack must be internal (see hg_timer_overlay.cc).
++    if (xTaskCreatePinnedToCore(Task, "hg_diag", 4096, nullptr, 1, nullptr, 0) != pdPASS) ESP_LOGE(TAG, "could not start the sampler");
++}
++
++}  // namespace
++
++void TouchPolled(bool read_ok, bool pressed) {
++    g_polls.fetch_add(1, std::memory_order_relaxed);
++    if (!read_ok) {
++        g_poll_fail.fetch_add(1, std::memory_order_relaxed);
++        return;   // a failed read says nothing about the finger
++    }
++    if (pressed && !last_polled.exchange(true)) {
++        g_polled_n.fetch_add(1, std::memory_order_relaxed);
++        t_polled.store(esp_timer_get_time());
++    } else if (!pressed) {
++        last_polled.store(false);
++    }
++}
++
++void TouchRead(bool pressed) {
++    if (pressed && !last_read.exchange(true)) {
++        g_read_n.fetch_add(1, std::memory_order_relaxed);
++        const int64_t now = esp_timer_get_time();
++        const int64_t p = t_polled.exchange(0);
++        if (p) g_seg_poll_read.Add(static_cast<uint32_t>(now - p));
++        t_read.store(now);
++        pending_render.store(true);
++    } else if (!pressed) {
++        last_read.store(false);
++    }
++}
++
++void Start(Display* display) {
++    static bool started = false;
++    if (started || display == nullptr) return;
++    started = true;
++    g_display = display;
++    {
++        DisplayLockGuard lock(display);
++        lv_display_t* disp = lv_display_get_default();
++        if (disp != nullptr) {
++            const lv_event_code_t codes[] = {LV_EVENT_REFR_START, LV_EVENT_REFR_READY, LV_EVENT_RENDER_START, LV_EVENT_RENDER_READY,
++                                             LV_EVENT_FLUSH_START, LV_EVENT_FLUSH_FINISH, LV_EVENT_FLUSH_WAIT_START,
++                                             LV_EVENT_FLUSH_WAIT_FINISH};
++            for (lv_event_code_t c : codes) lv_display_add_event_cb(disp, OnDisplayEvent, c, nullptr);
++        }
++    }
++    static esp_timer_handle_t timer = nullptr;
++    esp_timer_create_args_t a = {};
++    a.callback = StartTask;
++    a.name = "hg_diag_start";
++    if (esp_timer_create(&a, &timer) == ESP_OK) esp_timer_start_once(timer, kStartAfterUs);
++}
++
++}  // namespace hg_diag
++
++// LVGL profiler hooks (see hg_prof_hooks.h). LVGL calls them with its own lock held, from whichever task is rendering.
++extern "C" void hg_prof_begin(const char* tag) {
++    if (hg_diag::g_prof_on.load(std::memory_order_relaxed)) hg_diag::g_prof.Enter(tag, esp_timer_get_time());
++}
++extern "C" void hg_prof_end(const char* tag) {
++    if (hg_diag::g_prof_on.load(std::memory_order_relaxed)) hg_diag::g_prof.Leave(tag, esp_timer_get_time());
++}
+diff --git a/main/boards/m5stack/core-s3/hg_diag.h b/main/boards/m5stack/core-s3/hg_diag.h
+new file mode 100644
+index 0000000..7eac39a
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_diag.h
+@@ -0,0 +1,18 @@
++// Optional measurement build (diag-measure.patch): where does the time go on the robot? Logs every 10 s on the "HgDiag"
++// tag: per-task CPU use, LVGL refresh / render / flush timing, touch-to-frame latency, scheduler lateness of a
++// priority-1 task, and heap low-water marks. It changes no behaviour (the numbers are read, never acted on) and
++// is not part of the default build.
++#pragma once
++
++#include "display/display.h"
++
++namespace hg_diag {
++
++// Registers the LVGL display listeners and starts the sampler after boot has settled. Call once, after the display exists.
++void Start(Display* display);
++
++// Touch timestamps, for the segments poll -> LVGL read -> first rendered frame. Cheap, any task.
++void TouchPolled(bool read_ok, bool pressed);   // one result of the board's 20 ms touch poll: did the read work, is a finger down
++void TouchRead(bool pressed);     // LVGL's input read callback returned this state
++
++}  // namespace hg_diag
+diff --git a/main/boards/m5stack/core-s3/hg_diag_logic.h b/main/boards/m5stack/core-s3/hg_diag_logic.h
+new file mode 100644
+index 0000000..5689be7
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_diag_logic.h
+@@ -0,0 +1,122 @@
++// Pure logic of the measurement build (no ESP-IDF, no LVGL): running statistics, CPU-share arithmetic and the integer
++// formatting the HgDiag log lines use. Host-tested (tests/test_diag_measure_patch.py).
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++
++namespace hg_diag {
++
++// A running count / sum / max of microsecond samples. One writer, one reader: relaxed atomics are enough.
++struct Stat {
++    std::atomic<uint32_t> n{0}, sum{0}, max{0};
++    void Add(uint32_t us) {
++        n.fetch_add(1, std::memory_order_relaxed);
++        sum.fetch_add(us, std::memory_order_relaxed);
++        if (us > max.load(std::memory_order_relaxed)) max.store(us, std::memory_order_relaxed);
++    }
++    // Read and reset: count, average and maximum in microseconds (average 0 when there were no samples).
++    void Take(uint32_t* count, uint32_t* avg_us, uint32_t* max_us) {
++        *count = n.exchange(0);
++        const uint32_t s = sum.exchange(0);
++        *max_us = max.exchange(0);
++        *avg_us = *count ? s / *count : 0;
++    }
++};
++
++// Tenths of a percent of one core: `delta` of `total` microseconds. FreeRTOS run-time counters are 32-bit and wrap, so both
++// are unsigned differences. 0 when the window is empty; capped at 100.0% (a task cannot run more than the wall clock).
++inline uint32_t Pct10(uint32_t delta, uint32_t total) {
++    if (total == 0) return 0;
++    const uint64_t p = 1000ULL * delta / total;
++    return p > 1000 ? 1000 : static_cast<uint32_t>(p);
++}
++
++// A core's busy share from its idle task's share (both in tenths of a percent).
++inline uint32_t BusyPct10(uint32_t idle_pct10) { return idle_pct10 >= 1000 ? 0 : 1000 - idle_pct10; }
++
++// Integer-only formatting (this libc build has no float printf): microseconds as "ms.hh", tenths of a percent as "p.t".
++#define HG_MS(us) static_cast<unsigned>((us) / 1000), static_cast<unsigned>(((us) % 1000) / 10)
++#define HG_MSF "%u.%02u"
++#define HG_PC(p10) static_cast<unsigned>((p10) / 10), static_cast<unsigned>((p10) % 10)
++#define HG_PCF "%u.%u"
++
++
++// Where the time goes inside LVGL: a table of (function tag -> calls, self time, inclusive time), fed by LVGL's own profiler
++// hooks (LV_PROFILER_*_BEGIN / END, redirected to Enter / Leave by hg_prof_hooks.h). Called only under the LVGL lock, so it is
++// single-threaded. Self time is the inclusive time minus the time spent in profiled callees.
++class ProfTable {
++public:
++    static constexpr int kStack = 32;
++    static constexpr int kRows = 64;
++    struct Row {
++        const char* tag = nullptr;
++        uint32_t calls = 0, self_us = 0, incl_us = 0;
++    };
++
++    void Enter(const char* tag, int64_t now_us) {
++        if (depth_ >= kStack) { ++overflow_; return; }
++        st_[depth_++] = Frame{tag, now_us, 0};
++    }
++
++    // Closes the innermost frame with this tag (and any frames left open above it, which ended early); ignored if there is none.
++    void Leave(const char* tag, int64_t now_us) {
++        int i = depth_ - 1;
++        while (i >= 0 && st_[i].tag != tag) --i;                       // the same pointer, nearly always
++        if (i < 0) { i = depth_ - 1; while (i >= 0 && !Same(st_[i].tag, tag)) --i; }
++        if (i < 0) return;
++        while (depth_ - 1 >= i) Close(now_us);
++    }
++
++    // The `max_n` rows with the most self time, descending; clears the table (open frames stay open).
++    int Take(Row* out, int max_n) {
++        int n = 0;
++        for (int r = 0; r < nrows_; ++r) {
++            int pos = n < max_n ? n++ : max_n;
++            if (pos == max_n) {
++                if (max_n == 0 || rows_[r].self_us <= out[max_n - 1].self_us) continue;
++                pos = max_n - 1;
++            }
++            while (pos > 0 && out[pos - 1].self_us < rows_[r].self_us) { out[pos] = out[pos - 1]; --pos; }
++            out[pos] = rows_[r];
++        }
++        nrows_ = 0;
++        return n;
++    }
++
++    int Depth() const { return depth_; }
++    uint32_t Lost() const { return overflow_ + lost_rows_; }
++
++private:
++    // Tags are __func__ or string literals: equal pointers in the common case, equal text when the linker did not merge them.
++    static bool Same(const char* a, const char* b) { return a == b || std::strcmp(a, b) == 0; }
++    struct Frame { const char* tag; int64_t t0; int64_t child; };
++
++    void Close(int64_t now_us) {
++        const Frame f = st_[--depth_];
++        const int64_t incl = now_us > f.t0 ? now_us - f.t0 : 0;
++        const int64_t self = incl > f.child ? incl - f.child : 0;
++        if (depth_ > 0) st_[depth_ - 1].child += incl;
++        Row* row = nullptr;
++        for (int r = 0; r < nrows_ && !row; ++r)
++            if (rows_[r].tag == f.tag) row = &rows_[r];                // pointer match first: no strcmp on the hot path
++        for (int r = 0; r < nrows_ && !row; ++r)
++            if (Same(rows_[r].tag, f.tag)) row = &rows_[r];
++        if (!row) {
++            if (nrows_ >= kRows) { ++lost_rows_; return; }
++            row = &rows_[nrows_++];
++            *row = Row{f.tag, 0, 0, 0};
++        }
++        ++row->calls;
++        row->self_us += static_cast<uint32_t>(self);
++        row->incl_us += static_cast<uint32_t>(incl);
++    }
++
++    Frame st_[kStack];
++    Row rows_[kRows];
++    int depth_ = 0, nrows_ = 0;
++    uint32_t overflow_ = 0, lost_rows_ = 0;
++};
++
++}  // namespace hg_diag
+diff --git a/main/boards/m5stack/core-s3/m5stack_core_s3.cc b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
+index 1c98ee4..6c91a9c 100644
+--- a/main/boards/m5stack/core-s3/m5stack_core_s3.cc
++++ b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
+@@ -38,6 +38,7 @@
+ #include "hg_dj_logic.h"   // v3.6.7-dj tap vs swipe, DJ buttons
+ #include "hg_meme_overlay.h"   // v3.6.7-dj6 full-screen meme (self.screen.show_image)
+ #include "hg_timer_overlay.h"  // focus-timer badge + alert (polls the Pi)
++#include "hg_diag.h"   // measurement build only (diag-measure.patch)
+ #include <cJSON.h>
+ #include <esp_heap_caps.h>
+ #include <esp_random.h>
+@@ -773,6 +774,7 @@ private:
+         const bool ok = ft6336_->LastReadOk();
+         const int64_t now_ms = esp_timer_get_time() / 1000;
+ 
++        hg_diag::TouchPolled(ok, ok && touch_point.num > 0);   // counts every poll, good or failed, and the finger
+         // ★ 同步给 LVGL 输入设备（缓存坐标，read_cb 只读缓存）
+         //   v3.6.7-dj5: a failed read keeps the last state (no fake release)
+         if (ok) {
+@@ -874,6 +876,7 @@ private:
+             return;
+         }
+         // ★ 只读缓存（无 I2C —— I2C 会阻塞 LVGL 任务）
++        hg_diag::TouchRead(self->lvgl_touch_pressed_.load());
+         if (self->lvgl_touch_pressed_.load()) {
+             data->state   = LV_INDEV_STATE_PRESSED;
+             data->point.x = self->lvgl_touch_x_.load();
+@@ -1098,6 +1101,7 @@ public:
+             };
+             hg_timer::Start(GetDisplay(), std::move(th));
+         }
++        hg_diag::Start(GetDisplay());   // measurement build only: logs "HgDiag" lines every 10 s
+         // headphone-girl v3.5: vowel lip sync, talking lights, party face
+         hg_lip::Start();
+         hg_eq_task::Start();   // v3.6.7-dj2: idle until the DJ screen shows
+diff --git a/main/display/hg_prof_hooks.h b/main/display/hg_prof_hooks.h
+new file mode 100644
+index 0000000..7ac66fe
+--- /dev/null
++++ b/main/display/hg_prof_hooks.h
+@@ -0,0 +1,21 @@
++// Measurement build only (diag-measure.patch): redirects LVGL's profiler macros to hg_prof_begin / hg_prof_end
++// (hg_diag.cc), which aggregate self and inclusive time per LVGL function. Pulled in through CONFIG_LV_PROFILER_INCLUDE.
++#pragma once
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++void hg_prof_begin(const char* tag);
++void hg_prof_end(const char* tag);
++#ifdef __cplusplus
++}
++#endif
++
++#undef LV_PROFILER_BEGIN
++#undef LV_PROFILER_END
++#undef LV_PROFILER_BEGIN_TAG
++#undef LV_PROFILER_END_TAG
++#define LV_PROFILER_BEGIN hg_prof_begin(__func__)
++#define LV_PROFILER_END hg_prof_end(__func__)
++#define LV_PROFILER_BEGIN_TAG(tag) hg_prof_begin(tag)
++#define LV_PROFILER_END_TAG(tag) hg_prof_end(tag)
+diff --git a/sdkconfig b/sdkconfig
+index e86edb3..b207b85 100644
+--- a/sdkconfig
++++ b/sdkconfig
+@@ -2843,8 +2843,7 @@ CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+ CONFIG_FREERTOS_USE_STATS_FORMATTING_FUNCTIONS=y
+ # default:
+ # CONFIG_FREERTOS_USE_LIST_DATA_INTEGRITY_CHECK_BYTES is not set
+-# default:
+-# CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID is not set
++CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID=y
+ CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+ # default:
+ CONFIG_FREERTOS_RUN_TIME_COUNTER_TYPE_U32=y
+@@ -5502,8 +5501,20 @@ CONFIG_LV_USE_LODEPNG=y
+ CONFIG_LV_USE_SNAPSHOT=y
+ # default:
+ # CONFIG_LV_USE_SYSMON is not set
+-# default:
+-# CONFIG_LV_USE_PROFILER is not set
++CONFIG_LV_USE_PROFILER=y
++# CONFIG_LV_USE_PROFILER_BUILTIN is not set
++CONFIG_LV_PROFILER_INCLUDE="hg_prof_hooks.h"
++CONFIG_LV_PROFILER_LAYOUT=y
++CONFIG_LV_PROFILER_REFR=y
++CONFIG_LV_PROFILER_DRAW=y
++CONFIG_LV_PROFILER_INDEV=y
++CONFIG_LV_PROFILER_DECODER=y
++# CONFIG_LV_PROFILER_FONT is not set
++# CONFIG_LV_PROFILER_FS is not set
++# CONFIG_LV_PROFILER_STYLE is not set
++CONFIG_LV_PROFILER_TIMER=y
++# CONFIG_LV_PROFILER_CACHE is not set
++# CONFIG_LV_PROFILER_EVENT is not set
+ # default:
+ # CONFIG_LV_USE_MONKEY is not set
+ # default:
+diff --git a/sdkconfig.defaults b/sdkconfig.defaults
+index b18eef1..6b44e1a 100644
+--- a/sdkconfig.defaults
++++ b/sdkconfig.defaults
+@@ -77,3 +77,23 @@ CONFIG_LV_USE_WIN=n
+ CONFIG_LV_BUILD_EXAMPLES=n
+ CONFIG_LV_BUILD_DEMOS=n
+ # CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP is not set
++
++# diag-measure.patch: per-task core in the run-time statistics (adds one field to each task record; nothing else changes)
++CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID=y
++
++# diag-measure.patch: LVGL's profiler hooks feed hg_diag's per-function timing table (see hg_prof_hooks.h)
++CONFIG_LV_USE_PROFILER=y
++CONFIG_LV_USE_PROFILER_BUILTIN=n
++CONFIG_LV_PROFILER_INCLUDE="hg_prof_hooks.h"
++CONFIG_LV_PROFILER_LAYOUT=y
++CONFIG_LV_PROFILER_REFR=y
++CONFIG_LV_PROFILER_DRAW=y
++CONFIG_LV_PROFILER_INDEV=y
++CONFIG_LV_PROFILER_DECODER=y
++CONFIG_LV_PROFILER_FONT=n
++CONFIG_LV_PROFILER_FS=n
++CONFIG_LV_PROFILER_STYLE=n
++CONFIG_LV_PROFILER_TIMER=y
++CONFIG_LV_PROFILER_CACHE=n
++CONFIG_LV_PROFILER_EVENT=n
++

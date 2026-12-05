@@ -20,7 +20,9 @@ Flashcards: ``stackchan_apps.anki_study`` (the same state file the Anki MCP serv
 holds which deck Jenny studies when the owner names none, and a snapshot of the decks with due counts. The card shows
 the selection, the snapshot's age and the decks as a collapsible, searchable tree; a tap selects (POST, auth + CSRF),
 "Ask each time" clears. The card polls with the stored revision (204 while nothing changed), so a pick made on the
-robot or by voice appears here without redrawing a half-typed search. Deck names are the owner's own words: they are
+robot or by voice appears here without redrawing a half-typed search. Its Sync button (POST, auth + CSRF) only leaves a
+request in the state file: the Anki server owns the collection, runs the sync within a few seconds and writes the result,
+and the card shows "Syncing…" (polling every second) and then "Synced Xs ago" or a short reason. Deck names are the owner's own words: they are
 only ever rendered through Jinja autoescape.
 
 Everything sits behind the dashboard's Basic auth, and every POST behind its CSRF check. Blocking work (file
@@ -56,6 +58,20 @@ router = APIRouter(prefix="/ui/pi/apps", tags=["dashboard-pi-apps"], dependencie
 
 timer = ft.FocusTimer(os.environ.get(ft.ENV_FILE, "/data/state/focus-timer.json"))
 study = st.AnkiStudy(os.environ.get(st.ENV_FILE, "/data/state/anki-study.json"))
+
+# The card's sync line by the last sync's result class (anki_study.SYNC_RESULTS), when no request is waiting.
+SYNC_ERRORS = {
+    "network": "Couldn't reach AnkiWeb. Tried ",
+    "auth": "AnkiWeb did not accept the saved login. Run the Anki login script on the Pi. Tried ",
+    "refused": "AnkiWeb wants a full upload, which Jenny refuses. Sync once in the Anki app, then try again. Tried ",
+    "failed": "The sync did not work. Tried ",
+    "busy": "Anki is open in another program on the Pi. Tried ",
+}
+SYNC_WAITING = {
+    "pending": "Syncing…",
+    "waiting": "A review is running. It syncs at the review's next sync.",
+    "stalled": "Anki on the Pi isn't answering. Is the Hermes gateway running?",
+}
 
 # What the phone says about the robot's part in a finished timer, by recorded outcome.
 ANNOUNCE_TEXT = {
@@ -206,10 +222,26 @@ def _selected_parts(name: str) -> tuple[str, str]:
     return leaf, " / ".join(parents)
 
 
+def sync_line(view: dict[str, Any]) -> dict[str, Any]:
+    """The Sync control's status: ``kind`` (syncing | ok | error | idle), the words ``before`` an age and ``after`` it,
+    and ``age_s`` (whole seconds since the last attempt, None when the line has no age). The page ticks the age."""
+    state = view["sync_state"]
+    if state in SYNC_WAITING:
+        # waiting and stalled show no age: how long ago the last attempt was is not the news
+        return {"kind": "syncing" if state == "pending" else "error" if state == "stalled" else "idle",
+                "before": SYNC_WAITING[state], "age_s": None, "after": ""}
+    age, result = view["sync_age_s"], view["last_sync_result"]
+    if age is None:
+        return {"kind": "idle", "before": "Not synced yet.", "age_s": None, "after": ""}
+    if result == "ok":
+        return {"kind": "ok", "before": "Synced ", "age_s": age, "after": ""}
+    return {"kind": "error", "before": SYNC_ERRORS.get(result, SYNC_ERRORS["failed"]), "age_s": age, "after": "."}
+
+
 def _flash_panel(request: Request, view: dict[str, Any], error: str = "") -> HTMLResponse:
     chosen = view["selected_deck"]
     leaf, parents = _selected_parts(chosen) if chosen else ("", "")
-    ctx: dict[str, Any] = {"v": view, "error": error, "leaf": leaf, "parents": parents,
+    ctx: dict[str, Any] = {"v": view, "error": error, "leaf": leaf, "parents": parents, "sync": sync_line(view),
                            "tree": deck_tree(view["decks"], chosen if view["selected_exists"] else None),
                            "stale_s": STALE_SNAPSHOT_S}
     return dash.templates.TemplateResponse(request, "pi/flashcards.html", ctx, headers={"Cache-Control": "no-store"})
@@ -236,6 +268,13 @@ async def flashcards_panel(request: Request, rev: int | None = None, at: int | N
 @router.post("/flashcards/select", response_class=HTMLResponse, include_in_schema=False)
 async def flashcards_select(request: Request, deck: str = Form("")) -> Any:
     return await _flash_run(request, lambda: study.select(deck, "phone"))
+
+
+@router.post("/flashcards/sync", response_class=HTMLResponse, include_in_schema=False)
+async def flashcards_sync(request: Request) -> Any:
+    """The Sync button: ask the Anki server (which owns the collection) for a sync. Answers at once with the card in
+    its "Syncing…" state; the card's poll shows the result. A second press while one is waiting is the same request."""
+    return await _flash_run(request, lambda: study.request_sync("phone"))
 
 
 @router.post("/flashcards/clear", response_class=HTMLResponse, include_in_schema=False)

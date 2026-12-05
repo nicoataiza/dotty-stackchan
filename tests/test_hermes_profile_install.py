@@ -46,7 +46,7 @@ def test_DW_1_1_overlay_pins_provider_model_and_low_reasoning():
     cfg = yaml.safe_load(OVERLAY.read_text())
     assert cfg["model"]["provider"] == "deepseek"
     assert cfg["model"]["default"] == "deepseek-flash"
-    assert cfg["agent"]["reasoning_overrides"] == {"deepseek-flash": "low"}
+    assert cfg["agent"]["reasoning_overrides"] == {"deepseek-flash": "medium"}
 
 
 def test_DW_1_2_allow_list_is_explicit_and_small():
@@ -350,7 +350,7 @@ def verify_home(fake_home):
         'if [ "$1" = -p ] && [ "$3" = tools ]; then',
         'if [ "$1" = -p ] && [ "$3" = config ] && [ "$4" = get ]; then\n'
         '  case "$5" in model.provider) echo deepseek;; model.default) echo deepseek-flash;;\n'
-        '    agent.reasoning_overrides) echo "deepseek-flash: ${FAKE_REASONING:-low}";; esac; exit 0; fi\n'
+        '    agent.reasoning_overrides) echo "deepseek-flash: ${FAKE_REASONING:-medium}";; esac; exit 0; fi\n'
         'if [ "$1" = -p ] && [ "$3" = tools ]; then')
     cli.write_text(body)
     assert run_install(fake_home).returncode == 0
@@ -366,7 +366,7 @@ def test_DW_1_1_verify_sh_passes_on_a_correct_profile(verify_home):
     r = run_verify(verify_home)
     assert r.returncode == 0, r.stdout
     assert "ok   model.provider = deepseek" in r.stdout
-    assert "ok   agent.reasoning_overrides = deepseek-flash: low" in r.stdout
+    assert "ok   agent.reasoning_overrides = deepseek-flash: medium" in r.stdout
     assert "FAIL" not in r.stdout
 
 
@@ -672,7 +672,7 @@ def test_apps_server_is_wired_to_the_dashboards_state_file_and_the_soul_names_it
 # ---- Anki by voice: on only while the sync key is in the profile .env -------------------------------------
 
 ANKI_TOOLS = ("anki_decks", "anki_start", "anki_select_deck", "anki_check", "anki_grade", "anki_regrade_last", "anki_skip",
-              "anki_status", "anki_stop")
+              "anki_sync", "anki_status", "anki_stop")
 
 
 def test_anki_is_off_without_the_sync_key_and_removed_again_when_it_goes(fake_home):

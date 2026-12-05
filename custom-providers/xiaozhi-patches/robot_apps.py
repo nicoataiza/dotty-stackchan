@@ -18,7 +18,10 @@ process is root and the state directory belongs to the host user, so the timer i
 writes to the directory's owner.
 
 Flashcard deck picker (Settings > Flashcards): ``AnkiDeckApi`` serves ``GET /xiaozhi/apps/anki-decks`` (the deck names, due
-counts and the selected deck) and ``POST /xiaozhi/apps/anki-deck`` (select, or clear with ``null``). Deck names are the
+counts and the selected deck) and ``POST /xiaozhi/apps/anki-deck`` (select, or clear with ``null``). ``POST
+/xiaozhi/apps/anki-sync`` (the page's Sync button, empty body) only leaves a request in the same state file: the Anki
+server owns the collection, answers within seconds, and the sync status rides on the list reply (``sync``, ``sync_res``,
+``sync_age_s``). Deck names are the
 owner's personal data, so BOTH need the same per-device bearer key as the timer write (a Device-Id alone, which anyone on
 the LAN can send, is not enough), both refuse browsers, and the state lives in ``stackchan_apps.anki_study`` (one set of
 rules for the phone, voice and robot; ``adopt_dir_owner`` because this process is root).
@@ -264,17 +267,23 @@ class _Refused(Exception):
 
 READ_LIMIT = 30                 # deck-list reads per device per minute (the page asks once when it opens)
 MAX_SELECT_BODY = 512           # a name is at most 160 bytes; escapes at most double it
+MAX_SYNC_BODY = 16              # the Sync button sends nothing; "{}" is tolerated
+SYNC_LIMIT = 6                  # Sync presses per device per minute (the page also re-reads the list while it waits)
 MAX_REPLY_BYTES = 24000           # the robot reads at most 24576 bytes of body (hg_anki::kMaxReply); stay under with room for the envelope
 
 
 def robot_view(study: dict[str, Any]) -> dict[str, Any]:
     """What leaves the process for the robot: the selected deck (only if it still exists), the age of the snapshot
-    in seconds (-1: none yet) and the decks as ``{"n": name, "d": due}``. Bounded by ``anki_study`` (at most 120
+    in seconds (-1: none yet), the sync picture (``sync``: idle | pending | waiting | stalled, ``sync_res``: the last
+    sync's result class or "", ``sync_age_s``: seconds since it, -1 never; flat scalars, so a robot that predates the
+    Sync button ignores them) and the decks as ``{"n": name, "d": due}``. Bounded by ``anki_study`` (at most 120
     decks of at most 160 bytes) and then trimmed so the encoded reply never exceeds ``MAX_REPLY_BYTES``, the
     robot's buffer (a worst case of escaped names would otherwise reach about 41 KB and the robot would refuse the
     whole list). Decks that do not fit are dropped from the end of the list."""
     out = {"sel": study["selected_deck"] if study["selected_exists"] else "",
-           "age_s": study["age_s"] if study["age_s"] is not None else -1, "decks": []}
+           "age_s": study["age_s"] if study["age_s"] is not None else -1, "sync": study["sync_state"],
+           "sync_res": study["last_sync_result"], "sync_age_s": study["sync_age_s"] if study["sync_age_s"] is not None else -1,
+           "decks": []}
     size = len(json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode()) + 16
     for d in study["decks"]:
         row = {"n": d["name"], "d": d["due"]}
@@ -301,6 +310,7 @@ class AnkiDeckApi:
         self.failures = RateLimiter(FAIL_LIMIT, clock=mono)
         self.reads = RateLimiter(READ_LIMIT, clock=mono)
         self.writes = RateLimiter(WRITE_LIMIT, clock=mono)
+        self.syncs = RateLimiter(SYNC_LIMIT, clock=mono)
 
     def _gate(self, request: "web.Request", device_id: str, study_path: str, limiter: "RateLimiter") -> "web.Response | None":
         secret = apps_secret(self._environ)
@@ -345,6 +355,25 @@ class AnkiDeckApi:
             return _json(exc.status, {"error": exc.say})
         return _body_json(200, robot_view(study))
 
+    async def handle_sync(self, request: "web.Request", device_id: str, study_path: str) -> web.Response:
+        """POST /xiaozhi/apps/anki-sync: ask the Anki server for a sync now. Same door as the others; the body is empty
+        (or ``{}``) and bounded. Replies at once with the list picture, whose ``sync`` says ``pending``."""
+        refused = self._gate(request, device_id, study_path, self.syncs)
+        if refused is not None:
+            return refused
+        if (request.content_length or 0) > MAX_SYNC_BODY:
+            return _json(413, {"error": "body too large"})
+        raw = await request.content.read(MAX_SYNC_BODY + 1)
+        if len(raw) > MAX_SYNC_BODY:
+            return _json(413, {"error": "body too large"})
+        if raw.strip() not in (b"", b"{}"):
+            return _json(400, {"error": "the body must be empty"})
+        try:
+            study = await asyncio.to_thread(self._request_sync, study_path, device_id)
+        except _Refused as exc:
+            return _json(exc.status, {"error": exc.say})
+        return _body_json(200, robot_view(study))
+
     @staticmethod
     def _module() -> Any:
         try:
@@ -358,6 +387,16 @@ class AnkiDeckApi:
     def _read(cls, study_path: str) -> dict[str, Any]:
         """Blocking, off the event loop. A lock-free read: the file is replaced atomically, never half written."""
         return cls._module().AnkiStudy(study_path).status()
+
+    @classmethod
+    def _request_sync(cls, study_path: str, device_id: str) -> dict[str, Any]:
+        mod = cls._module()
+        try:
+            out = mod.AnkiStudy(study_path, adopt_dir_owner=True).request_sync("robot")
+        except mod.StudyError as exc:
+            raise _Refused(503, exc.say) from None
+        log.info("anki-sync requested from the robot (device=%s)", device_id)
+        return out
 
     @classmethod
     def _write(cls, study_path: str, deck: "str | None", device_id: str) -> dict[str, Any]:

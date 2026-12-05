@@ -357,4 +357,5 @@ def test_the_state_file_written_by_a_review_is_plain_private_json(world):
     r = world.build(garden)
     r.decks()
     data = json.loads(world.cfg.study_file.read_text(encoding="utf-8"))
-    assert set(data) == {"selected_deck", "selected_by", "selected_at", "decks", "decks_updated_at", "rev"}
+    assert set(data) == {"selected_deck", "selected_by", "selected_at", "decks", "decks_updated_at", "rev", "sync_requested_at",
+                         "sync_requested_by", "sync_served_at", "sync_wait", "last_sync_at", "last_sync_result", "last_sync_by"}

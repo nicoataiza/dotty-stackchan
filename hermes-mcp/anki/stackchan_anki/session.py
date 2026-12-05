@@ -17,6 +17,15 @@ Sync rules (download-only full syncs) live in ``syncer``. The collection closes 
 Deck picker: whenever the collection is open and the decks are read (``decks``, ``start``, ``stop``, ``select_deck``,
 and ``refresh_snapshot`` every 30 minutes from ``tools``) the names and due counts are written to the state file shared
 with the dashboard and the robot. ``start`` with no deck uses the deck the owner picked there, when it still exists.
+
+Sync button: every sync attempt, whatever started it (a review, the 30-minute refresh, the owner), writes its outcome to
+that state file. The dashboard's and the robot's Sync buttons leave a request in it instead (they cannot open the
+collection); ``serve_sync_request`` answers it from the refresher's poll, and ``sync_flashcards`` is the voice tool. The
+rules are the same for all three: at most one real sync per ``SYNC_MIN_GAP_S`` (a request inside that window is answered
+with the sync that just happened), duplicates coalesce in the state file, a request made while a review runs waits for
+that review's own next sync (every 5 minutes or 10 cards, or its end) instead of risking the review's place, and only
+the voice tool, spoken by the person in the review, syncs in the middle of one. All go through ``syncer.sync``: a full
+sync is download-only, never an upload.
 AI-drafted (Claude Sonnet 5.5); human review pending.
 """
 from __future__ import annotations
@@ -48,6 +57,7 @@ IDLE_CLOSE_S = 1800
 MUTEX_WAIT_S = 30
 IO_TIMEOUT_S = 30
 MAX_DECKS_SPOKEN = 8
+SYNC_MIN_GAP_S = 30  # no two real sync attempts closer than this, whoever asks
 
 
 class Busy(Exception):
@@ -96,6 +106,7 @@ class Reviewer:
         self._state = read_state(cfg)
         self._last_active = clock()
         self._retry_at = 0.0
+        self._last_sync_attempt: tuple[float, str] | None = None   # (when, result code) of the last real sync attempt here
         self._reset_session()
 
     # -- session state -----------------------------------------------------------------------
@@ -169,8 +180,39 @@ class Reviewer:
                 self._mutex.release()
 
     # -- sync --------------------------------------------------------------------------------
-    def _sync(self) -> str:
-        """Sync now. Returns "synced" or "downloaded"; raises ``syncer.SyncRefused`` (speakable)."""
+    def _sync(self, by: str = "") -> str:
+        """Sync now and record the outcome for the dashboard and the robot (``by``: who asked, "" for the review's own
+        syncs). Returns "synced" or "downloaded"; raises ``syncer.SyncRefused`` (speakable) or ``Busy`` (the collection is
+        open in another program: nothing was tried, so nothing is recorded; a caller that was asked says so itself)."""
+        started = self._clock()
+        try:
+            result = self._do_sync()
+        except syncer.SyncRefused as exc:
+            self._note_attempt(started, exc.code, by)
+            raise
+        except Busy:
+            raise
+        except Exception:
+            self._note_attempt(started, "failed", by)   # any other failure still counts: the 30 s debounce stops a retry storm
+            raise
+        self._note_attempt(started, "ok", by)
+        return result
+
+    def _note_attempt(self, started: float, code: str, by: str) -> None:
+        self._last_sync_attempt = (self._clock(), code)
+        if self._study is None:
+            return
+        try:
+            self._study.record_sync(code, by, started)
+        except Exception as exc:  # noqa: BLE001 - the status file is a convenience, never a reason to fail a sync
+            log.warning("sync status not written (%s)", type(exc).__name__)
+
+    def _recent_attempt(self) -> str:
+        """The result code of a sync attempt made less than ``SYNC_MIN_GAP_S`` ago in this process, else ""."""
+        at = self._last_sync_attempt
+        return at[1] if at and 0 <= self._clock() - at[0] < SYNC_MIN_GAP_S else ""
+
+    def _do_sync(self) -> str:
         col = self._open()
         if self._auth is None:
             self._auth = self._auth_factory(self.cfg)
@@ -206,6 +248,80 @@ class Reviewer:
             return {"ok": False, "say": str(exc)}
         self._publish(self._deck_rows())
         return {"ok": True, "result": result, "say": "Synced."}
+
+    @_serial
+    def sync_flashcards(self) -> dict:
+        """The voice tool: "sync my flashcards". Syncs now in this process (it owns the collection), even in the middle
+        of a review (the owner asked, and ``grade`` already syncs between cards), unless a sync was attempted a moment
+        ago. Says the result in one short sentence with the study deck's due count."""
+        was_active = self.active
+        recent = self._recent_attempt()
+        if recent:
+            self._answer_pending()
+            if recent != "ok":
+                return {"ok": False, "say": "I tried a moment ago and it didn't work. Give it half a minute and ask again."}
+            return {"ok": True, "result": "recent", "say": f"Already synced a moment ago. {self._due_line(self._deck_rows())}"}
+        try:
+            result = self._sync("voice")
+        except syncer.SyncRefused as exc:
+            return {"ok": False, "say": str(exc)}
+        rows = self._deck_rows()
+        self._publish(rows)
+        lead = "Synced."
+        if result == "downloaded":
+            lead = "Synced. I refreshed my copy from AnkiWeb" + (", so say start to carry on the review." if was_active else ".")
+        return {"ok": True, "result": result, "say": f"{lead} {self._due_line(rows)}"}
+
+    def _answer_pending(self) -> None:
+        """A request from the dashboard or robot is covered by the sync that just happened: mark it answered."""
+        if self._study is not None:
+            try:
+                self._study.serve_sync()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("sync status not written (%s)", type(exc).__name__)
+
+    def _due_line(self, all_rows: list[dict]) -> str:
+        """"N due in <study deck>." or, with none picked, the total over the top-level decks (a parent's count already
+        includes its children, so nested rows are not added again)."""
+        rows = [r for r in all_rows if r["name"] != "Default" or r["due"]]
+        picked = self._selected_row(rows)
+        if picked:
+            return f"{picked['due']} due in {picked['name'].replace('::', ' then ')}."
+        total = sum(r["due"] for r in rows if "::" not in r["name"])
+        return f"{_n(total)} due." if total else "Nothing is due."
+
+    def serve_sync_request(self) -> bool:
+        """Answer a sync requested through the state file (the dashboard's or the robot's Sync button). Called from the
+        refresher's poll; it never waits: a tool call in progress or the collection open in another program means "not
+        now". Returns True while a request is still unanswered, so the poll keeps asking."""
+        if self._study is None or not self.cfg.enabled:
+            return False
+        if not self._mutex.acquire(blocking=False):
+            return True   # a tool call is running: ask again at the next poll
+        try:
+            view = self._study.status()
+            if view["sync_state"] == "idle":
+                return False
+            if self._recent_attempt():
+                self._answer_pending()       # covered by the sync a moment ago (also coalesces a double tap)
+                return False
+            if self.active:
+                self._study.hold_sync()      # the review's own next sync (or its end) answers it
+                return True
+            by, started = view["sync_requested_by"], self._clock()
+            try:
+                self._sync(by)
+                self._publish(self._deck_rows())
+            except syncer.SyncRefused:
+                pass                         # recorded by _sync: the phone and the robot show why
+            except Busy:
+                self._note_attempt(started, "busy", by)
+            return False
+        finally:
+            if not self.active:
+                self._close()   # the owner's own Anki app can have the collection between syncs
+                self._touch()
+            self._mutex.release()
 
     # -- decks -------------------------------------------------------------------------------
     def _deck_rows(self) -> list[dict]:

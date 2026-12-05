@@ -63,7 +63,13 @@ def _dotty_preimport_tts(config, *, import_module=None, exists=None) -> None:
         selected = config["selected_module"]["TTS"]
         tts_type = config["TTS"][selected].get("type", selected)
         if exists(os.path.join("core", "providers", "tts", f"{tts_type}.py")):
-            import_module(f"core.providers.tts.{tts_type}")
+            module = import_module(f"core.providers.tts.{tts_type}")
+            # A provider that keeps a heavy model (LocalPiper) loads it here, once, instead of
+            # on a worker thread per connection, where it stalled the event loop (and the server
+            # hello) for about a second.
+            preload = getattr(module, "preload", None)
+            if callable(preload):
+                preload(config["TTS"][selected])
     except Exception:
         pass
 

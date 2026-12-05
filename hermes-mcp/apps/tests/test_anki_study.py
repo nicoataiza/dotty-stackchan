@@ -261,3 +261,117 @@ def test_a_failed_adoption_is_a_storage_error(tmp_path, monkeypatch):
     _root_dir_owned_by_user(monkeypatch, s)
     monkeypatch.setattr(st.os, "fchown", mock.Mock(side_effect=PermissionError))
     refused("storage", s.update_decks, DECKS)
+
+
+# ---- the Sync button: request, answer, coalesce, hold ------------------------------------------------------------
+
+def test_a_fresh_file_has_no_sync_picture(study):
+    v = study.status()
+    assert v["sync_state"] == "idle" and v["sync_age_s"] is None and v["last_sync_result"] == "" and not st.sync_pending(v)
+
+
+def test_request_sync_leaves_a_pending_request_and_nothing_else(study):
+    v = study.request_sync("phone")
+    assert (v["sync_state"], v["sync_requested_by"], v["sync_requested_at"], v["rev"]) == ("pending", "phone", study.clock.now, 1)
+    assert st.sync_pending(v) and v["last_sync_at"] == 0 and v["selected_deck"] is None
+    assert stored(study)["sync_requested_at"] == study.clock.now
+
+
+def test_a_second_request_while_one_is_pending_changes_nothing(study):
+    first = study.request_sync("robot")
+    study.clock.now += 5
+    again = study.request_sync("phone")                       # a double tap, or a second device
+    assert again["rev"] == first["rev"] and again["sync_requested_by"] == "robot" and again["sync_requested_at"] == first["sync_requested_at"]
+
+
+def test_an_unknown_source_is_stored_as_unknown(study):
+    assert study.request_sync("<script>")["sync_requested_by"] == ""
+
+
+def test_record_sync_answers_the_request_and_credits_the_requester(study):
+    study.request_sync("robot")
+    study.clock.now += 3
+    v = study.record_sync("ok", "", started=study.clock.now)
+    assert v["sync_state"] == "idle" and v["last_sync_result"] == "ok" and v["last_sync_by"] == "robot"
+    assert v["last_sync_at"] == study.clock.now and v["sync_age_s"] == 0
+    study.clock.now += 42
+    assert study.status()["sync_age_s"] == 42
+
+
+def test_a_request_made_during_a_sync_is_not_answered_by_it(study):
+    started = study.clock.now
+    study.clock.now += 2
+    study.request_sync("phone")                              # arrives after the sync began
+    study.clock.now += 2
+    v = study.record_sync("ok", "", started=started)
+    assert v["sync_state"] == "pending" and v["last_sync_by"] == "" and v["last_sync_result"] == "ok"
+
+
+def test_record_sync_without_a_request_still_records_and_names_who(study):
+    v = study.record_sync("network", "voice")
+    assert (v["last_sync_result"], v["last_sync_by"], v["sync_state"]) == ("network", "voice", "idle")
+    assert study.record_sync("nonsense")["last_sync_result"] == "failed"      # only known classes are stored
+    assert study.record_sync("ok", "<bad>")["last_sync_by"] == ""
+
+
+def test_a_new_request_after_an_answer_is_pending_even_if_the_clock_stood_still(study):
+    study.request_sync("phone")
+    study.record_sync("ok", "")
+    v = study.request_sync("phone")                           # same clock reading as the answered one
+    assert v["sync_state"] == "pending" and v["sync_requested_at"] > v["sync_served_at"]
+
+
+def test_a_request_nobody_answers_stalls_and_can_be_asked_again(study):
+    study.request_sync("phone")
+    study.clock.now += st.SYNC_STALL_S - 1
+    assert study.status()["sync_state"] == "pending"
+    study.clock.now += 2
+    assert study.status()["sync_state"] == "stalled"
+    v = study.request_sync("robot")                           # a stalled request is replaced, so it counts as new
+    assert v["sync_state"] == "pending" and v["sync_requested_by"] == "robot"
+
+
+def test_hold_sync_marks_a_pending_request_as_waiting_for_the_review(study):
+    assert study.hold_sync() is False                          # nothing pending
+    study.request_sync("phone")
+    assert study.hold_sync() is True and study.status()["sync_state"] == "waiting"
+    rev = study.status()["rev"]
+    assert study.hold_sync() is False and study.status()["rev"] == rev
+    assert study.request_sync("robot")["rev"] == rev          # a waiting request also coalesces duplicates
+    study.clock.now += st.SYNC_STALL_S + 10
+    assert study.status()["sync_state"] == "waiting"           # a review can take longer than a plain request
+    study.clock.now += st.SYNC_WAIT_STALL_S
+    assert study.status()["sync_state"] == "stalled"
+
+
+def test_serve_sync_answers_without_touching_the_result(study):
+    assert study.serve_sync()["rev"] == 0                      # nothing pending: nothing written
+    study.record_sync("ok", "voice")
+    study.request_sync("phone")
+    study.hold_sync()
+    study.clock.now += 5
+    v = study.serve_sync()
+    assert v["sync_state"] == "idle" and v["last_sync_by"] == "voice" and v["sync_age_s"] == 5 and v["sync_wait"] == ""
+
+
+def test_sync_fields_in_a_damaged_file_are_ignored_field_by_field(study):
+    study.path.parent.mkdir(parents=True, exist_ok=True)
+    study.path.write_text(json.dumps({
+        "sync_requested_at": 5.0, "sync_requested_by": "attacker", "sync_wait": "forever", "sync_served_at": True,
+        "last_sync_at": 9.0, "last_sync_result": "<b>", "last_sync_by": 3}))
+    v = study.status()
+    assert v["sync_requested_by"] == "" and v["sync_wait"] == "" and v["sync_served_at"] == 0.0
+    assert v["last_sync_result"] == "failed" and v["last_sync_by"] == ""
+    study.path.write_text(json.dumps({"sync_requested_by": "phone", "sync_wait": "review", "last_sync_result": "ok", "last_sync_by": "phone"}))
+    v = study.status()                                         # details without their timestamps mean nothing
+    assert v["sync_requested_by"] == "" and v["sync_wait"] == "" and v["last_sync_result"] == "" and v["last_sync_by"] == ""
+    study.path.write_text(json.dumps({"sync_requested_at": -1, "last_sync_at": float("nan")}))
+    assert study.status()["sync_state"] == "idle"
+
+
+def test_the_sync_fields_survive_a_selection_and_a_snapshot_refresh(study):
+    study.update_decks(DECKS)
+    study.request_sync("phone")
+    study.select("Garden", "phone")
+    study.update_decks(DECKS)
+    assert study.status()["sync_state"] == "pending" and study.status()["selected_deck"] == "Garden"

@@ -32,7 +32,7 @@
 </ul>
 {%- endmacro %}
 <div id="flashcards" class="fc" data-rev="{{ v.rev }}"
-     hx-get="/ui/pi/apps/flashcards?rev={{ v.rev }}&at={{ v.decks_updated_at|int }}" hx-trigger="every 5s [!document.hidden], dotty-refresh from:window"
+     hx-get="/ui/pi/apps/flashcards?rev={{ v.rev }}&at={{ v.decks_updated_at|int }}" hx-trigger="every {{ 1 if v.sync_state == 'pending' else 5 }}s [!document.hidden], dotty-refresh from:window"
      hx-swap="outerHTML" hx-sync="this:drop">
 
   <div class="ft-head">
@@ -57,7 +57,17 @@
   <p class="ft-meta fc-meta" data-field="selected">No study deck picked. Jenny starts the deck with the most cards due.</p>
   {% endif %}
 
-  <p class="ft-meta fc-say">Say &ldquo;Hey Jenny, let&rsquo;s review my flashcards&rdquo; to start.</p>
+  <div class="fc-sync" data-field="sync" data-kind="{{ sync.kind }}">
+    <form hx-post="/ui/pi/apps/flashcards/sync" hx-target="#flashcards" hx-swap="outerHTML" hx-sync="#flashcards:replace" hx-disabled-elt="find button">
+      <button type="submit" class="btn btn-outline ft-btn fc-sync-btn"{% if v.sync_state in ('pending', 'waiting') %} disabled{% endif %}>
+        <svg class="ico" aria-hidden="true"><use href="#i-sync"/></svg>Sync now</button>
+    </form>
+    <p class="fc-sync-line" role="status"{% if sync.age_s is not none %} data-age-s="{{ sync.age_s }}"{% endif %}>
+      {%- if sync.kind == 'error' %}<svg class="ico fc-warn" aria-hidden="true"><use href="#i-alert"/></svg>{% endif -%}
+      <span>{{ sync.before }}{% if sync.age_s is not none %}<span data-age>{{ ago(sync.age_s) }}</span>{% endif %}{{ sync.after }}</span></p>
+  </div>
+
+  <p class="ft-meta fc-say">Say &ldquo;Hey Jenny, let&rsquo;s review my flashcards&rdquo; to start, or &ldquo;sync my flashcards&rdquo; to sync.</p>
 
   {% if error %}<div class="alert alert-warning dotty-alert" role="alert" data-field="error">{{ error }}</div>{% endif %}
 

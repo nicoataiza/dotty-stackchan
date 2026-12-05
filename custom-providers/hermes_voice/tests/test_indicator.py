@@ -323,6 +323,13 @@ def test_fast_tools_have_no_filler(tmp_path, tool):
     assert run(make(client, tmp_path)[0], "do the thing please") == ["\U0001F60A ok"]
 
 
+def test_the_flashcard_sync_says_let_me_check_but_no_other_anki_tool_does(tmp_path):
+    client = FakeClient([ToolProgress("mcp__anki__anki_sync", "running"), Text("\U0001F60A Synced.")])
+    out = run(make(client, tmp_path)[0], "sync my flashcards")
+    assert out[0] == hv.FILLER_SAY and "".join(out).count("Let me check") == 1 and "Synced." in "".join(out)
+    assert "anki_sync" in hv.DEFAULT_FILLER_TOOLS and not any(f in "mcp__anki__anki_status" for f in hv.DEFAULT_FILLER_TOOLS)
+
+
 def test_filler_flag_off_and_custom_tool_list(tmp_path):
     client = FakeClient([ToolProgress("web_search", "running"), Text("\U0001F60A ok")])
     assert run(make(client, tmp_path, tool_filler=False)[0], "latest news") == ["\U0001F60A ok"]
@@ -421,7 +428,7 @@ def test_DW_7_3_two_tool_calls_with_a_filler_stay_lit_until_the_reply(tmp_path):
     client = FakeClient([ToolProgress("mcp__calendar__calendar_today", "running"),
                          ToolProgress("mcp__calendar__calendar_today", "completed"),
                          ToolProgress("web_search", "running"),
-                         lambda: seen.append((chip.exists(), len(rec.leds))),
+                         lambda: (wait_for(lambda: len(rec.leds) >= 1), seen.append((chip.exists(), len(rec.leds)))),   # the LED call is a background thread
                          Text("\U0001F60A Busy day.")])
     provider, rec, chip = make(client, tmp_path)
     out = run(provider, "what is on my calendar and the news")

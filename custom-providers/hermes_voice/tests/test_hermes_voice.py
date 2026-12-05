@@ -578,3 +578,17 @@ def test_router_and_tools_are_found_next_to_the_package_when_not_on_the_path(mon
     assert copy.match_voice_intent("Take a photo").tool == "take_photo"
     assert copy.split_room_view("[ROOM_VIEW]\nx\n\nhi") == ("x", "hi")
     assert callable(copy.voice_tools.call)
+
+
+def test_first_reply_chunk_latency_is_logged_once_per_turn(caplog):
+    caplog.set_level("INFO")
+    run(make(FakeClient([Text("\U0001F60A Hi, "), Text("there.")])), "hello there")
+    lines = [r.getMessage() for r in caplog.records if "first reply chunk after" in r.getMessage()]
+    assert len(lines) == 1 and lines[0].endswith(" ms")
+
+
+def test_a_filler_is_not_timed_as_the_first_reply_chunk(caplog):
+    caplog.set_level("INFO")
+    client = FakeClient([ToolProgress("web_search", "running"), Text("\U0001F60A Found it.")])
+    run(make(client), "what is the news today")
+    assert sum("first reply chunk after" in r.getMessage() for r in caplog.records) == 1

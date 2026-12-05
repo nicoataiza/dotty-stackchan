@@ -1,0 +1,371 @@
+diff --git a/main/boards/m5stack/core-s3/hg_anki_logic.h b/main/boards/m5stack/core-s3/hg_anki_logic.h
+index a5d166e..1c8780c 100644
+--- a/main/boards/m5stack/core-s3/hg_anki_logic.h
++++ b/main/boards/m5stack/core-s3/hg_anki_logic.h
+@@ -4,6 +4,11 @@
+ // (deploy/robot/nous-girl-build/host-tests/test_hg_anki.cc). Builds on hg_timer_logic.h and hg_timer_menu_logic.h.
+ // AI-drafted (Claude Sonnet 5.5); human review pending.
+ //
++// The Sync button (anki-sync patch): POST /xiaozhi/apps/anki-sync with no body asks the Pi's Anki server to sync with AnkiWeb now
++// (the Pi owns the collection and answers within seconds). Every reply carries the flat scalars "sync" (idle | pending | waiting |
++// stalled), "sync_res" (the last sync's result class or "") and "sync_age_s" (-1 never); a Pi that predates them just does not send
++// them. SyncWatch bounds the few follow-up reads that wait for the answer.
++//
+ // The Pi answers GET /xiaozhi/apps/anki-decks (per-device bearer key: deck names are personal) with
+ //   {"sel":"Garden::Herbs","age_s":412,"decks":[{"n":"Garden","d":3},{"n":"Garden::Herbs","d":2}, ...]}
+ // and POST /xiaozhi/apps/anki-deck {"deck":"<name>"} (or {"deck":null}) with the same object. Everything in the reply is
+@@ -30,6 +35,10 @@ constexpr int kMaxDue = 1000000;
+ constexpr int kMaxRequestBytes = 1024;
+ constexpr char kDecksPath[] = "/xiaozhi/apps/anki-decks";
+ constexpr char kDeckPath[] = "/xiaozhi/apps/anki-deck";
++constexpr char kSyncPath[] = "/xiaozhi/apps/anki-sync";
++
++enum class SyncState { kUnknown, kIdle, kPending, kWaiting, kStalled };   // kUnknown: the reply had no "sync" (an older Pi)
++enum class SyncRes { kNone, kOk, kNetwork, kAuth, kRefused, kFailed, kBusy };
+ 
+ struct Deck {
+     std::string raw;     // JSON string body as sent by the Pi (what the POST sends back); the display text is made from it on demand
+@@ -40,6 +49,9 @@ struct DeckList {
+     std::string sel_raw;          // the selected deck's raw name, "" for none
+     int selected = -1;            // index into decks, -1 for none
+     int age_s = -1;               // age of the Pi's snapshot, -1 unknown
++    SyncState sync = SyncState::kUnknown;
++    SyncRes sync_res = SyncRes::kNone;
++    int sync_age_s = -1;          // seconds since the Pi's last sync attempt, -1 never or unknown
+     std::vector<Deck> decks;
+ };
+ 
+@@ -247,6 +259,24 @@ inline ShortName ShortOf(const Deck& d, size_t index) {
+ // ---- the reply -----------------------------------------------------------------------------------------------------------------
+ namespace detail {
+ 
++inline SyncState ParseSyncState(const std::string& v) {
++    if (v == "idle") return SyncState::kIdle;
++    if (v == "pending") return SyncState::kPending;
++    if (v == "waiting") return SyncState::kWaiting;
++    if (v == "stalled") return SyncState::kStalled;
++    return SyncState::kUnknown;
++}
++
++inline SyncRes ParseSyncRes(const std::string& v) {
++    if (v.empty()) return SyncRes::kNone;
++    if (v == "ok") return SyncRes::kOk;
++    if (v == "network") return SyncRes::kNetwork;
++    if (v == "auth") return SyncRes::kAuth;
++    if (v == "refused") return SyncRes::kRefused;
++    if (v == "busy") return SyncRes::kBusy;
++    return SyncRes::kFailed;   // "failed", or a class a newer Pi invented
++}
++
+ inline bool ParseDecks(hg_timer::detail::Cursor* c, std::vector<Deck>* out) {
+     if (!c->Eat('[')) return false;
+     if (c->Eat(']')) return true;
+@@ -306,6 +336,15 @@ inline bool ParseDeckList(const char* body, size_t n, DeckList* out) {
+             } else if (key == "decks") {
+                 if (!detail::ParseDecks(&c, &list.decks)) return false;
+                 have_decks = true;
++            } else if (key == "sync" || key == "sync_res") {
++                std::string v;
++                if (!detail::ScanString(&c, &v, 64)) return false;
++                if (key == "sync") list.sync = detail::ParseSyncState(v);
++                else list.sync_res = detail::ParseSyncRes(v);
++            } else if (key == "sync_age_s") {
++                double v;
++                if (!hg_timer::detail::ReadNumber(&c, &v)) return false;
++                list.sync_age_s = hg_timer::detail::Clamp(v, -1, 2000000000);
+             } else if (!detail::SkipScalar(&c)) {
+                 return false;
+             }
+@@ -332,7 +371,8 @@ inline std::string BuildRequest(const char* method, const std::string& host, int
+     std::string r = std::string(method) + " " + path + " HTTP/1.0\r\nHost: " + host;
+     if (port != 80) r += ":" + std::to_string(port);
+     r += "\r\nAccept: application/json\r\nConnection: close\r\nDevice-Id: " + device_id + "\r\nAuthorization: Bearer " + token + "\r\n";
+-    if (!body.empty()) r += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
++    if (!body.empty()) r += "Content-Type: application/json\r\n";
++    if (!body.empty() || std::strcmp(method, "POST") == 0) r += "Content-Length: " + std::to_string(body.size()) + "\r\n";   // a POST always says its length, even 0
+     r += "\r\n" + body;
+     return r.size() <= static_cast<size_t>(kMaxRequestBytes) ? r : "";
+ }
+@@ -341,7 +381,7 @@ inline std::string BuildListRequest(const std::string& host, int port, const std
+     return BuildRequest("GET", host, port, kDecksPath, device_id, token, "");
+ }
+ 
+-enum class Kind { kNone, kLoad, kSelect, kClear };
++enum class Kind { kNone, kLoad, kSelect, kClear, kSync };
+ struct DeckCommand {
+     Kind kind = Kind::kNone;
+     std::string raw;    // kSelect: the deck's raw name, from the list she was shown
+@@ -359,18 +399,20 @@ inline std::string BuildSelectBody(const DeckCommand& c) {
+ inline std::string BuildCommandRequest(const DeckCommand& c, const std::string& host, int port, const std::string& device_id,
+                                        const std::string& token) {
+     if (c.kind == Kind::kLoad) return BuildListRequest(host, port, device_id, token);
++    if (c.kind == Kind::kSync) return BuildRequest("POST", host, port, kSyncPath, device_id, token, "");
+     const std::string body = BuildSelectBody(c);
+     return body.empty() ? "" : BuildRequest("POST", host, port, kDeckPath, device_id, token, body);
+ }
+ 
+ // ---- outcomes ----------------------------------------------------------------------------------------------------------------------
+-enum class Result { kOk, kNoServer, kNoKey, kBusy, kUnreachable, kBadReply, kNotAuthorised, kTooFast, kRejected, kStale, kServerError };
++enum class Result { kOk, kNoServer, kNoKey, kBusy, kUnreachable, kBadReply, kNotAuthorised, kTooFast, kRejected, kStale, kServerError, kNotSupported };
+ 
+ inline Result ClassifyStatus(int status) {
+     if (status == 200) return Result::kOk;
+     if (status == 401 || status == 403) return Result::kNotAuthorised;
+     if (status == 429) return Result::kTooFast;
+     if (status == 409) return Result::kStale;    // the list changed under her: she reloads and says so
++    if (status == 404) return Result::kNotSupported;   // a Pi that predates the Sync button
+     if (status == 400 || status == 413) return Result::kRejected;
+     return status >= 500 && status < 600 ? Result::kServerError : Result::kBadReply;
+ }
+@@ -389,6 +431,7 @@ inline const char* ResultText(Result r) {
+         case Result::kRejected: return "The Pi refused that";
+         case Result::kStale: return "List changed: pick again";
+         case Result::kServerError: return "The Pi had an error";
++        case Result::kNotSupported: return "Update the Pi to sync";
+     }
+     return "Error";
+ }
+@@ -402,6 +445,79 @@ inline std::string StatusLine(const DeckList& l, bool known) {
+     return "No study deck: she starts the busiest";
+ }
+ 
++// ---- the Sync button's texts ------------------------------------------------------------------------------------------------------
++inline std::string AgeText(int s) {
++    if (s < 0) return "";
++    if (s < 60) return "just now";
++    if (s < 3600) return std::to_string(s / 60) + " min ago";
++    if (s < 86400) return std::to_string(s / 3600) + " h ago";
++    return std::to_string(std::min(s / 86400, 999)) + " d ago";
++}
++
++// One line: what the Pi's Anki server is doing or did last. "" when the Pi sent nothing about syncing (an older Pi).
++inline std::string SyncText(const DeckList& l) {
++    switch (l.sync) {
++        case SyncState::kPending: return "Syncing...";
++        case SyncState::kWaiting: return "Waiting: a review is running";
++        case SyncState::kStalled: return "The Pi's Anki is not answering";
++        case SyncState::kIdle: case SyncState::kUnknown: break;
++    }
++    switch (l.sync_res) {
++        case SyncRes::kOk: return l.sync_age_s < 0 ? "Synced" : "Synced " + AgeText(l.sync_age_s);
++        case SyncRes::kNetwork: return "Sync failed: no connection";
++        case SyncRes::kAuth: return "AnkiWeb login needs renewing";
++        case SyncRes::kRefused: return "AnkiWeb wants an upload: refused";
++        case SyncRes::kFailed: return "The sync did not work";
++        case SyncRes::kBusy: return "Anki is open on the Pi";
++        case SyncRes::kNone: break;
++    }
++    return l.sync == SyncState::kIdle ? "Not synced yet" : "";
++}
++
++// Same decks, same due counts, same pick: the page need not redraw its rows.
++inline bool SameList(const DeckList& a, const DeckList& b) {
++    if (a.sel_raw != b.sel_raw || a.decks.size() != b.decks.size()) return false;
++    for (size_t i = 0; i < a.decks.size(); ++i)
++        if (a.decks[i].raw != b.decks[i].raw || a.decks[i].due != b.decks[i].due) return false;
++    return true;
++}
++
++// ---- waiting for the Pi's answer ---------------------------------------------------------------------------------------------------
++// A Sync press is answered at once with "pending"; the Pi's Anki server then syncs (a few seconds) and records the result. The
++// overlay task re-reads the list every kEveryMs, only while she is idle, at most kMaxPolls times and never past kGiveUpMs, then
++// stops: bounded in count and time, so a silent Pi costs a handful of tiny requests, not a loop. Single-threaded (the task's).
++class SyncWatch {
++public:
++    static constexpr int kMaxPolls = 8;
++    static constexpr int64_t kFirstMs = 2000, kEveryMs = 3000, kGiveUpMs = 45000;
++    void Start(int64_t now) { active_ = true; polls_left_ = kMaxPolls; next_ms_ = now + kFirstMs; deadline_ms_ = now + kGiveUpMs; }
++    void Stop() { active_ = false; }
++    bool Active() const { return active_; }
++    // True when a follow-up read should be made now. A watch past its deadline is dropped (*expired true, nothing to read).
++    bool Due(int64_t now, bool idle, bool* expired) {
++        *expired = false;
++        if (!active_) return false;
++        if (now >= deadline_ms_) { active_ = false; *expired = true; return false; }
++        return idle && now >= next_ms_;
++    }
++    // One follow-up read finished (r, and l when it was ok): the line for the page. *done: the watch is over.
++    std::string OnPoll(Result r, const DeckList* l, int64_t now, bool* done) {
++        next_ms_ = now + kEveryMs;
++        --polls_left_;
++        *done = true;
++        active_ = false;
++        if (r != Result::kOk || l == nullptr) return ResultText(r == Result::kOk ? Result::kBadReply : r);
++        const bool answered = l->sync != SyncState::kPending && l->sync != SyncState::kWaiting;
++        if (!answered && polls_left_ > 0) { *done = false; active_ = true; }
++        if (!answered && *done && l->sync == SyncState::kPending) return "No answer yet: try again soon";
++        return SyncText(*l);
++    }
++private:
++    bool active_ = false;
++    int polls_left_ = 0;
++    int64_t next_ms_ = 0, deadline_ms_ = 0;
++};
++
+ // ---- one pending press ------------------------------------------------------------------------------------------------------------------
+ // A newer press replaces an older one (only the last tap matters); it expires after kActionWaitMs if she never goes idle.
+ // Single-threaded: the caller serializes calls (the overlay guards it with a mutex).
+diff --git a/main/boards/m5stack/core-s3/hg_settings.cc b/main/boards/m5stack/core-s3/hg_settings.cc
+index b8ffac7..0420b66 100644
+--- a/main/boards/m5stack/core-s3/hg_settings.cc
++++ b/main/boards/m5stack/core-s3/hg_settings.cc
+@@ -639,6 +639,7 @@ struct DeckPage {
+     lv_timer_t* timer;
+     std::shared_ptr<const hg_anki::DeckList> list;
+     uint32_t shown;
++    lv_obj_t* sync;   // the Pi's sync status line, under the Sync button
+ };
+ constexpr size_t kMaxDeckRows = 100;   // objects drawn; the Pi's list can hold 120
+ 
+@@ -687,7 +688,7 @@ void BuildDeckRows(DeckPage* p, const hg_timer::DeckView& v) {
+ 
+ void PageAnki() {
+     hg_timer::SetDeckPageOpen(true);
+-    auto* dp = new DeckPage{Label(hg_anki::StatusLine(hg_anki::DeckList(), false)), Label("", true), nullptr, nullptr, nullptr, 0};
++    auto* dp = new DeckPage{Label(hg_anki::StatusLine(hg_anki::DeckList(), false)), Label("", true), nullptr, nullptr, nullptr, 0, nullptr};
+     lv_obj_t* r = Row();
+     Button(r, LV_SYMBOL_REFRESH " Refresh", 0x3E7BFA, []() {
+         hg_anki::DeckCommand c;
+@@ -699,6 +700,15 @@ void PageAnki() {
+         c.kind = hg_anki::Kind::kClear;
+         hg_timer::RequestDecks(c);
+     }, 140, 44);
++    // Sync with AnkiWeb now: like every press here it only hands a command to the overlay task (the Pi's Anki server does the
++    // syncing and the task re-reads the list for the answer); the status line follows the task's text.
++    lv_obj_t* r2 = Row();
++    Button(r2, LV_SYMBOL_LOOP " Sync with AnkiWeb", 0x2EC27E, []() {
++        hg_anki::DeckCommand c;
++        c.kind = hg_anki::Kind::kSync;
++        hg_timer::RequestDecks(c);
++    }, 286, 44);
++    dp->sync = Label("", true);
+     dp->rows = lv_obj_create(g_body);
+     lv_obj_set_size(dp->rows, lv_pct(100), LV_SIZE_CONTENT);
+     lv_obj_set_style_bg_opa(dp->rows, LV_OPA_TRANSP, 0);
+@@ -728,6 +738,7 @@ void PageAnki() {
+         const hg_timer::DeckView v = hg_timer::DeckSnapshot();
+         FollowText(p->status, hg_anki::StatusLine(v.list ? *v.list : hg_anki::DeckList(), v.list != nullptr));
+         FollowText(p->result, v.result);
++        FollowText(p->sync, v.sync_text);
+         if (v.version != p->shown) { p->shown = v.version; BuildDeckRows(p, v); }
+     }, 500, dp);
+     On(g_body, LV_EVENT_DELETE, [dp](lv_event_t*) {
+diff --git a/main/boards/m5stack/core-s3/hg_timer_overlay.cc b/main/boards/m5stack/core-s3/hg_timer_overlay.cc
+index cc36c7e..2cbb743 100644
+--- a/main/boards/m5stack/core-s3/hg_timer_overlay.cc
++++ b/main/boards/m5stack/core-s3/hg_timer_overlay.cc
+@@ -62,6 +62,7 @@ hg_anki::DeckSlot g_deck_slot;
+ std::shared_ptr<const hg_anki::DeckList> g_decks;
+ uint32_t g_decks_version = 0;
+ std::string g_deck_result;
++std::string g_sync_text;   // the Pi's sync status line (Settings > Flashcards), from every good reply; cleared with the list
+ std::atomic<bool> g_deck_open{false};
+ 
+ // LVGL objects: created and deleted only under the display lock, by the task.
+@@ -269,6 +270,22 @@ hg_anki::Result DeckSend(const std::string& url, const hg_anki::DeckCommand& cmd
+     return hg_anki::Result::kOk;
+ }
+ 
++// One follow-up read after a Sync press (see hg_anki::SyncWatch): the same list load as any other, through DeckSend; the Pi's
++// Anki server answers within seconds, so the page asks a few times and shows the result. Nothing here is new network code.
++void FollowSync(const std::string& url, hg_anki::SyncWatch* watch) {
++    hg_anki::DeckCommand load;
++    load.kind = hg_anki::Kind::kLoad;
++    std::shared_ptr<const hg_anki::DeckList> list;
++    const hg_anki::Result r = DeckSend(url, load, &list);
++    bool done = false;
++    const std::string text = watch->OnPoll(r, list.get(), NowMs(), &done);
++    ESP_LOGI(TAG, "flashcards sync check: %s%s (stack high water %u bytes free)", hg_anki::ResultText(r), done ? ", done" : "",
++             (unsigned)uxTaskGetStackHighWaterMark(nullptr));
++    std::lock_guard<std::mutex> l(g_mu);
++    g_sync_text = text;
++    if (list && g_deck_open.load() && !(g_decks && hg_anki::SameList(*g_decks, *list))) { g_decks = std::move(list); ++g_decks_version; }
++}
++
+ void Chime() {
+     // PlaySound belongs to the main task; and never over a conversation (idle only).
+     Application::GetInstance().Schedule([]() {
+@@ -299,6 +316,7 @@ void Task(void*) {
+     Snapshot last_snap;          // the shared timer as last heard (poll or POST reply), for the Settings page
+     bool have_snap = false;
+     int poll_fails = 0;
++    hg_anki::SyncWatch sync_watch;   // the follow-up reads after a Sync press
+     for (;;) {
+         const int64_t now = NowMs();
+         if (g_dismiss.exchange(false)) tracker.DismissAlert();
+@@ -339,7 +357,7 @@ void Task(void*) {
+             {
+                 std::lock_guard<std::mutex> l(g_mu);
+                 dc = g_deck_slot.Take(NowMs(), Application::GetInstance().GetDeviceState() == kDeviceStateIdle, &expired);
+-                if (expired) g_deck_result = hg_anki::ResultText(hg_anki::Result::kBusy);
++                if (expired) { g_deck_result = hg_anki::ResultText(hg_anki::Result::kBusy); g_sync_text.clear(); }
+             }
+             if (dc.kind != hg_anki::Kind::kNone) {
+                 std::shared_ptr<const hg_anki::DeckList> list;
+@@ -349,11 +367,28 @@ void Task(void*) {
+                     again.kind = hg_anki::Kind::kLoad;
+                     if (DeckSend(url, again, &list) != hg_anki::Result::kOk) list.reset();
+                 }
+-                ESP_LOGI(TAG, "flashcards %s: %s (stack high water %u bytes free)", dc.kind == hg_anki::Kind::kLoad ? "load" : "pick",
++                ESP_LOGI(TAG, "flashcards %s: %s (stack high water %u bytes free)", dc.kind == hg_anki::Kind::kLoad ? "load" : dc.kind == hg_anki::Kind::kSync ? "sync" : "pick",
+                          hg_anki::ResultText(r), (unsigned)uxTaskGetStackHighWaterMark(nullptr));
++                const bool pressed_sync = dc.kind == hg_anki::Kind::kSync;
++                if (pressed_sync && list && list->sync == hg_anki::SyncState::kPending) sync_watch.Start(NowMs());
++                const std::string sync_text = list ? hg_anki::SyncText(*list) : std::string();
+                 std::lock_guard<std::mutex> l(g_mu);
+                 if (list && g_deck_open.load()) { g_decks = std::move(list); ++g_decks_version; }
+-                g_deck_result = r == hg_anki::Result::kOk ? (dc.kind == hg_anki::Kind::kLoad ? "" : "Done") : hg_anki::ResultText(r);
++                if (r == hg_anki::Result::kOk) g_sync_text = sync_text;
++                else if (pressed_sync) g_sync_text.clear();   // not "Syncing...": the press did not reach the Pi
++                g_deck_result = r == hg_anki::Result::kOk ? (dc.kind == hg_anki::Kind::kSelect || dc.kind == hg_anki::Kind::kClear ? "Done" : "") : hg_anki::ResultText(r);
++            }
++        }
++
++        // The follow-up reads after a Sync press: only while the page is open and she is idle, bounded (hg_anki::SyncWatch).
++        {
++            if (!g_deck_open.load()) sync_watch.Stop();
++            bool gave_up = false;
++            if (!url.empty() && sync_watch.Due(NowMs(), Application::GetInstance().GetDeviceState() == kDeviceStateIdle, &gave_up)) {
++                FollowSync(url, &sync_watch);
++            } else if (gave_up) {
++                std::lock_guard<std::mutex> l(g_mu);
++                g_sync_text = "Still waiting: check back soon";
+             }
+         }
+ 
+@@ -434,6 +469,7 @@ void RequestDecks(const hg_anki::DeckCommand& cmd) {
+         std::lock_guard<std::mutex> l(g_mu);
+         g_deck_slot.Submit(cmd, NowMs());
+         g_deck_result = cmd.kind == hg_anki::Kind::kLoad ? "" : "Sending...";
++        if (cmd.kind == hg_anki::Kind::kSync) { g_deck_result.clear(); g_sync_text = "Syncing..."; }
+     }
+     xTaskNotifyGive(g_task);
+ }
+@@ -444,13 +480,14 @@ DeckView DeckSnapshot() {
+     v.list = g_decks;
+     v.version = g_decks_version;
+     v.result = g_deck_result;
++    v.sync_text = g_sync_text;
+     return v;
+ }
+ 
+ void SetDeckPageOpen(bool open) {
+     std::lock_guard<std::mutex> l(g_mu);
+     g_deck_open.store(open);
+-    if (!open) { g_decks.reset(); g_deck_result.clear(); }
++    if (!open) { g_decks.reset(); g_deck_result.clear(); g_sync_text.clear(); }
+     ++g_decks_version;
+ }
+ 
+diff --git a/main/boards/m5stack/core-s3/hg_timer_overlay.h b/main/boards/m5stack/core-s3/hg_timer_overlay.h
+index 09b5134..9721d22 100644
+--- a/main/boards/m5stack/core-s3/hg_timer_overlay.h
++++ b/main/boards/m5stack/core-s3/hg_timer_overlay.h
+@@ -43,6 +43,7 @@ struct DeckView {
+     std::shared_ptr<const hg_anki::DeckList> list;
+     uint32_t version = 0;
+     std::string result;
++    std::string sync_text;   // the Pi's sync status ("Synced 3 min ago", "Syncing..."), "" when it has none
+ };
+ void RequestDecks(const hg_anki::DeckCommand& cmd);
+ DeckView DeckSnapshot();

@@ -7,6 +7,8 @@
 * ``anki_regrade_last(ease)``      replace the last grade (the user disagreed); Anki's undo, never doubled
 * ``anki_skip()``                  bury this card until tomorrow, next card
 * ``anki_select_deck(name)``       remember which deck to study when none is named (shown on the dashboard and the robot too)
+* ``anki_sync()``                  sync with AnkiWeb now ("sync my flashcards"); the same sync the dashboard's and the robot's
+                                   Sync buttons ask for through the shared state file (see ``start_refresher``)
 * ``anki_status()`` / ``anki_stop()``
 
 Each returns ``{"ok": bool, "say": str, ...}``. Arguments come from untrusted model output and are
@@ -17,7 +19,9 @@ AI-drafted (Claude Sonnet 5.5); human review pending.
 from __future__ import annotations
 
 import logging
+import os
 import threading
+import time
 from typing import Any
 
 from .config import Config
@@ -47,6 +51,10 @@ TOOLS: dict[str, dict[str, Any]] = {
     "anki_regrade_last": {"description": (
         f"The user disagrees with the grade just given ('mark that again', 'that was easy'): replace it with {EASE_LIST}.")},
     "anki_skip": {"description": "Skip the current card (Anki buries it until tomorrow) and read the next one. Only when the user says skip."},
+    "anki_sync": {"description": (
+        "Sync the flashcards with AnkiWeb right now ('sync my flashcards', 'update my cards', 'refresh my Anki'). Takes a few "
+        "seconds. Says whether it worked and how many cards are due in the study deck: say that in one short sentence. "
+        "Not needed before a review: anki_start syncs when it has to.")},
     "anki_status": {"description": "How the review is going: reviewed, right, missed, left. For 'how many left'."},
     "anki_stop": {"description": "End the review: syncs with AnkiWeb and reports what was reviewed and what is left."},
 }
@@ -71,24 +79,52 @@ def shutdown() -> None:
 
 REFRESH_FIRST_S = 45.0       # soon after the server starts, so the dashboard has a deck list within a minute
 REFRESH_EVERY_S = 1800.0
+MAX_POLL_BACKOFF_S = 30.0
+SYNC_POLL_S = 2.0            # how often the Sync buttons' requests are looked for: one stat() of the state file
+
+
+def _signature(path: Any) -> tuple | None:
+    """Changes whenever the state file is replaced or rewritten (every writer replaces it atomically); None when absent."""
+    try:
+        st = os.stat(path)
+    except (OSError, TypeError):   # absent, or no file configured
+        return None
+    return st.st_ino, st.st_mtime_ns, st.st_size
 
 
 def start_refresher(stop: threading.Event, first: float = REFRESH_FIRST_S, every: float = REFRESH_EVERY_S,
-                    reviewer: Reviewer | None = None) -> threading.Thread | None:
-    """Keep the deck snapshot fresh while the server runs: ``Reviewer.refresh_snapshot`` shortly after start and every
-    30 minutes. None (no thread) when Anki or the picker is not set up. Set ``stop`` to end it."""
+                    reviewer: Reviewer | None = None, poll: float = SYNC_POLL_S) -> threading.Thread | None:
+    """The server's background thread. It keeps the deck snapshot fresh (``Reviewer.refresh_snapshot`` shortly after
+    start and every 30 minutes) and answers the Sync buttons: every ``poll`` seconds it stats the shared state file and,
+    only when that changed (or a request is still waiting), has the reviewer look for a requested sync. Cheap on a Pi:
+    one syscall per tick, no file read while nothing changes. None (no thread) when Anki or the picker is not set up.
+    Set ``stop`` to end it."""
     r = reviewer or get_reviewer()
     if not r.cfg.enabled or r._study is None:
         return None
 
     def loop() -> None:
-        wait = first
-        while not stop.wait(wait):
-            wait = every
+        refresh_at = time.monotonic() + first
+        seen: tuple | None = ()      # never equal to a real signature: the first tick looks (a request may be waiting)
+        waiting = False
+        failures = 0                 # consecutive bad ticks: the poll backs off (2, 4, 8, ... 30 s) instead of hammering
+        while not stop.wait(max(0.0, min(poll * 2 ** min(failures, 4), MAX_POLL_BACKOFF_S, refresh_at - time.monotonic()))):
             try:
-                r.refresh_snapshot()
+                now = _signature(r.cfg.study_file)
+                if waiting or now != seen:
+                    seen = now
+                    waiting = r.serve_sync_request()
+                failures = 0
             except Exception as exc:  # noqa: BLE001 - housekeeping must never take the server down
-                log.warning("snapshot refresh failed (%s)", type(exc).__name__)
+                log.warning("sync request failed (%s)", type(exc).__name__)
+                waiting = True    # look again later: a request must not be lost to one bad moment
+                failures += 1
+            if time.monotonic() >= refresh_at:
+                refresh_at = time.monotonic() + every
+                try:
+                    r.refresh_snapshot()
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("snapshot refresh failed (%s)", type(exc).__name__)
 
     thread = threading.Thread(target=loop, name="anki-snapshot", daemon=True)
     thread.start()
@@ -128,6 +164,8 @@ def call(tool: str, args: dict | None = None, reviewer: Reviewer | None = None) 
             return r.regrade_last(_ease(args))
         if tool == "anki_skip":
             return r.skip()
+        if tool == "anki_sync":
+            return r.sync_flashcards()
         if tool == "anki_status":
             return r.status()
         return r.stop()

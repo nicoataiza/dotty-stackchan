@@ -70,7 +70,7 @@ def test_the_list_is_names_due_counts_the_selection_and_the_snapshot_age(rig):
     assert status == 200 and headers["Cache-Control"] == "no-store" and headers["Content-Type"] == "application/json; charset=utf-8"
     assert body["sel"] == "Garden::Herbs" and body["age_s"] == int(__import__("time").time() - NOW) or body["age_s"] >= 0
     assert [(d["n"], d["d"]) for d in body["decks"]] == [(d["name"], d["due"]) for d in DECKS]
-    assert set(body) == {"sel", "age_s", "decks"}
+    assert set(body) == {"sel", "age_s", "sync", "sync_res", "sync_age_s", "decks"}
     assert "\U0001F9EE".encode() in raw                           # raw UTF-8, not a surrogate-pair escape
     assert b"\\ud83e" not in raw and body["decks"][2]["n"] == DECKS[2]["name"]
     assert len(raw) < 24 * 1024
@@ -79,7 +79,7 @@ def test_the_list_is_names_due_counts_the_selection_and_the_snapshot_age(rig):
 def test_an_empty_state_is_an_empty_list_not_an_error(rig):
     rig.path.unlink()
     status, _, body, _ = get()
-    assert status == 200 and body == {"sel": "", "age_s": -1, "decks": []}
+    assert status == 200 and body == {"sel": "", "age_s": -1, "sync": "idle", "sync_res": "", "sync_age_s": -1, "decks": []}
 
 
 def test_a_selection_whose_deck_is_gone_is_not_offered(rig):

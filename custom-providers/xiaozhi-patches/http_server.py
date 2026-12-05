@@ -314,7 +314,7 @@ def _dotty_make_vision_handler(config: dict):
 # DOTTY-PATCH: the robot's focus-timer write path (bearer key, rate limits, FocusTimer; see robot_apps.py).
 _dotty_focus_writer = _FocusWriter()
 # DOTTY-PATCH: the robot's flashcard deck picker (Settings > Flashcards): list the decks, select one. Personal data, so
-# both routes need the per-device bearer key (see robot_apps.py AnkiDeckApi).
+# all three routes need the per-device bearer key (see robot_apps.py AnkiDeckApi).
 _dotty_anki_api = _AnkiDeckApi()
 
 
@@ -958,6 +958,15 @@ class SimpleHttpServer:
         path = _os_mod.environ.get("STACKCHAN_ANKI_STUDY_FILE", "").strip()
         return await _dotty_anki_api.handle_select(request, request.headers["Device-Id"].strip(), path)
 
+    async def _dotty_anki_sync(self, request: "web.Request") -> "web.Response":
+        """POST /xiaozhi/apps/anki-sync -- the robot's Sync button asks the Anki server (through the state file) to sync."""
+        status, why = _dotty_focus_timer_device_ok(
+            request.headers, (self.config.get("server") or {}).get("auth"))
+        if status != 200:
+            return web.json_response({"error": why}, status=status, headers={"Cache-Control": "no-store"})
+        path = _os_mod.environ.get("STACKCHAN_ANKI_STUDY_FILE", "").strip()
+        return await _dotty_anki_api.handle_sync(request, request.headers["Device-Id"].strip(), path)
+
     # END DOTTY-PATCH --------------------------------------------------------
 
     async def start(self):
@@ -1068,6 +1077,10 @@ class SimpleHttpServer:
                         web.post(
                             "/xiaozhi/apps/anki-deck",
                             self._dotty_anki_deck,
+                        ),
+                        web.post(
+                            "/xiaozhi/apps/anki-sync",
+                            self._dotty_anki_sync,
                         ),
                     ]
                 )

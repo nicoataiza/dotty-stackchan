@@ -60,6 +60,10 @@ def build_server() -> Any:
     async def anki_skip() -> dict:
         return await _run("anki_skip")
 
+    @mcp.tool(name="anki_sync", description=desc["anki_sync"])
+    async def anki_sync() -> dict:
+        return await _run("anki_sync")
+
     @mcp.tool(name="anki_status", description=desc["anki_status"])
     async def anki_status() -> dict:
         return await _run("anki_status")

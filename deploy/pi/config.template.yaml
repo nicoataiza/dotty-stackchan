@@ -34,7 +34,7 @@ VAD:
     threshold: 0.5
     threshold_low: 0.3
     model_dir: models/snakers4_silero-vad
-    min_silence_duration_ms: 600
+    min_silence_duration_ms: 500
     min_speech_duration_ms: 250
 
 ASR:
@@ -43,7 +43,7 @@ ASR:
     model_dir: models/SenseVoiceSmall-onnx
     output_dir: tmp/
     language: en
-    num_threads: 2
+    num_threads: 4   # Pi 5 has 4 cores; the LLM wait that follows ASR leaves them idle (6 s clip: 0.50 s -> 0.37 s)
     use_itn: true
 
 TTS:

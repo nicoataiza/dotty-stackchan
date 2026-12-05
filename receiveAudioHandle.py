@@ -326,6 +326,76 @@ def _is_help_request(text: str) -> bool:
     return any(phrase in lower for phrase in _HELP_PHRASES)
 
 
+# ---------- Goodbye: reply, then end the session ----------
+# "Goodbye" is only a goodbye when it is the whole utterance (plus politeness and the robot's
+# name): "say bye to my mum" or "what does goodbye mean" must stay ordinary conversation, so this
+# matches whole utterances, never substrings. The session closes through xiaozhi's own
+# `conn.close_after_chat`, which sendAudioMessage honours only after the reply's last TTS
+# sentence has been sent and played out (no abort, nothing cut off).
+_GOODBYE_CORES: frozenset[tuple[str, ...]] = frozenset(
+    tuple(p.split()) for p in (
+        "goodbye", "bye", "bye bye", "see ya",
+        # Mishearings seen from the ASR ("Okay, by Jenny"); safe because the whole utterance must match.
+        "by", "by by", "bye by", "by bye", "farewell", "cheerio",
+        "good night", "goodnight", "night night",
+        "see you", "see you later", "see you soon", "see you tomorrow", "see you then",
+        "see you around", "see you next time",
+        "talk to you later", "talk to you soon", "catch you later", "talk later",
+        "thats all", "that is all", "thats all for now", "thats all for today",
+        "that will be all", "thatll be all", "stop listening", "stop listening now",
+    )
+)
+# Words that may surround a goodbye without changing it ("okay bye Jenny", "thanks, bye for now").
+_GOODBYE_FILLERS: frozenset[tuple[str, ...]] = frozenset(
+    tuple(p.split()) for p in (
+        "ok", "okay", "alright", "all right", "well", "so", "right", "um", "uh", "oh", "yeah",
+        "thanks", "thank you", "thank you very much", "cheers", "please", "now", "for now",
+        "jenny", "jennie", "jenni", "jeni", "dotty", "stackchan", "stack chan", "robot",
+    )
+)
+_GOODBYE_MAX_WORDS = 12
+_GOODBYE_MAX_UNIT = max(len(u) for u in _GOODBYE_CORES | _GOODBYE_FILLERS)
+_GOODBYE_PUNCT_RE = re.compile(r"[^a-z0-9\s]")
+
+
+def _goodbye_words(text: str) -> list[str]:
+    """Lowercased words of an ASR transcript: apostrophes dropped, other punctuation (including the
+    hyphen of "bye-bye") a space, and the spellings "good bye" / "byebye" folded into one form."""
+    lower = text.lower().replace("'", "").replace("\u2019", "")
+    flat = " ".join(_GOODBYE_PUNCT_RE.sub(" ", lower).split())
+    return re.sub(r"\bgood bye\b", "goodbye", re.sub(r"\bbyebye\b", "bye bye", flat)).split()
+
+
+def _is_goodbye(text: str) -> bool:
+    """True when the whole utterance is a goodbye: one or more goodbye phrases, optionally mixed
+    with fillers ("thanks", "okay", the robot's name)."""
+    words = _goodbye_words(text)
+    if not words or len(words) > _GOODBYE_MAX_WORDS:
+        return False
+
+    def parse(i: int, saw_core: bool) -> bool:
+        if i == len(words):
+            return saw_core
+        for size in range(_GOODBYE_MAX_UNIT, 0, -1):
+            unit = tuple(words[i:i + size])
+            if len(unit) != size:
+                continue
+            if unit in _GOODBYE_CORES and parse(i + size, True):
+                return True
+            if unit in _GOODBYE_FILLERS and parse(i + size, saw_core):
+                return True
+        return False
+
+    return parse(0, False)
+
+
+GOODBYE_PROMPT = (
+    "[GOODBYE] The user just said goodbye, and the conversation ends after your reply. Reply with "
+    "ONE short, warm goodbye line (under 12 words) that reminds them they can wake you again "
+    "whenever they like. Do not ask a question and do not use tools."
+)
+
+
 async def _send_led_color(conn: "ConnectionHandler", r: int, g: int, b: int) -> None:
     try:
         await _mcp_call_tool(
@@ -1231,6 +1301,11 @@ async def startToChat(conn: "ConnectionHandler", text, injected: bool = False):
         if not injected and _note_barge_in(conn):
             return
 
+    if getattr(conn, "_dotty_goodbye_pending", False) and not injected:
+        # A goodbye whose reply never reached the end of speech: the user is still here.
+        conn._dotty_goodbye_pending = False
+        conn.close_after_chat = False
+
     intent_handled = await handle_user_intent(conn, actual_text)
 
     if intent_handled:
@@ -1288,6 +1363,16 @@ async def startToChat(conn: "ConnectionHandler", text, injected: bool = False):
             f"state. Say only a SHORT one-liner (under 12 words). "
             f"Suggested: {ack_hint!r}",
         )
+        return
+
+    if _is_goodbye(user_text):
+        conn.logger.bind(tag=TAG).info(f"Goodbye intent detected: {user_text[:60]}")
+        # Close once the reply has played. An abort (barge-in) clears the flag, so talking over
+        # the goodbye keeps the session; the marker lets the next turn undo a flag whose reply
+        # never finished.
+        conn.close_after_chat = True
+        conn._dotty_goodbye_pending = True
+        conn.executor.submit(conn.chat, GOODBYE_PROMPT)
         return
 
     if _is_help_request(user_text):

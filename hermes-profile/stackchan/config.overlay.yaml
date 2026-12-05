@@ -7,7 +7,7 @@ model:
   base_url: https://api.deepseek.com/v1
 agent:
   reasoning_overrides:
-    deepseek-flash: low
+    deepseek-flash: medium
 # Allow-list: the ONLY built-in toolsets the voice agent sees. Every extra
 # toolset adds schema tokens to every turn (Phase 1 measured the baseline at
 # 11,107 prompt tokens with the defaults). MCP servers from hermes-profile/mcp/

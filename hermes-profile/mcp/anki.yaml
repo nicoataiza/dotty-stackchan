@@ -1,5 +1,5 @@
 # stackchan-anki: Anki flashcard review by voice (hermes-mcp/anki): anki_decks, anki_start, anki_select_deck, anki_check,
-# anki_grade, anki_regrade_last, anki_skip, anki_status, anki_stop. Merged into mcp_servers.anki by hermes-profile/install.sh,
+# anki_grade, anki_regrade_last, anki_skip, anki_sync, anki_status, anki_stop. Merged into mcp_servers.anki by hermes-profile/install.sh,
 # but ONLY while the profile .env has a non-empty STACKCHAN_ANKI_HKEY (see stackchan_requires_env), which
 # deploy/pi/anki-login.sh writes after the owner logs in to AnkiWeb (the sync key only, never the password).
 # Without it the server is removed from config.yaml and the model is never offered Anki. install.sh strips that

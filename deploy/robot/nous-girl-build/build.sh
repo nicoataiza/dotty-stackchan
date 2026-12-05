@@ -2,7 +2,7 @@
 # AI-drafted (Claude Sonnet 5.5); human review pending.
 # Prepare a copy of the nous-girl-stackchan v3.6.7-dj7 firmware tree and build it. Never flashes anything.
 #
-# usage: IDF_PATH=<esp-idf v6.1 checkout> build.sh <nous-girl-stackchan checkout> <work dir> [--prepare-only] [--no-patch] [--no-timer-patch] [--no-menu-patch] [--no-anki-patch]
+# usage: IDF_PATH=<esp-idf v6.1 checkout> build.sh <nous-girl-stackchan checkout> <work dir> [--prepare-only] [--no-patch] [--no-timer-patch] [--no-menu-patch] [--no-anki-patch] [--no-sync-patch] [--no-perf-patch] [--diag]
 #
 #   <work dir>/fw   is created as a COPY of <checkout>/firmware-src/v3.6.7-dj7 (the checkout is only read).
 #   The personal-use tribute art is overlaid if, and only if, the checkout has faces/tribute/nous-girl/.
@@ -10,14 +10,17 @@
 #   unless --no-patch is given; --no-timer-patch applies only the wake-word patch (the build before the focus timer);
 #   --no-menu-patch stops after the overlay (the focus timer without the Settings > Focus timer page, i.e. jenny-timer-run2).
 #   --no-anki-patch leaves out Settings > Flashcards (the build before it, i.e. jenny-timer-run3).
+#   anki-sync.patch (the Sync button on that page) comes right after it; --no-sync-patch leaves it out (the build before it, i.e. jenny-perf-run1).
+#   perf-tune.patch (LVGL refresh period 16 ms, LVGL built -O2) is applied last by default; --no-perf-patch leaves it out (i.e. jenny-anki-run1).
+#   --diag additionally applies diag-measure.patch (the measurement build: HgDiag log lines every 10 s; needs the overlay patch).
 #   --prepare-only stops before the build, so you can diff the tree.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${IDF_PATH:?set IDF_PATH to your ESP-IDF v6.1 checkout (the one install.sh esp32s3 was run in)}"
-[[ $# -ge 2 ]] || { sed -n '2,12p' "${BASH_SOURCE[0]}" >&2; exit 2; }
+[[ $# -ge 2 ]] || { sed -n '2,16p' "${BASH_SOURCE[0]}" >&2; exit 2; }
 checkout="$(cd "$1" && pwd)"; work="$2"; shift 2
-prepare_only=0; patch_it=1; timer_patch=1; menu_patch=1; anki_patch=1
+prepare_only=0; patch_it=1; timer_patch=1; menu_patch=1; anki_patch=1; sync_patch=1; perf_patch=1; diag_patch=0
 for a in "$@"; do
   case "$a" in
     --prepare-only) prepare_only=1 ;;
@@ -25,6 +28,9 @@ for a in "$@"; do
     --no-timer-patch) timer_patch=0 ;;
     --no-menu-patch) menu_patch=0 ;;
     --no-anki-patch) anki_patch=0 ;;
+    --no-sync-patch) sync_patch=0 ;;
+    --no-perf-patch) perf_patch=0 ;;
+    --diag) diag_patch=1 ;;
     *) echo "unknown option $a" >&2; exit 2 ;;
   esac
 done
@@ -51,8 +57,18 @@ if [[ $patch_it -eq 1 ]]; then
       (cd "$fw" && patch -p1 < "$here/focus-timer-menu.patch")
       if [[ $anki_patch -eq 1 ]]; then
         (cd "$fw" && patch -p1 < "$here/anki-deck-menu.patch")
+        if [[ $sync_patch -eq 1 ]]; then
+          (cd "$fw" && patch -p1 < "$here/anki-sync.patch")
+        fi
       fi
     fi
+  fi
+fi
+if [[ $patch_it -eq 1 ]]; then
+  [[ $perf_patch -eq 0 ]] || (cd "$fw" && patch -p1 < "$here/perf-tune.patch")
+  if [[ $diag_patch -eq 1 ]]; then
+    [[ $timer_patch -eq 1 ]] || { echo "--diag needs the focus-timer overlay patch (it hooks next to it)" >&2; exit 2; }
+    (cd "$fw" && patch -p1 < "$here/diag-measure.patch")
   fi
 fi
 [[ $prepare_only -eq 0 ]] || { echo "prepared $fw"; exit 0; }

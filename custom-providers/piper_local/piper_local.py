@@ -1,5 +1,6 @@
 import os
 import queue
+import threading
 import traceback
 from math import gcd
 
@@ -16,6 +17,30 @@ from core.utils.tts import MarkdownCleaner
 
 TAG = __name__
 logger = setup_logging()
+
+# One PiperVoice per model for the whole process. PiperVoice.load takes ~1.2 s and holds the GIL
+# for all of it, so loading it per connection froze the event loop (and the server hello) for
+# ~1.2 s every time the robot connected. The ONNX session is safe to share across connections.
+_VOICES: dict = {}
+_VOICES_LOCK = threading.Lock()
+
+
+def load_voice(model_path, config_path):
+    """The shared PiperVoice for this model, loaded on first use."""
+    with _VOICES_LOCK:
+        key = (str(model_path), str(config_path))
+        if key not in _VOICES:
+            _VOICES[key] = PiperVoice.load(model_path, config_path)
+        return _VOICES[key]
+
+
+def preload(config):
+    """Load the configured voice at server start so no connection ever pays for it.
+
+    A missing model or config is left for TTSProvider to report on the connection that needs it."""
+    model_path, config_path = config.get("model_path"), config.get("config_path")
+    if model_path and config_path and os.path.exists(model_path) and os.path.exists(config_path):
+        load_voice(model_path, config_path)
 
 
 class TTSProvider(TTSProviderBase):
@@ -53,7 +78,7 @@ class TTSProvider(TTSProviderBase):
                 f"piper_local: config_path missing or not found: {config_path!r}"
             )
 
-        self.voice_obj = PiperVoice.load(model_path, config_path)
+        self.voice_obj = load_voice(model_path, config_path)
 
         self.opus_encoder = opus_encoder_utils.OpusEncoderUtils(
             sample_rate=24000, channels=1, frame_size_ms=60
