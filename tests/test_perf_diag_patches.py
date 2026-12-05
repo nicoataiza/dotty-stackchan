@@ -218,7 +218,7 @@ def test_patches_are_public_safe():
 
 def test_build_sh_applies_perf_last_by_default_and_diag_only_on_request():
     assert SH.index("anki-deck-menu.patch\"") < SH.index("perf-tune.patch\"") < SH.index("diag-measure.patch\"")
-    assert "--no-perf-patch" in SH and "perf_patch=1; diag_patch=0" in SH and "--diag) diag_patch=1" in SH
+    assert "--no-perf-patch" in SH and "perf_patch=1; mww_patch=1; diag_patch=0" in SH and "--diag) diag_patch=1" in SH
     assert "--diag needs the focus-timer overlay patch" in SH
     assert subprocess.run(["bash", "-n", str(BUILD / "build.sh")]).returncode == 0
 
@@ -236,7 +236,8 @@ def test_host_test_for_the_diag_logic_passes(tmp_path):
 
 
 @pytest.mark.skipif(not os.environ.get("NOUS_GIRL_CHECKOUT"), reason="set NOUS_GIRL_CHECKOUT to prove the patches apply to pristine dj7")
-@pytest.mark.parametrize("flags", [[], ["--no-perf-patch", "--diag"], ["--diag"], ["--no-perf-patch"]])
+@pytest.mark.parametrize("flags", [[], ["--no-perf-patch", "--no-mww-patch", "--diag"], ["--diag"], ["--no-perf-patch", "--no-mww-patch"],
+                                   ["--no-mww-patch"]])
 def test_every_combination_applies_cleanly_to_pristine_dj7(tmp_path, flags):
     work = tmp_path / "work"
     run = subprocess.run(["bash", str(BUILD / "build.sh"), os.environ["NOUS_GIRL_CHECKOUT"], str(work), "--prepare-only", *flags],
