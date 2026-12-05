@@ -86,3 +86,52 @@ index 9e29091..3ffa8f6 100644
    espressif/button: ~4.2.1
    espressif/knob: ^1.1.0
    esphome/esp-hub75:
+diff --git a/sdkconfig b/sdkconfig
+index 4755dc9..d8ace1a 100644
+--- a/sdkconfig
++++ b/sdkconfig
+@@ -1201,6 +1201,30 @@ CONFIG_EMOTE_DEF_BG_COLOR=0x000000
+ CONFIG_EMOTE_ASSETS_HASH_TABLE_SIZE=32
+ # end of Expression Emote Configuration
+ 
++#
++# ESP-NN
++#
++# default:
++# CONFIG_NN_ANSI_C is not set
++# default:
++CONFIG_NN_OPTIMIZED=y
++# default:
++CONFIG_NN_OPTIMIZATIONS=1
++# default:
++# CONFIG_NN_SKIP_NUDGE is not set
++
++#
++# Dual-core worker
++#
++# default:
++CONFIG_NN_DUAL_CORE_WORKER_STACK_SIZE=4096
++# default:
++CONFIG_NN_DUAL_CORE_WORKER_STACK_INTERNAL_FIRST=y
++# default:
++# CONFIG_NN_DUAL_CORE_WORKER_STACK_PSRAM is not set
++# end of Dual-core worker
++# end of ESP-NN
++
+ #
+ # ESP Speech Recognition
+ #
+@@ -4398,6 +4422,13 @@ CONFIG_DSP_MAX_FFT_SIZE_4096=y
+ CONFIG_DSP_MAX_FFT_SIZE=4096
+ # end of DSP Library
+ 
++#
++# ESP TFLite-Micro
++#
++# default:
++CONFIG_ESP_TFLITE_MICRO_USE_ESP_NN=y
++# end of ESP TFLite-Micro
++
+ #
+ # Camera configuration
+ #

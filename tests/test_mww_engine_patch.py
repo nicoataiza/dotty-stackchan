@@ -32,7 +32,15 @@ import mww_model_header  # noqa: E402
 # ---- mww-tflm.patch -----------------------------------------------------------------------------------------------------
 
 def test_tflm_touches_only_the_dependency_files_and_the_top_cmake():
-    assert sorted(files(TFLM)) == ["CMakeLists.txt", "dependencies.lock", "main/idf_component.yml"]
+    assert sorted(files(TFLM)) == ["CMakeLists.txt", "dependencies.lock", "main/idf_component.yml", "sdkconfig"]
+
+
+def test_tflm_sdkconfig_only_adds_the_new_components_defaults():
+    cfg = hunk(TFLM, "sdkconfig")
+    assert not [ln for ln in removed(cfg).splitlines() if ln.strip()]
+    settings = [ln for ln in added(cfg).splitlines() if ln.startswith("CONFIG_")]
+    assert all(ln.startswith(("CONFIG_NN_", "CONFIG_ESP_TFLITE_MICRO_")) for ln in settings), settings
+    assert "CONFIG_NN_SKIP_NUDGE=y" not in settings      # bit-exact int8, as the offline evaluation assumes
 
 
 def test_tflm_adds_exactly_two_pinned_components_and_moves_nothing_else():

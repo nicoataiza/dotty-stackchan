@@ -22,7 +22,7 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${IDF_PATH:?set IDF_PATH to your ESP-IDF v6.1 checkout (the one install.sh esp32s3 was run in)}"
 [[ $# -ge 2 ]] || { sed -n '2,19p' "${BASH_SOURCE[0]}" >&2; exit 2; }
-checkout="$(cd "$1" && pwd)"; work="$2"; shift 2
+checkout="$(cd "$1" && pwd)"; work="$(realpath -m "$2")"; shift 2   # absolute: the lock check below runs from inside $fw
 prepare_only=0; patch_it=1; timer_patch=1; menu_patch=1; anki_patch=1; sync_patch=1; perf_patch=1; mww_patch=1; diag_patch=0
 for a in "$@"; do
   case "$a" in
