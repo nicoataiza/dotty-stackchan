@@ -592,3 +592,74 @@ def test_a_filler_is_not_timed_as_the_first_reply_chunk(caplog):
     client = FakeClient([ToolProgress("web_search", "running"), Text("\U0001F60A Found it.")])
     run(make(client), "what is the news today")
     assert sum("first reply chunk after" in r.getMessage() for r in caplog.records) == 1
+
+
+# ---- conversation continuity across robot reconnects -------------------------------------
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def continuity(devices, window_s=180.0):
+    """A provider whose sessions map to devices through ``devices`` (session -> device id)."""
+    clock, client = Clock(), FakeClient([Text("\U0001F60A Ok.")])
+    convs = hv._Conversations(window_s, device_of=devices.get, clock=clock)
+    provider = hv.LLMProvider({}, client=client, tools_call=FakeTools(), conversations=convs)
+    return provider, client, clock
+
+
+def keys(client):
+    return [c["session_id"] for c in client.calls]
+
+
+def test_a_reconnect_within_the_window_continues_the_conversation():
+    provider, client, clock = continuity({"s1": "robot-a", "s2": "robot-a"})
+    run(provider, "help me study my flash cards", session="s1")
+    clock.t += 53                       # the robot reconnects before the user answers the card
+    run(provider, "four billion", session="s2")
+    assert keys(client) == ["stackchan-s1", "stackchan-s1"]
+
+
+def test_a_reconnect_after_the_window_starts_fresh():
+    provider, client, clock = continuity({"s1": "robot-a", "s2": "robot-a"})
+    run(provider, "hello", session="s1")
+    clock.t += 181
+    run(provider, "hello again", session="s2")
+    assert keys(client) == ["stackchan-s1", "stackchan-s2"]
+
+
+def test_the_window_counts_from_the_end_of_the_last_turn_and_chains():
+    provider, client, clock = continuity({"s1": "robot-a", "s2": "robot-a", "s3": "robot-a"})
+    run(provider, "one", session="s1")
+    clock.t += 170
+    run(provider, "two", session="s2")
+    clock.t += 170                      # 340 s after s1, but only 170 s after the last turn
+    run(provider, "three", session="s3")
+    assert keys(client) == ["stackchan-s1"] * 3
+
+
+def test_a_goodbye_ends_the_conversation():
+    provider, client, clock = continuity({"s1": "robot-a", "s2": "robot-a"})
+    run(provider, "hello", session="s1")
+    run(provider, "[GOODBYE] The user just said goodbye.", session="s1")
+    clock.t += 5
+    run(provider, "hey", session="s2")
+    assert keys(client) == ["stackchan-s1", "stackchan-s1", "stackchan-s2"]
+
+
+def test_another_robot_or_an_unknown_device_never_continues():
+    provider, client, clock = continuity({"s1": "robot-a", "s2": "robot-b"})
+    run(provider, "hello", session="s1")
+    run(provider, "hi", session="s2")
+    run(provider, "hi", session="s3")   # no device known
+    assert keys(client) == ["stackchan-s1", "stackchan-s2", "stackchan-s3"]
+
+
+def test_the_session_map_stays_bounded():
+    convs = hv._Conversations(180.0, device_of=lambda _s: None)
+    for i in range(hv._Conversations.MAX_SESSIONS + 10):
+        convs.key_for(f"s{i}")
+    assert len(convs._keys) == hv._Conversations.MAX_SESSIONS

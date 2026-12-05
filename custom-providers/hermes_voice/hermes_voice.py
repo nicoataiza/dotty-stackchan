@@ -7,7 +7,7 @@ One turn:
 2. an explicit tool phrasing ("remember that...", "play the song called...") calls
    ``stackchan_voice.tools.call`` directly and speaks the tool's ``say``;
 3. everything else streams from the Hermes API server (one Hermes conversation per xiaozhi
-   connection) and Hermes decides about tools itself.
+   connection, continued across a reconnect: see ``_Conversations``) and Hermes decides about tools itself.
 
 Every spoken chunk, from every path, goes through ``textUtils.guard_tts_stream``: exactly one
 leading face emoji, and the fail-closed blocked-words filter when Kid Mode is on. A newer
@@ -35,6 +35,7 @@ Configuration (``data/.config.yaml``)::
         tool_indicator: true             # LED + thinking face + dashboard chip while a tool runs
         tool_filler: true                # say "Let me check." before slow tools (web, calendar, flashcard sync)
         tool_filler_tools: [web_, calendar_, anki_sync]   # tool-name fragments that count as slow
+        continue_window_s: 180           # a robot reconnecting within this of its last turn keeps the conversation
 
     Environment: ``STACKCHAN_ACTIVE_TOOL_FILE`` (chip file; unset = no chip),
     ``STACKCHAN_INDICATOR_LED`` (``0`` = leave the LED alone), ``STACKCHAN_INDICATOR_RGB``
@@ -314,6 +315,67 @@ class _Turns:
                     del self._locks[session_id]
 
 
+def _device_of(session_id: object) -> str | None:
+    """The device id of the live connection that owns ``session_id``; None when there is none (unit tests)."""
+    try:
+        from core.portal_bridge import active_connections  # type: ignore
+    except ImportError:
+        return None
+    conn = next((c for c in list(active_connections.values()) if getattr(c, "session_id", None) == session_id), None)
+    device = (getattr(conn, "headers", None) or {}).get("device-id") if conn is not None else None
+    return str(device) if device else None
+
+
+GOODBYE_MARK = "[GOODBYE]"   # receiveAudioHandle.GOODBYE_PROMPT: the reply to it closes the conversation
+DEFAULT_CONTINUE_WINDOW_S = 180.0
+
+
+class _Conversations:
+    """Which Hermes conversation a xiaozhi session talks to.
+
+    xiaozhi gives every robot connection a new session id, and the robot reconnects mid-chat (a long
+    pause, a re-wake), which used to start Hermes on a blank conversation: halfway through a flashcard
+    review she no longer knew a card was showing. A new session from the same device within
+    ``window_s`` of that device's last turn now continues its conversation. A goodbye ends it, so the
+    next wake starts fresh, and an unknown device never continues anything.
+    """
+
+    MAX_SESSIONS = 64
+
+    def __init__(self, window_s: float, device_of: Callable[[object], str | None] = _device_of,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self._window, self._device_of, self._clock = window_s, device_of, clock
+        self._mu = threading.Lock()
+        self._keys: dict[object, str] = {}                     # session -> Hermes conversation key
+        self._last: dict[str, tuple[str, float, bool]] = {}    # device -> (key, last activity, still open)
+
+    def key_for(self, session_id: object) -> str:
+        device = self._device_of(session_id)
+        with self._mu:
+            key = self._keys.get(session_id)
+            if key is None:
+                key = session_header_value(SESSION_PREFIX, session_id)
+                last = self._last.get(device) if device else None
+                if last is not None and last[2] and self._clock() - last[1] <= self._window:
+                    key = last[0]
+                    logger.info(f"HermesVoiceLLM: new robot session continues conversation {key}")
+                self._keys[session_id] = key
+                while len(self._keys) > self.MAX_SESSIONS:
+                    del self._keys[next(iter(self._keys))]
+            if device:
+                self._last[device] = (key, self._clock(), True)
+            return key
+
+    def touch(self, session_id: object, *, goodbye: bool = False) -> None:
+        """A turn ended: the window counts from here; after a goodbye nothing continues."""
+        device = self._device_of(session_id)
+        with self._mu:
+            key = self._keys.get(session_id)
+            last = self._last.get(device) if device else None
+            if key is not None and last is not None and last[0] == key:
+                self._last[device] = (key, self._clock(), not goodbye)
+
+
 def _noop(*_args: object) -> None:
     return None
 
@@ -328,6 +390,7 @@ class LLMProvider(LLMProviderBase):
         client: HermesClient | None = None,
         tools_call: Callable[..., dict] | None = None,
         indicator: ToolIndicator | None = None,
+        conversations: _Conversations | None = None,
     ) -> None:
         env_name = str(config.get("api_key_env") or "API_SERVER_KEY")
         api_key = os.environ.get(env_name, "").strip()
@@ -347,6 +410,8 @@ class LLMProvider(LLMProviderBase):
             "temperature": float(config.get("temperature", 0.7)),
         }
         self._turns = _Turns()
+        self._conversations = conversations or _Conversations(
+            float(config.get("continue_window_s", DEFAULT_CONTINUE_WINDOW_S)))
         self.on_tool_started: Callable[[object, str, str], None] = _noop
         self.on_reply_started: Callable[[object], None] = _noop
         self.on_turn_ended: Callable[[object], None] = _noop
@@ -393,6 +458,7 @@ class LLMProvider(LLMProviderBase):
                             self._notify(self.on_reply_started, session_id)
                         yield chunk
             finally:
+                self._conversations.touch(session_id, goodbye=user_text.lstrip().startswith(GOODBYE_MARK))
                 self._notify(self.on_turn_ended, session_id)
 
     def _respond(self, session_id, dialogue, user_text, room_view, kid_mode, turn) -> Iterator[str]:
@@ -452,7 +518,7 @@ class LLMProvider(LLMProviderBase):
 
     def _ask_hermes(self, session_id, dialogue, user_text, room_view, kid_mode, turn) -> Iterator[str]:
         messages = self._messages(dialogue, user_text, room_view, kid_mode)
-        header = session_header_value(SESSION_PREFIX, session_id)
+        header = self._conversations.key_for(session_id)
         spoke = fill_said = False
         try:
             with closing(self._client.stream(messages, header, **self._params)) as events:
