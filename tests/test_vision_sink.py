@@ -144,6 +144,9 @@ def test_post_with_a_bad_token_is_401_and_stores_nothing(sink_mod):
     h = Denied({})
     status, body, _ = run(post_and_get(h, upload(JPEG)))
     assert status == 401 and body["success"] is False and h.store.latest() is None
+    # A refused upload is logged, so "the robot never sent it" and "we refused it" can be told apart.
+    warned = h.logger.bind.return_value.warning.call_args
+    assert warned is not None and "invalid or expired token" in warned.args[0]
 
 
 def test_post_with_a_device_id_that_does_not_match_the_token(sink_mod):

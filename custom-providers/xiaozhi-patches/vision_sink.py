@@ -83,23 +83,28 @@ class VisionSinkHandler(VisionHandler):
         """The robot's photo upload (multipart: ``question`` text + the image file)."""
         valid, token_device = self._verify_auth_token(request)
         if not valid:
-            return self._cors(_fail("invalid or expired token", 401))
+            return self._refuse(request, "invalid or expired token", 401)
         if request.headers.get("Device-Id", "") != token_device:
-            return self._cors(_fail("device id does not match the token"))
+            return self._refuse(request, "device id does not match the token")
         if (request.content_length or 0) > MAX_PHOTO_BYTES + MAX_QUESTION_BYTES + 4096:
-            return self._cors(_fail("photo too large"))
+            return self._refuse(request, "photo too large")
         try:
             image = await self._read_image(request)
         except _Refused as exc:
-            return self._cors(_fail(str(exc)))
+            return self._refuse(request, str(exc))
         mime = sniff_image(image)
         if mime is None:
-            return self._cors(_fail("only JPEG and PNG photos are accepted"))
+            return self._refuse(request, "only JPEG and PNG photos are accepted")
         self.store.put(image, mime)
         self.logger.bind(tag=TAG).info(f"vision sink: kept a {mime} photo ({len(image)} bytes)")
         body = {"success": True, "action": "RESPONSE", "response": "Photo received."}
         return self._cors(web.Response(text=json.dumps(body, separators=(",", ":")),
                                        content_type="application/json"))
+
+    def _refuse(self, request: web.Request, message: str, status: int = 200) -> web.Response:
+        """Refuse an upload and say so in the log: a silent refusal looks exactly like a robot that never sent the photo."""
+        self.logger.bind(tag=TAG).warning(f"vision sink: refused an upload from {request.remote}: {message}")
+        return self._cors(_fail(message, status))
 
     @staticmethod
     async def _read_image(request: web.Request) -> bytes:
