@@ -1,0 +1,27 @@
+{
+  "type": "micro",
+  "wake_word": "Hey Jenny",
+  "model": "hey_jenny.tflite",
+  "sha256": "f2f65978ef4b0bbc66fe48e56e9eb2537cfc63f58203dfb2767a9c59fbe8f59a",
+  "trained_languages": [
+    "en"
+  ],
+  "version": 2,
+  "micro": {
+    "probability_cutoff": 0.63,
+    "feature_step_size": 10,
+    "sliding_window_size": 5,
+    "tensor_arena_size": 30000
+  },
+  "offline_eval": {
+    "cutoff": 0.63,
+    "recall": 0.8538,
+    "hard_fa": 0.0235,
+    "fa_per_hour": 0.3749,
+    "delay_median_s": 0.06,
+    "ambient_hours": 5.33,
+    "positives": 2400,
+    "hard_negatives": 1150,
+    "fa_budget_per_hour": 0.5
+  }
+}

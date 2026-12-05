@@ -594,3 +594,46 @@ The Flashcards page gets a green **Sync with AnkiWeb** button and a status line 
 **Verified on the robot.** Boot log has no `camera stream off`; a voice "what do you see?" gave `photo: frame ... luma mean 29 sd x10 15 min 28 max 55` (not flat), `take_photo: done in 501 ms`, the Pi's sink kept the JPEG and the reply described the scene (a dark room at 5 am, which matched).
 
 **Not fixed here.** Internal SRAM still dips to about 620 bytes for under a second while MultiNet (`mn7_en`, the "Hey Jenny" detector) loads at boot; steady free is 55 to 65 KB. A lighter wake-word engine is the follow-up.
+
+## 16. The light "Hey Jenny" detector: microWakeWord (`jenny-mww-run1`, flashed 2026-12-06)
+
+*AI-drafted (Claude Opus 5.5); human review pending.*
+
+**Why.** MultiNet (`mn7_en`) hears "Hey Jenny" today. It costs about 2.9 MB of PSRAM and 11 ms of CPU per 32 ms of audio, and while it loads at boot (7.07 s to 7.91 s in the serial log) internal SRAM drops to **620 bytes** (`Before AFE create: free=55539 min=620`). microWakeWord is a 62 KB streaming int8 model on TensorFlow Lite Micro.
+
+**What changed** (two patches after `perf-tune.patch`, see `deploy/robot/nous-girl-build/`):
+
+- `mww-tflm.patch`: `espressif/esp-tflite-micro` 1.4.3 + `esp-nn` 1.6.0 in the manifest and lock (no other component moves), their Kconfig defaults in `sdkconfig` (`NN_SKIP_NUDGE` off: bit-exact int8), TFLM built `-Os` instead of its own `-O3` (that alone was ~60 KB) and its `-Wshadow` noise quieted on that library only.
+- `mww-engine.patch`: `MicroWakeWord` (`main/audio/wake_words/mww_wake_word.{h,cc}`, written against the TFLM API; no ESPHome code, which is GPLv3) and its pure logic `hg_mww_logic.h` (config checks, feature quantisation, the sliding-window detector; host-tested). The feature front-end is the TFLM microfrontend + kissfft, vendored with their Apache-2.0 / BSD-3 notices; compiled on the host it is **bit-exact** with the `pymicro-features` front-end the model was trained on. Arena, interpreter, resolver and front-end state are in PSRAM. `Start()` clears the model's streaming state, so the "Hey Jenny" that started a conversation cannot wake her again when it ends.
+- **Settings > Wake words > Light wake word (microWakeWord)** (NVS `hg`/`ww_eng`, 0 = MultiNet, 1 = microWakeWord) picks the engine after a restart. **MultiNet stays the default.** If the model does not start (bad model, arena too small, no memory) or the value is unknown, she uses MultiNet. Sensitivity Low/Normal/High moves the model's cutoff (halfway to 1.0 / as trained / 0.10 lower, never under 0.50).
+- Every boot logs one line to compare the engines on the **same firmware**: `wake engine <name>: internal free=… min=…, PSRAM free=… min=…, N ms since boot`. microWakeWord also logs `mww: ready … arena used N of M … internal -X B, PSRAM -Y B`, a statistics line every ~30 s of listening (`mww: frame N us avg, … prob max P/255`) and each wake (`mww: wake "Hey Jenny", frame N us, prob P/255`).
+- `build.sh` applies both and installs the model with `mww_model_header.py` (checks the manifest, the file's sha256 and that it is a TFLite flatbuffer; a bad model fails the build). `--no-mww-patch` gives the `jenny-camfix-run1` tree byte for byte. App partition: **5% free** (0x46b40 bytes).
+
+**The model** (`deploy/robot/mww-training/`, synthetic data only, CPU, ~1 h of training): 24,000 Piper clips of "hey jenny" in six spellings, 11,500 clips of 23 close-sounding phrases as hard negatives, background audio and room reverb mixed in, the microWakeWord negative sets. Offline (`eval_hey_jenny.py`, the exact `.tflite` with a Python copy of the firmware's detector, proven to fire on the same frames as the C++):
+
+| run | cutoff | recall | close phrases that wake her | false wakes / hour | delay after the word |
+|---|---|---|---|---|---|
+| **run1 (shipped)**, 20k steps | **0.63** | **85.4%** | 2.3% | **0.37** | 0.06 s |
+| run1 at Sensitivity High (0.53) | 0.53 | 88.4% | 3.3% | 0.75 | 0.06 s |
+| run2, 20k + 10k fine-tune at a lower rate | 0.56 | 89.1% | 2.3% | 0.94 | 0.06 s |
+
+Held out: 2,400 synthetic "Hey Jenny" clips with noise and reverb, 1,150 close phrases, 5.3 h of dinner-party audio. Run 2 ties run 1 at one false wake an hour but is worse at the 0.5 / hour budget the shipped cutoff is picked for (72%), so run 1 ships. The plan's offline target (90% at ≤1 / hour) is just missed by both (89%); the robot test is what counts.
+
+**Images**: `~/stackchan-fw-build/out/jenny-mww-run1/` (`build.sh` from an empty `work-mww1`, no compiler warning, `sdkconfig` and `dependencies.lock` unchanged by the build). `SHA256SUMS` sha256 `ab4d8c2059e720a0007cafba4e8e491fac9bd37ac3ed4314115db5fc43f97116`; `xiaozhi.bin` `a8b78d98b720ff24a3217913bd1dba83031468d624004be9d149f4c929df391d`; partition table and assets identical to `jenny-camfix-run1`, so `--update` wrote the app only. Flashed 2026-12-06 09:40 with `--update --backup-now`; backup `~/stackchan-robot-backup/20261206-094024`. First boot on MultiNet (the default): `wake engine MultiNet: internal free=55327 min=564, PSRAM free=2087864`, MultiNet load 721 ms, no fault.
+
+**Not measured yet:** microWakeWord on the robot. The offline voices are synthetic and the test clips are deliberately hard (down to −5 dB SNR). The robot test below decides whether it replaces MultiNet.
+
+### Robot test (owner present; flash only on the owner's go)
+
+1. Plan, then flash the app only (no erase; Wi-Fi and settings stay; a fresh full backup is taken first):
+   ```bash
+   uv run --with esptool deploy/robot/flash_firmware.py --plan --images ~/stackchan-fw-build/out/jenny-mww-run1
+   uv run --with esptool deploy/robot/flash_firmware.py --update --backup-now --images ~/stackchan-fw-build/out/jenny-mww-run1 \
+     --expect-sums-sha256 ab4d8c2059e720a0007cafba4e8e491fac9bd37ac3ed4314115db5fc43f97116
+   ```
+2. **Baseline, MultiNet** (the new firmware boots MultiNet by default): log a boot (the serial logger; opening the port resets her), then say "Hey Jenny" 20 times from about 1.5 m with normal room noise, waiting for her to finish each time. Note misses. Save as `robot-multinet.log`.
+3. **microWakeWord**: Settings > Wake words > Light wake word on, Restart to apply. Same boot log and the same 20 tries, saved as `robot-mww.log`. Then 10 tries of close phrases ("hey Kenny", "hey Penny", "Jenny") that must not wake her.
+4. Compare: `python3 deploy/robot/mww-training/wake_log_summary.py robot-multinet.log robot-mww.log` (engine, internal SRAM and PSRAM after start, the boot low point, load time, every wake, inference time).
+5. **Keep it** only if it wakes at least as often as MultiNet and uses less memory; then a later build can make it the default. Otherwise turn the switch off (she is back on MultiNet after a restart). If she misses the owner's voice specifically, fine-tune on a few recordings of it (decided: only when needed).
+
+**Rollback:** the switch off is enough for the wake word. For the whole image: `flash_firmware.py --update --images ~/stackchan-fw-build/out/jenny-camfix-run1` (the previous app), or `--restore` with the backup taken in step 1.
