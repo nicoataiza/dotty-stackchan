@@ -14,7 +14,8 @@ import re
 import sys
 from pathlib import Path
 
-ENGINE = re.compile(r"wake engine (\S+): internal free=(\d+) min=(\d+), PSRAM free=(\d+) min=(\d+), (\d+) ms since boot")
+# Group 1 is the log line's own tick, the clock "Model 0:" is stamped with too (the "ms since boot" in the text is another).
+ENGINE = re.compile(r"\((\d+)\) AfeAudioEngine: wake engine (\S+): internal free=(\d+) min=(\d+), PSRAM free=(\d+) min=(\d+), \d+ ms since boot")
 BEFORE_AFE = re.compile(r"\((\d+)\) AfeAudioEngine: Before AFE create: free=(\d+) min=(\d+) largest=(\d+)")
 MODEL0 = re.compile(r"\((\d+)\) AfeAudioEngine: Model 0:")
 MWW_READY = re.compile(r"mww: ready, .*arena used (\d+) of (\d+).*internal -?(\d+) B, PSRAM -?(\d+) B")
@@ -29,8 +30,8 @@ def summarise(path: Path) -> dict:
     model0_ms = None
     for line in text.splitlines():
         if m := ENGINE.search(line):
-            out.update(engine=m[1], internal_free=int(m[2]), internal_min=int(m[3]), psram_free=int(m[4]),
-                       psram_min=int(m[5]), engine_ready_ms=int(m[6]))
+            out.update(engine=m[2], internal_free=int(m[3]), internal_min=int(m[4]), psram_free=int(m[5]),
+                       psram_min=int(m[6]), engine_ready_ms=int(m[1]))
         elif m := BEFORE_AFE.search(line):
             out.update(before_afe_free=int(m[2]), before_afe_min=int(m[3]))
         elif m := MODEL0.search(line):

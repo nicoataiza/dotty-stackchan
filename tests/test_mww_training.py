@@ -82,3 +82,18 @@ def test_committed_model_matches_its_manifest():
     import mww_model_header
     mww_model_header.check(man, data)                   # the same gate build.sh applies
     assert man["offline_eval"]["fa_per_hour"] <= man["offline_eval"]["fa_budget_per_hour"]
+
+
+def test_log_summary_times_the_engine_load_on_the_log_clock(tmp_path):
+    # The "N ms since boot" inside the engine line is another clock than the log tick in brackets; mixing them gave -75 ms.
+    sys.path.insert(0, str(ROOT / "deploy" / "robot" / "mww-training"))
+    import wake_log_summary
+
+    log = tmp_path / "boot.log"
+    log.write_text(
+        "13:23:02 I (7174) AfeAudioEngine: Model 0: mn7_en\n"
+        "13:23:02 W (7204) AfeAudioEngine: wake engine microWakeWord: internal free=68303 min=39812, "
+        "PSRAM free=5090448 min=4881612, 7100 ms since boot\n"
+        "13:23:21 I (26000) MicroWakeWord: mww: wake \"Hey Jenny\", frame 4205 us, prob 240/255\n", encoding="utf-8")
+    s = wake_log_summary.summarise(log)
+    assert (s["engine"], s["engine_load_ms"], s["internal_min"], s["wakes"]) == ("microWakeWord", 30, 39812, ["13:23:21"])

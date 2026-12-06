@@ -23,7 +23,7 @@ default: the light detector runs only when **Settings > Wake words > Light wake 
 - **Background and rooms:** MIT impulse responses, one AudioSet shard and FMA xs, mixed in at -5 to 10 dB SNR with reverb on half the clips.
 - **Negatives and the false-wake test:** the microWakeWord negative sets (speech, dinner party, no speech) and the held-out dinner-party ambient audio.
 
-The negative and background sets are licensed for **non-commercial** use: the model is for this one robot. Do not publish it as a general model.
+The negative and background sets are licensed for **non-commercial** use, so the model is too: it is published here for personal use only (see `models/NOTICE.md`).
 
 Fine-tuning on the owner's own voice is left for later, only if the robot test shows she misses them (decided 2026-12-06).
 
