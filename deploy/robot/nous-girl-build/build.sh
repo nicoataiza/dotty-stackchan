@@ -14,7 +14,8 @@
 #   perf-tune.patch (LVGL refresh period 16 ms, LVGL built -O2) is applied last by default; --no-perf-patch leaves it out (i.e. jenny-anki-run1).
 #   mww-tflm.patch + mww-engine.patch (microWakeWord, the light "Hey Jenny" detector, off until Settings > Wake words turns it on)
 #   come after perf-tune.patch, then mww_model_header.py installs the model named by $MWW_MANIFEST (default
-#   ../mww-training/models/hey_jenny.json); --no-mww-patch leaves all three out (i.e. jenny-camfix-run1). They need perf-tune.patch.
+#   ../mww-training/models/hey_jenny.json); pmic-i2c.patch (the power-key poll no longer reboots her on one I2C timeout) comes with
+#   them. --no-mww-patch leaves all four out (i.e. jenny-camfix-run1). They need perf-tune.patch.
 #   --diag additionally applies diag-measure.patch (the measurement build: HgDiag log lines every 10 s; needs the overlay patch).
 #   --prepare-only stops before the build, so you can diff the tree.
 set -euo pipefail
@@ -76,6 +77,8 @@ if [[ $patch_it -eq 1 ]]; then
     [[ -f "$manifest" ]] || { echo "no wake-word model manifest at $manifest (train one: deploy/robot/mww-training, or pass --no-mww-patch)" >&2; exit 2; }
     (cd "$fw" && patch -p1 < "$here/mww-tflm.patch")
     (cd "$fw" && patch -p1 < "$here/mww-engine.patch")
+    # pmic-i2c.patch: the power-key poll (every 100 ms, shared I2C bus) skips a failed transfer instead of aborting.
+    (cd "$fw" && patch -p1 < "$here/pmic-i2c.patch")
     python3 "$here/mww_model_header.py" "$manifest" "$fw"
   fi
   if [[ $diag_patch -eq 1 ]]; then

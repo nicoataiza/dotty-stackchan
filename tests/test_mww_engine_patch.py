@@ -20,6 +20,7 @@ from tests.test_perf_diag_patches import added, files, hunk, removed
 BUILD = Path(__file__).resolve().parent.parent / "deploy" / "robot" / "nous-girl-build"
 TFLM = (BUILD / "mww-tflm.patch").read_text(encoding="utf-8")
 ENGINE = (BUILD / "mww-engine.patch").read_text(encoding="utf-8")
+PMIC = (BUILD / "pmic-i2c.patch").read_text(encoding="utf-8")
 SH = (BUILD / "build.sh").read_text(encoding="utf-8")
 WW = "main/audio/wake_words/"
 FRONTEND = WW + "mww_frontend/"
@@ -139,7 +140,7 @@ def test_model_is_embedded_from_the_generated_dir_only():
 
 
 def test_patches_are_public_safe():
-    for patch in (TFLM, ENGINE):
+    for patch in (TFLM, ENGINE, PMIC):
         assert not re.search(r"/home/|/Users/|\b(?:\d{1,3}\.){3}\d{1,3}\b(?<!192\.0\.2\.\d)", patch)
 
 
@@ -155,11 +156,38 @@ def test_host_test_for_the_mww_logic_passes(tmp_path):
     assert re.search(r"\d+ checks, 0 failed", run.stdout)
 
 
+# ---- pmic-i2c.patch ----------------------------------------------------------------------------------------------------
+
+def consume_short_press_after():
+    body = "\n".join(ln[1:] for ln in PMIC.splitlines() if ln[:1] in " +" and not ln.startswith("+++"))
+    start = body.index("bool ConsumeShortPress()")
+    return body[start:body.index("\n};", start)]
+
+
+def test_pmic_patch_touches_only_the_power_key_poll():
+    assert files(PMIC) == ["main/boards/m5stack/core-s3/m5stack_core_s3.cc"]
+    assert PMIC.count("\n@@ ") == 1                     # one hunk: ConsumeShortPress and its helpers
+    old = "\n".join(ln[1:] for ln in PMIC.splitlines() if ln[:1] in " -" and not ln.startswith("---"))
+    assert removed(PMIC).strip() and all(ln in old for ln in removed(PMIC).splitlines())
+    assert "bool ConsumeShortPress() {" in old
+
+
+def test_power_key_poll_never_aborts_on_an_i2c_failure():
+    poll = consume_short_press_after()
+    # Only the non-aborting reads and writes: ReadReg/WriteReg are ESP_ERROR_CHECK (abort on one timeout).
+    assert not re.search(r"(?<!Try)\b(?:ReadReg|WriteReg|ReadRegs|WriteRegs)\(", poll), poll
+    assert poll.count("TryReadReg(") == 2 and "i2c_master_transmit(" in poll and "ESP_ERROR_CHECK" not in poll
+    # A short press whose flag could not be cleared is not reported: the next poll still sees it.
+    assert "return TryWriteReg(0x49, st2);" in poll
+    # The failure log is rate-limited (the poll runs at 10 Hz).
+    assert "% 100 == 0" in poll
+
+
 # ---- build.sh -----------------------------------------------------------------------------------------------------------
 
 def test_build_sh_applies_mww_after_perf_and_before_diag_and_can_leave_it_out():
     assert SH.index('perf-tune.patch")') < SH.index('mww-tflm.patch")') < SH.index('mww-engine.patch")') \
-        < SH.index('mww_model_header.py"') < SH.index('diag-measure.patch")')
+        < SH.index('pmic-i2c.patch")') < SH.index('mww_model_header.py"') < SH.index('diag-measure.patch")')
     assert "--no-mww-patch) mww_patch=0" in SH and "mww_patch=1" in SH
     assert "MWW_MANIFEST:-$here/../mww-training/models/hey_jenny.json" in SH
     assert subprocess.run(["bash", "-n", str(BUILD / "build.sh")]).returncode == 0
