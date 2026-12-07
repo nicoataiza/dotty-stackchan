@@ -182,7 +182,7 @@
 **File scope:** none (deploy and verification only; fixes go back to their phase)
 **Security-sensitive:** yes -- polkit install, flash, and the hotspot password typed into the form (the owner types it; it never passes through the agent)
 
-**Goal:** The Pi side is deployed, the robot runs `jenny-wifi-run1`, the hotspot is saved on both via the form, and the travel scenario works.
+**Goal:** The Pi side is deployed, the robot runs `jenny-wifi-run2` (run1 + DW-3.4 cache), the hotspot is saved on both via the form, and the travel scenario works.
 
 **Scope:**
 - IN: rsync the Pi side and restart the containers; `install.sh` creates and enables the `stackchan-pi-wifi` user unit; a full Pi reboot test (DW-6.6); owner installs the polkit rule and the helper unit is started; `flash_firmware.py --plan`, then on the owner's go `--update --backup-now`; owner adds the phone hotspot through the form; hotspot test; wrong-password test.
@@ -192,7 +192,7 @@
 **Produces:** verified system plus evidence (image hash, backup path, log lines) for the docs.
 
 **Done when:**
-- [ ] DW-6.1: the robot boots `jenny-wifi-run1` (hash matches `SHA256SUMS`), the server log shows `self.wifi.add_network` in her tools list, and voice + camera still work
+- [ ] DW-6.1: the robot boots `jenny-wifi-run2` (hash matches `SHA256SUMS`), the server log shows `self.wifi.add_network` in her tools list, and voice + camera still work
 - [ ] DW-6.2: one form submit of the hotspot shows saved for both the Pi and the robot
 - [ ] DW-6.3: home WiFi off and hotspot on → both connect with no input, a voice turn works, and the dashboard opens from the phone over the tailnet
 - [ ] DW-6.4: a form submit for the current network (any password) is refused for both with `current_network`; a submit for a new SSID with a wrong password is saved on both, and both stay connected to their current network
