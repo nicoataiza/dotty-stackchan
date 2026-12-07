@@ -115,6 +115,7 @@
 **Done when:**
 - [ ] DW-3.1: host tests cover each refusal and the accept and update paths, and pass under `g++ -Wall -Wextra -Werror -fsanitize=address,undefined`
 - [ ] DW-3.2: Python patch tests pin the files the patch touches and that no log line formats the password; the "applies cleanly to pristine dj7" test runs when `NOUS_GIRL_CHECKOUT` is set and is skipped with a reason otherwise (the build in DW-3.3 applies it for real either way)
+- [ ] DW-3.4 (added 2026-12-08 after Phase 2): the robot resolves a `.local` server host once and reuses the IPv4 address for her Pi connections (focus-timer/apps poll, camera stream endpoint, any other `BaseFromOtaUrl` user), re-resolving only after a connect failure or a long expiry. Measured before the fix: a fresh mDNS query every ~12 s and camera streams breaking off after 7-14 s at 3.3-3.9 fps (vs steady 4.6-4.9 fps with an IP). Host tests cover cache hit, expiry, invalidate-on-failure and IP-literal pass-through; the image `jenny-wifi-run2` includes it
 - [ ] DW-3.3: `build.sh` builds the image with every existing patch plus `wifi-add.patch`; `jenny-wifi-run1` is collected with `SHA256SUMS`, and app partition free space is ≥ 2% (was 4.96%)
 
 **Difficulty:** MEDIUM
