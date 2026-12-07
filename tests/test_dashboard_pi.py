@@ -79,6 +79,8 @@ class FakeStack:
         self.stream_active = False
         self.stream_frames: list[bytes] = []
         self.stream_starts = True
+        self.stream_waking = False        # a wake request the (fake) idle robot has not picked up yet
+        self.robot_answers_wake = True    # the idle robot picks the wake request up from her poll
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -104,7 +106,8 @@ class FakeStack:
                 if url.path == "/mcp/vision/stream/status":
                     return self._send(200, json.dumps({"active": outer.stream_active, "seq": len(outer.stream_frames),
                                                        "frames": len(outer.stream_frames), "fps": 5.0,
-                                                       "started": time.time() - 65, "kid_mode": False}).encode())
+                                                       "started": time.time() - 65, "kid_mode": False,
+                                                       "waking": outer.stream_waking}).encode())
                 if url.path == "/mcp/vision/stream/latest":
                     after = int(parse_qs(url.query).get("after", ["0"])[0])
                     if len(outer.stream_frames) > after:
@@ -126,8 +129,16 @@ class FakeStack:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
                 if self.path == "/mcp/vision/stream/stop":
                     outer.calls.append((self.path, body))
-                    outer.stream_active = False
+                    outer.stream_active = outer.stream_waking = False
                     return self._send(200, b'{"ok": true}')
+                if self.path == "/mcp/vision/stream/wake":
+                    outer.calls.append((self.path, body))
+                    if outer.robot_answers_wake == "later":
+                        outer.stream_waking = True
+                    elif outer.robot_answers_wake and outer.stream_starts:
+                        outer.stream_active = True
+                        outer.stream_frames += [JPEG, JPEG[:-2] + b"\x03\xff\xd9"]
+                    return self._send(200, b'{"ok": true, "active": false, "id": 7}')
                 if not self._admin_ok():
                     return self._send(401, b"{}")
                 outer.calls.append((self.path, body))
@@ -956,40 +967,63 @@ def test_live_routes_are_behind_the_login(env):
     assert anonymous.post("/ui/pi/actions/live", data={"on": "1"}).status_code in (401, 403)
 
 
-def test_live_start_view_and_stop(client, live):
-    card = client.get("/ui/pi/robot").text
-    assert 'id="pi-live"' in card
-    assert "Watch live (5 min)" in client.get("/ui/pi/live").text
+def test_camera_app_open_view_and_exit(client, live):
     page = Page(client)
+    apps = page.html[page.html.index('id="panel-apps"'):page.html.index('id="panel-memory"')]
+    assert 'id="app-camera"' in apps and 'id="pi-live"' in apps
+    assert 'id="pi-live"' not in client.get("/ui/pi/robot").text       # the camera moved to the Apps tab
+    ready = client.get("/ui/pi/live").text
+    assert "Open camera" in ready and 'data-live="off"' in ready
     started = page.post("/ui/pi/actions/live", on="1").text
-    assert stream_calls(live) == [{"on": True, "seconds": 300, "end_chat": False}]
+    assert stream_calls(live) == [{"on": True, "seconds": 300, "end_chat": False}]   # mid-conversation: sent at once
+    assert "/mcp/vision/stream/wake" in live.paths()                                 # and the wake request for idle
     assert 'data-live="on"' in started and "/ui/pi/camera.mjpeg?t=" in started and "5.0 fps" in started
+    assert "Exit camera" in started
     with client.stream("GET", "/ui/pi/camera.mjpeg") as r:
         assert r.headers["content-type"].startswith("multipart/x-mixed-replace; boundary=stackchanframe")
         assert r.headers["cache-control"] == "no-store"
         body = b"".join(r.iter_bytes())
-    assert body.count(b"--stackchanframe\r\nContent-Type: image/jpeg") == 2 and JPEG in body
+    assert body.count(b"--stackchanframe\r\nContent-Type: image/jpeg") >= 2 and JPEG in body
     stopped = page.post("/ui/pi/actions/live", on="0").text
     assert stream_calls(live)[-1] == {"on": False} and "/mcp/vision/stream/stop" in live.paths()
-    assert 'data-live="off"' in stopped
-    assert "Stopped" in client.get("/ui/pi/live/status").text
+    assert 'data-live="off"' in stopped and "Open camera" in stopped
+    assert 'hx-get="/ui/pi/live"' in client.get("/ui/pi/live/status").text       # stopped: the card reloads itself
 
 
-def test_live_failures_and_kid_mode(client, live, env, monkeypatch):
+def test_camera_app_wakes_an_idle_robot(client, live):
     page = Page(client)
-    live.stream_starts = False
-    monkeypatch.setattr(pi_dashboard._robot_tools(), "STREAM_FIRST_FRAME_S", 0.3)
-    assert "No frame arrived" in page.post("/ui/pi/actions/live", on="1").text
-    monkeypatch.setenv("STACKCHAN_FIRMWARE", "stock")
-    assert "no live camera" in page.post("/ui/pi/actions/live", on="1").text
-    monkeypatch.setenv("STACKCHAN_FIRMWARE", "nous-girl")
+    live.online = False                      # idle: no WebSocket, so the admin call answers 503
+    live.robot_answers_wake = "later"
+    waking = page.post("/ui/pi/actions/live", on="1").text
+    assert 'data-live="waking"' in waking and "Waking her up" in waking and "/ui/pi/live?waiting=1" in waking
+    assert "Cancel" in waking
+    live.stream_waking, live.stream_active = False, True        # she polled and started streaming
+    live.stream_frames += [JPEG]
+    assert 'data-live="on"' in client.get("/ui/pi/live?waiting=1").text
+    assert 'data-live="off"' in page.post("/ui/pi/actions/live", on="0").text    # Exit works while she is idle
+
+
+def test_camera_app_when_she_never_wakes(client, live):
+    page = Page(client)
     live.online = False
-    live.stream_starts = True
-    assert "Robot offline" in page.post("/ui/pi/actions/live", on="1").text
+    live.robot_answers_wake = "later"
+    page.post("/ui/pi/actions/live", on="1")
+    live.stream_waking = False                # the request expired: she is off, out of Wi-Fi or refused
+    failed = client.get("/ui/pi/live?waiting=1").text
+    assert "didn't start the camera" in failed and "Open camera" in failed
+    assert "didn't start" not in client.get("/ui/pi/live").text   # a plain reload is just Ready
+
+
+def test_camera_app_failures_and_kid_mode(client, live, env, monkeypatch):
+    page = Page(client)
+    monkeypatch.setenv("STACKCHAN_FIRMWARE", "stock")
+    failed = page.post("/ui/pi/actions/live", on="1").text
+    assert "no live camera" in failed and "Open camera" in failed
+    monkeypatch.setenv("STACKCHAN_FIRMWARE", "nous-girl")
     (env / "state" / "kid-mode").write_text("true")
     before = len(stream_calls(live))
     assert "Kid Mode is on" in page.post("/ui/pi/actions/live", on="1").text
-    assert len(stream_calls(live)) == before
+    assert len(stream_calls(live)) == before and "/mcp/vision/stream/wake" not in live.paths()
     assert "Kid Mode is on" in client.get("/ui/pi/live").text
     assert client.get("/ui/pi/camera.mjpeg").status_code == 403
 

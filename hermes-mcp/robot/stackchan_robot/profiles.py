@@ -53,9 +53,10 @@ def _nous_look(yaw: int, pitch: int) -> Command:
 
 
 def _nous_camera_stream(on: bool, seconds: int, end_chat: bool) -> Command:
-    """Jenny firmware ``camera-stream.patch``: arm (frames go to the Pi's /mcp/vision/stream) or stop."""
+    """Jenny firmware ``camera-stream.patch``: arm (frames go to the Pi's /mcp/vision/stream) or stop. ``end_chat`` on a
+    stop (the voice path): she says her line, then the conversation closes; either way she goes to sleep after."""
     if not on:
-        return _mcp("self.camera.stream", {"on": False})
+        return _mcp("self.camera.stream", {"on": False, "end_chat": True} if end_chat else {"on": False})
     return _mcp("self.camera.stream", {"on": True, "seconds": seconds, "end_chat": end_chat})
 
 

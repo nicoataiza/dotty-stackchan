@@ -259,15 +259,20 @@ def _live_context(status: dict | None, now: float | None = None) -> dict:
     started = status.get("started") or 0
     elapsed = max(0, int(now - started)) if status.get("active") and started else 0
     return {"reachable": True, "active": status.get("active") is True, "fps": status.get("fps", 0),
-            "elapsed": f"{elapsed // 60}:{elapsed % 60:02d}", "kid_mode": status.get("kid_mode") is True}
+            "elapsed": f"{elapsed // 60}:{elapsed % 60:02d}", "kid_mode": status.get("kid_mode") is True,
+            "waking": status.get("waking") is True and status.get("active") is not True}
 
 
 @router.get("/live", response_class=HTMLResponse, include_in_schema=False)
-async def live_card(request: Request) -> Any:
+async def live_card(request: Request, waiting: str = "", error: str = "") -> Any:
+    """The Camera app. ``waiting=1`` is the page polling after Open camera: when the sink no longer holds a wake
+    request and no stream runs, she did not start, and the card says so instead of going back to Ready silently."""
     ctx = _live_context(await asyncio.to_thread(_live_status))
     sink_kid = ctx.pop("kid_mode", False)
     kid = _kid_mode_on() or sink_kid
-    return _render(request, "live.html", kid_mode=kid, minutes=LIVE_MINUTES, stamp=time.time(), **ctx)
+    failed = waiting == "1" and ctx["reachable"] and not ctx["active"] and not ctx.get("waking")
+    return _render(request, "live.html", kid_mode=kid, minutes=LIVE_MINUTES, stamp=time.time(),
+                   failed=failed, error=error, **ctx)
 
 
 @router.get("/live/status", response_class=HTMLResponse, include_in_schema=False)
@@ -279,6 +284,7 @@ _LIVE_FAILURES = {
     "no_first_frame": "No frame arrived. Is the robot on the Jenny firmware with camera-stream.patch, with the "
                       "light wake word on and the camera enabled in her Settings?",
     "unsupported_by_firmware": "This robot's firmware has no live camera (STACKCHAN_FIRMWARE is stock).",
+    "stream_sink_unreachable": "The voice server's stream sink is not reachable.",
 }
 
 
@@ -286,11 +292,14 @@ _LIVE_FAILURES = {
 async def live_action(request: Request, on: str = Form("")) -> Any:
     start = on == "1"
     if start and _kid_mode_on():
-        return _result(request, False, "Kid Mode is on, so the camera is denied.")
-    result = await asyncio.to_thread(_robot_tools().camera_stream, start, LIVE_MINUTES, 12.0)
+        return await live_card(request)          # the card itself says Kid Mode
+    # wait=False: the request is placed (and sent at once if she is mid-conversation); an idle robot picks it up
+    # from her next poll (~5 s), so the card shows "Waking up" and polls the sink's status instead of blocking here.
+    result = await asyncio.to_thread(_robot_tools().camera_stream, start, LIVE_MINUTES, 6.0, False)
     if not result["ok"]:
         data = result["data"]
-        return _result(request, False, _spoken_failure(data) or _LIVE_FAILURES.get(data.get("error", ""), result["say"]))
+        message = _spoken_failure(data) or _LIVE_FAILURES.get(data.get("error", ""), result["say"])
+        return await live_card(request, error=message)
     return await live_card(request)
 
 

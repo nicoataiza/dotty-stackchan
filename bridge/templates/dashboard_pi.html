@@ -233,6 +233,13 @@
         </div>
       </div>
     </div>
+    <div id="app-camera" class="card bg-base-100 shadow-sm w-full max-w-xl">
+      <div class="card-body p-4 gap-3">
+        <div id="pi-live" hx-get="/ui/pi/live" hx-trigger="load" hx-swap="innerHTML" hx-target="this">
+          <div class="animate-pulse"><div class="h-4 bg-base-300 rounded w-1/4"></div></div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <div id="panel-memory" role="tabpanel" aria-labelledby="tab-memory" data-panel="memory" class="flex flex-col gap-4" hidden>

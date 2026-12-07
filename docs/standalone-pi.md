@@ -144,7 +144,7 @@ If the robot cannot reach the Pi it keeps trying the new URL; `--restore` return
 ## Dashboard (Phase 6): `http://<PI_IP>:8081/ui`
 
 Dotty's FastAPI + HTMX dashboard, run as the `dashboard` compose service in a Pi profile (`DOTTY_DASHBOARD_PROFILE=pi`). It
-shows the Kid Mode switch, robot controls (say, songs, head, LED, take a photo), the last photo, the **live camera** (Jenny firmware),
+shows the Kid Mode switch, robot controls (say, songs, head, LED, take a photo), the last photo, the **Camera app** on the Apps tab (Jenny firmware),
 the **Hermes memory manager**,
 a Pi health card, recent voice turns, the tool inventory, and the avatar. Dotty's perception, security, smart-mode, story, dance
 and mood cards are not shown (no `dotty-behaviour` on the Pi), and `/admin/*`, `/api/voice/*` and `/metrics` are not served.
@@ -180,26 +180,42 @@ Photos: voice `take_photo` and the robot tool `robot_what_do_you_see` both follo
 
 Hermes admin env: `hermes-profile/install.sh` copies `DOTTY_ADMIN_TOKEN` from `deploy/pi/.env` into the profile `.env` (mode 600, a rotated token is updated on the next run) and sets `DOTTY_ADMIN_URL=http://127.0.0.1:8003`. Restart the gateway afterwards (`systemctl --user restart hermes-gateway-stackchan`) so the MCP servers see it.
 
-### Live camera (Jenny firmware with `camera-stream.patch`)
+### Camera app (Jenny firmware with `camera-stream.patch`, `jenny-stream-run4` or later)
 
 *AI-drafted (Claude Opus 5.5); human review pending.*
 
-Watch the robot's camera on the dashboard: **Robot > Live camera > Watch live (5 min)**, or say **"Hey Jenny, turn on the
-camera"**. Stop it with the **Stop** button or **"Hey Jenny, stop the camera"**; it also stops by itself after 5 minutes.
+Watch the robot's camera from the dashboard: **Apps > Camera > Open camera**. The Pi wakes her up, the card says "Waking her
+up", and the live picture appears in about 5-10 s. **Exit camera** ends it at once. Or say **"Hey Jenny, turn on the camera"**
+and **"Hey Jenny, stop the camera"**. It stops by itself after 5 minutes. When the camera ends, she **goes to sleep**: any open
+conversation closes (after the line she is saying, if any) and she shows her sleepy face in standby, still listening for
+"Hey Jenny".
 
-- **She pushes, the Pi serves.** The robot opens one HTTP upload to xiaozhi (`POST /mcp/vision/stream`, the same device token as
-  a photo) and sends one 320x240 JPEG per part, about 5-7 a second. xiaozhi keeps only the newest frame, in memory. The dashboard
-  re-serves it as MJPEG (`/ui/pi/camera.mjpeg`) behind its login. The robot never listens on a port, so the LAN cannot reach the
-  camera without the dashboard password.
+- **One pipeline for the button, the voice phrase and Hermes's `robot_camera` tool** (`hermes-mcp/robot`, `camera_stream()`):
+  - **Start**: a wake request is placed in xiaozhi's stream sink, and, when she is mid-conversation, `self.camera.stream` is sent
+    over her connection too.
+  - **An idle robot** holds no connection and listens on no port, so the Pi cannot call her. Instead the request rides on the
+    reply to the focus-timer poll she already makes about every 5 s (`"cam_req"` id and `"cam_s"` seconds). She starts once per
+    request id. A request nobody picked up expires after 30 s, so she never starts late (after a reboot, say).
+  - **Stop**: the sink closes her upload (she stops at once, idle or not), and `self.camera.stream {on:false}` goes over her
+    connection when she has one.
+- **She pushes, the Pi serves.** The robot opens one HTTP upload to xiaozhi (`POST /mcp/vision/stream`) and sends one 320x240
+  JPEG per part, about 5-7 a second. xiaozhi keeps only the newest frame, in memory. The dashboard re-serves it as MJPEG
+  (`/ui/pi/camera.mjpeg`) behind its login. The robot never listens on a port, so the LAN cannot reach the camera without the
+  dashboard password.
+- **Her credential** for the upload is her per-device apps key (the focus timer's key, `DOTTY_APPS_SECRET` on the Pi). It never
+  expires, so the button works hours after the last conversation or right after a reboot. Without that key she falls back to
+  the vision token from her last conversation, which expires after an hour.
 - **By voice** she says one line ("The camera is on for 5 minutes...") and then ends the conversation, so Hermes is not kept busy;
-  she is in standby and still hears "Hey Jenny". Hermes's own tool is `robot_camera` (`on`, `minutes` 1-10).
+  she is in standby and still hears "Hey Jenny".
 - **Her lights turn red** while the camera streams (she paints them back every few seconds while idle).
-- **Refused** in Kid Mode (the sink refuses the upload, and turning Kid Mode on ends a running stream within a second), when the
-  camera is off in her Settings, unless **Settings > Wake words > Light wake word** is on and active (MultiNet leaves too little
-  internal RAM), and when her internal RAM is low. A stream that pushes her internal RAM under 14 KB stops itself.
-- Loopback-only routes on xiaozhi for the dashboard and the tool: `GET /mcp/vision/stream/latest?after=<seq>&wait=<s>`,
-  `GET /mcp/vision/stream/status`, `POST /mcp/vision/stream/stop`. Turning it on succeeds only once the first frame has arrived
-  (the admin route cannot say whether the robot agreed); the robot logs why it refused (`HgCamStream: refused: ...`).
+- **Refused** in Kid Mode (no wake request is placed, the sink refuses the upload, and turning Kid Mode on ends a running stream
+  within a second), when the camera is off in her Settings, unless **Settings > Wake words > Light wake word** is on and active
+  (MultiNet leaves too little internal RAM), and when her internal RAM is low. A stream that pushes her internal RAM under 14 KB
+  stops itself. When she refuses a wake request, the card says "She didn't start the camera" after about 30 s; the robot's log
+  says why (`HgCamStream: refused: ...`).
+- Loopback-only routes on xiaozhi for the dashboard and the tool: `POST /mcp/vision/stream/wake {"seconds"}`,
+  `GET /mcp/vision/stream/latest?after=<seq>&wait=<s>`, `GET /mcp/vision/stream/status` (`active`, `waking`, `fps`, ...),
+  `POST /mcp/vision/stream/stop`.
 
 ### Apps tab and the focus timer
 
@@ -209,7 +225,7 @@ Start and stop from either side, interchangeably: "Hey Jenny, start a 25 minute 
 
 **When it ends:** the dashboard process (it must be running: `docker compose --profile dashboard up -d dashboard`) announces it once. The phone shows "Time's up", changes the header chip, and, if the page is open and has been touched, beeps and vibrates (switch it off on the page). **On the robot** (firmware `jenny-timer-run1` or later, see `docs/nous-girl-firmware.md` section 10): while a timer runs a small countdown badge with a progress bar sits over her face, and at zero she shows "Time's up", chimes and pulses her LEDs **even when idle**; a tap dismisses it. She learns of the timer by polling `GET /xiaozhi/apps/focus-timer` on the xiaozhi HTTP port (:8003, the same one as the OTA URL she already has; read-only, needs her `Device-Id` header) about every 5 s, so a start or stop from the phone or by voice shows within about 5 s. From firmware `jenny-timer-run3` she can also start (5, 15, 25, 50 minutes) and stop the timer herself from **Settings > Focus timer**, through an authenticated write (`POST` to the same route with a per-device key the Pi hands her at boot): see "The robot's own timer menu" below and `docs/nous-girl-firmware.md` section 11. Until she is flashed with that firmware none of this appears. The robot says "Your 25 minute focus timer is done." **only if it is in a conversation**: its connection to the Pi opens when you say the wake word and closes after, and there is no server-side way to make an idle robot speak or light up (the admin `say` route answers 503). The phone then says the robot was asleep. A phone with the screen off or the tab in the background does not beep (browsers stop the page); opening it shows the finished timer.
 
-**Robot tab states.** The robot holds a connection to the Pi only during a conversation, so the Robot tab used to say "offline" whenever she was idle. It now tells three states apart. **Talking**: a live connection, so Talk, Head, LED, Songs and Camera work. **Idle · online**: no connection, but she polled the voice server (the focus-timer poll above) within the last 60 s; the tab shows "last seen Ns ago" and its controls are disabled with "Wake her (say Hey Jenny) to use these". **Offline**: not seen for 60 s or more, or never since the voice server started (that memory is in the server's RAM only, never written to disk, so right after a restart she reads offline for a few seconds until her next poll). The header dot follows the same rule ("idle, online"). It needs the robot firmware that polls (`jenny-timer-run1` or later, so `run2` and `run3` are fine); a robot on the stock or plain Jenny firmware does not poll and shows "offline" while idle, as before. The data comes from `GET /xiaozhi/admin/devices` (admin token), which now also returns `presence`: one entry per device id with `last_seen_s` (null if it never polled) and `ws`.
+**Robot tab states.** The robot holds a connection to the Pi only during a conversation, so the Robot tab used to say "offline" whenever she was idle. It now tells three states apart. **Talking**: a live connection, so Talk, Head, LED, Songs and Camera work (the Camera app on the Apps tab also works while she is idle). **Idle · online**: no connection, but she polled the voice server (the focus-timer poll above) within the last 60 s; the tab shows "last seen Ns ago" and its controls are disabled with "Wake her (say Hey Jenny) to use these". **Offline**: not seen for 60 s or more, or never since the voice server started (that memory is in the server's RAM only, never written to disk, so right after a restart she reads offline for a few seconds until her next poll). The header dot follows the same rule ("idle, online"). It needs the robot firmware that polls (`jenny-timer-run1` or later, so `run2` and `run3` are fine); a robot on the stock or plain Jenny firmware does not poll and shows "offline" while idle, as before. The data comes from `GET /xiaozhi/admin/devices` (admin token), which now also returns `presence`: one entry per device id with `last_seen_s` (null if it never polled) and `ws`.
 
 ### Flashcards: choosing the study deck
 

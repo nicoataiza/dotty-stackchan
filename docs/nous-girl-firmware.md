@@ -709,3 +709,43 @@ the shared I2C bus, skips one failed transfer instead of aborting, so one I2C ti
 
 **Rollback:** `flash_firmware.py --update --images ~/stackchan-fw-build/out/jenny-mww-run1` (the app now on the robot), or
 `--restore` with the backup taken in step 1.
+
+### 17b. Waking the camera from idle, and sleep after it (`jenny-stream-run3`, `jenny-stream-run4`)
+
+*AI-drafted (Claude Opus 5.5); human review pending.*
+
+**Why.** `jenny-stream-run2` could only start the camera through `self.camera.stream`, which needs her WebSocket, and she
+holds it only during a conversation. So the dashboard button worked only mid-conversation. The upload also used the vision
+token, which the server issues in a conversation and which expires after an hour.
+
+**What changed** (all in `camera-stream.patch`):
+
+- **Wake request on the poll.** The focus-timer overlay already polls `GET /xiaozhi/apps/focus-timer` about every 5 s while
+  she is idle. The Pi now adds `"cam_req": <id>, "cam_s": <seconds>` to that reply while a wake request is pending (it lasts 30 s
+  or until her upload arrives). `hg_stream::ParseWakeRequest` reads only top-level keys, and `WakeGate` starts at most one
+  stream per id. `hg_cam_stream::StartFromPi` runs the same `Arm` as the MCP tool (same refusals, no `end_chat`) on the main
+  task, because the overlay's stack is small and in internal RAM. Older firmware ignores the two extra numbers.
+- **Endpoint and credential** (`hg_stream::PickEndpoint`):
+  - **First choice:** her server (the OTA URL, `/mcp/vision/stream` on the same port) with her per-device apps key
+    (`hg/apps_tok`, the focus timer's key). It never expires and works right after a reboot.
+  - **Fallback:** the vision URL and token from her last conversation.
+  - The Pi's sink accepts either credential.
+- **Asleep after the camera** (run4, owner's request): when a stream that ran ends (Exit, "stop the camera", time up),
+  `Application::HgSleepAfterCamera()` closes any open conversation. If she is speaking it waits for the sentence, and if
+  an `end_chat` reply is pending it leaves the closing to that reply. Then she shows the `sleepy` face in standby
+  (`hg_end_chat::SleepFace`, taken by the idle handler) and still hears "Hey Jenny". The voice stop sends
+  `{on:false, end_chat:true}`, so she says "The camera is off." first. The board's own screen-sleep timer is off on USB
+  power and is not touched.
+- Host test: 107 checks (`test_hg_stream.cc`: endpoint choice, wake parsing including keys hidden in string values,
+  once-per-id).
+
+**Images**: `~/stackchan-fw-build/out/jenny-stream-run4/` (`build.sh` from an empty `work-stream6`, no compiler warning).
+`SHA256SUMS` sha256 `67c964bf7c5c767a534d2c29dfac7e832db3ef616d5bd875900be683888f975a`; `xiaozhi.bin`
+`fd4cc8db8136aba4d1a97203060d2b1969c03eb8d1a6ab899f354b477ed9118e`. App partition: 0x44450 bytes free (4.9%).
+`jenny-stream-run3` (the wake path without the sleep) was built and never flashed.
+
+**Robot test**: as in section 17, plus, with her idle for a minute: **Apps > Camera > Open camera** shows "Waking her up", then
+the live view within about 10 s. The serial log shows `woken by the Pi` and `streaming to ... with the apps key`. Then press
+**Exit camera**: she shows her sleepy face. Repeat after a restart without talking to her first.
+
+**Rollback:** `flash_firmware.py --update --images ~/stackchan-fw-build/out/jenny-stream-run2`.

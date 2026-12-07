@@ -1,5 +1,5 @@
 diff --git a/main/application.cc b/main/application.cc
-index 105134c..3c05909 100644
+index 105134c..ef06ad6 100644
 --- a/main/application.cc
 +++ b/main/application.cc
 @@ -1,4 +1,5 @@
@@ -21,6 +21,59 @@ index 105134c..3c05909 100644
                          if (listening_mode_ == kListeningModeManualStop) {
                              SetDeviceState(kDeviceStateIdle);
                          } else {
+@@ -1044,8 +1051,8 @@ void Application::HandleStateChangedEvent() {
+             if (last_error_message_.empty()) {
+                 display->SetStatus(Lang::Strings::STANDBY);
+                 display->ClearChatMessages();  // Clear messages first
+-                display->SetEmotion(
+-                    "neutral");  // Then set emotion (wechat mode checks child count)
++                // camera-stream.patch: asleep after the live camera, else the usual face
++                display->SetEmotion(hg_end_chat::SleepFace().exchange(false) ? "sleepy" : "neutral");
+             }
+             audio_service_.EnableVoiceProcessing(false);
+             audio_service_.EnableWakeWordDetection(true);
+@@ -1333,6 +1340,27 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
+     }
+ }
+ 
++void Application::HgSleepAfterCamera() {
++    Schedule([this]() {
++        const int64_t now_ms = esp_timer_get_time() / 1000;
++        hg_end_chat::SleepFace().store(true);
++        if (GetDeviceState() == kDeviceStateIdle) {
++            hg_end_chat::SleepFace().store(false);
++            if (auto* display = Board::GetInstance().GetDisplay()) display->SetEmotion("sleepy");
++            return;
++        }
++        if (hg_end_chat::Get().Pending(now_ms)) return;      // her reply ("The camera is off.") will close it
++        if (GetDeviceState() == kDeviceStateSpeaking) {
++            hg_end_chat::Get().Arm(now_ms);                   // let her finish the sentence, then close
++            return;
++        }
++        if (protocol_ && protocol_->IsAudioChannelOpened()) {
++            ESP_LOGI(TAG, "camera: going to sleep, closing the conversation");
++            protocol_->CloseAudioChannel();
++        }
++    });
++}
++
+ bool Application::CanEnterSleepMode() {
+     if (GetDeviceState() != kDeviceStateIdle) {
+         return false;
+diff --git a/main/application.h b/main/application.h
+index c59db86..605ece3 100644
+--- a/main/application.h
++++ b/main/application.h
+@@ -112,6 +112,9 @@ public:
+     void WakeWordInvoke(const std::string& wake_word);
+     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
+     bool CanEnterSleepMode();
++    // camera-stream.patch: after the live camera, she goes to sleep: any open conversation closes now (or right after
++    // the reply she is speaking), and she shows the sleepy face in standby, still wakeable. Thread-safe.
++    void HgSleepAfterCamera();
+     void SendMcpMessage(const std::string& payload);
+     void RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback);
+     void SetAecMode(AecMode mode);
 diff --git a/main/audio/engines/afe_audio_engine.cc b/main/audio/engines/afe_audio_engine.cc
 index bd900b1..4896b4c 100644
 --- a/main/audio/engines/afe_audio_engine.cc
@@ -225,10 +278,10 @@ index b48f6e9..48501e7 100644
  };
 diff --git a/main/boards/m5stack/core-s3/hg_cam_stream.cc b/main/boards/m5stack/core-s3/hg_cam_stream.cc
 new file mode 100644
-index 0000000..9c406b8
+index 0000000..8c2e745
 --- /dev/null
 +++ b/main/boards/m5stack/core-s3/hg_cam_stream.cc
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,323 @@
 +// Live camera stream (camera-stream.patch). See hg_cam_stream.h and hg_stream_logic.h.
 +// AI-drafted (Claude Opus 5.5); human review pending.
 +#include "hg_cam_stream.h"
@@ -247,6 +300,7 @@ index 0000000..9c406b8
 +
 +#include <cJSON.h>
 +
++#include <mutex>
 +#include <string>
 +#include <utility>
 +
@@ -262,6 +316,7 @@ index 0000000..9c406b8
 +#include "camera.h"
 +#include "esp_video.h"
 +#include "mcp_server.h"
++#include "settings.h"
 +#include "system_info.h"
 +
 +#define TAG "HgCamStream"
@@ -277,6 +332,9 @@ index 0000000..9c406b8
 +Hooks g_hooks;
 +hg_stream::Session g_session;
 +TaskHandle_t g_task = nullptr;
++bool g_streamed = false;          // the last RunOnce got as far as streaming (stream task only)
++std::mutex g_endpoint_mu;
++hg_stream::Endpoint g_endpoint;   // chosen by Arm (PickEndpoint), read by the stream task
 +
 +int64_t NowMs() { return esp_timer_get_time() / 1000; }
 +size_t InternalFree() { return heap_caps_get_free_size(MALLOC_CAP_INTERNAL); }
@@ -351,15 +409,18 @@ index 0000000..9c406b8
 +
 +// One stream, from connect to close. Returns why it ended (for the log).
 +const char* RunOnce() {
-+    std::string explain, token, url, host, path, head;
++    hg_stream::Endpoint ep;
++    {
++        std::lock_guard<std::mutex> l(g_endpoint_mu);
++        ep = g_endpoint;
++    }
++    std::string host, path, head;
 +    int port = 0;
-+    if (g_camera == nullptr || !g_camera->GetExplainEndpoint(&explain, &token) ||
-+        !hg_stream::StreamUrlFromExplain(explain, &url) || !hg_timer::SplitHttpUrl(url, &host, &port, &path)) {
-+        return "no plain-http vision URL from the server";
-+    }
-+    if (!hg_stream::RequestHead(host, port, path, token, SystemInfo::GetMacAddress(), Board::GetInstance().GetUuid(), &head)) {
-+        return "unusable header value";
-+    }
++    if (!hg_timer::SplitHttpUrl(ep.url, &host, &port, &path)) return "no plain-http server to stream to";
++    const bool ok = hg_stream::RequestHead(host, port, path, ep.token, SystemInfo::GetMacAddress(),
++                                           Board::GetInstance().GetUuid(), &head);
++    ep.token.assign(ep.token.size(), '\0');   // not kept around longer than needed
++    if (!ok) return "unusable header value";
 +    // Follow faces pauses (and frees its model) for the whole stream; a photo meanwhile still works (the gate counts).
 +    hg_cam_gate::PhotoScope gate;
 +    const int fd = Connect(host, port);
@@ -369,8 +430,9 @@ index 0000000..9c406b8
 +        close(fd);
 +        return "could not send the request";
 +    }
-+    ESP_LOGI(TAG, "streaming to %s:%d%s (%d s left), internal free %u", host.c_str(), port, path.c_str(),
-+             g_session.RemainingS(NowMs()), (unsigned)InternalFree());
++    g_streamed = true;
++    ESP_LOGI(TAG, "streaming to %s:%d%s with the %s (%d s left), internal free %u", host.c_str(), port, path.c_str(),
++             ep.via, g_session.RemainingS(NowMs()), (unsigned)InternalFree());
 +    Light(true);
 +    int64_t last_light = NowMs(), stats_from = NowMs();
 +    int frames = 0, window_frames = 0, grab_failures = 0;
@@ -436,6 +498,7 @@ index 0000000..9c406b8
 +void Task(void*) {
 +    while (true) {
 +        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
++        g_streamed = false;
 +        do {
 +            const char* why = RunOnce();
 +            if (why != nullptr && g_session.KeepGoing(NowMs())) {
@@ -443,6 +506,8 @@ index 0000000..9c406b8
 +                g_session.RequestStop();
 +            }
 +        } while (g_session.Finish(NowMs()));
++        // The camera is done (Exit on the dashboard, "stop the camera", or time up): she goes to sleep.
++        if (g_streamed) Application::GetInstance().HgSleepAfterCamera();
 +    }
 +}
 +
@@ -460,14 +525,21 @@ index 0000000..9c406b8
 +}
 +
 +std::string Arm(int seconds, bool end_chat) {
-+    std::string explain, token, url;
++    std::string explain, token;
++    hg_stream::Endpoint ep;
 +    hg_stream::StartCheck c;
 +    c.camera_enabled = HgCameraEnabled().load();
 +    c.wake_engine = HgActiveWakeEngine().load();
 +    c.internal_free = InternalFree();
 +    c.internal_largest = InternalLargest();
-+    c.server_known = g_camera != nullptr && g_camera->GetExplainEndpoint(&explain, &token) &&
-+                     hg_stream::StreamUrlFromExplain(explain, &url);
++    if (g_camera != nullptr) g_camera->GetExplainEndpoint(&explain, &token);   // empty before the first conversation
++    {
++        Settings wifi("wifi", false);
++        Settings hg("hg", false);
++        c.server_known = g_camera != nullptr &&
++                         hg_stream::PickEndpoint(wifi.GetString("ota_url"), hg.GetString("apps_tok"), explain, token, &ep);
++    }
++    token.assign(token.size(), '\0');
 +    const hg_stream::Refusal r = hg_stream::CheckStart(c);
 +    if (r != hg_stream::Refusal::kNone) {
 +        ESP_LOGW(TAG, "refused: %s (camera %d, wake engine %s, internal free %u largest %u)", hg_stream::RefusalCode(r),
@@ -482,6 +554,10 @@ index 0000000..9c406b8
 +        ESP_LOGE(TAG, "could not start the stream task");
 +        return Json(false, false, "no_task", 0);
 +    }
++    {
++        std::lock_guard<std::mutex> l(g_endpoint_mu);
++        g_endpoint = std::move(ep);
++    }
 +    const int s = hg_stream::ClampSeconds(seconds);
 +    if (end_chat) hg_end_chat::Get().Arm(NowMs());
 +    if (g_session.Arm(NowMs(), s)) xTaskNotifyGive(g_task);
@@ -492,6 +568,12 @@ index 0000000..9c406b8
 +}  // namespace
 +
 +bool Streaming() { return g_session.Running(); }
++
++void StartFromPi(int seconds) {
++    ESP_LOGI(TAG, "woken by the Pi (wake request on the focus-timer poll)");
++    // On the main task, like the MCP tool: the caller (the timer overlay) has a small internal-RAM stack.
++    Application::GetInstance().Schedule([seconds]() { Arm(seconds, false); });
++}
 +
 +void Init(EspVideo* camera, Hooks hooks) {
 +    g_camera = camera;
@@ -510,7 +592,9 @@ index 0000000..9c406b8
 +                      Property("end_chat", kPropertyTypeBoolean, false)}),
 +        [](const PropertyList& p) -> ReturnValue {
 +            if (!p["on"].value<bool>()) {
-+                hg_end_chat::Get().Clear();
++                // end_chat: "stop the camera" by voice: she says her line, then the conversation closes (asleep)
++                if (p["end_chat"].value<bool>()) hg_end_chat::Get().Arm(NowMs());
++                else hg_end_chat::Get().Clear();
 +                const bool was = g_session.Running();
 +                g_session.RequestStop();
 +                ESP_LOGI(TAG, "stop requested (was streaming %d)", (int)was);
@@ -523,10 +607,10 @@ index 0000000..9c406b8
 +}  // namespace hg_cam_stream
 diff --git a/main/boards/m5stack/core-s3/hg_cam_stream.h b/main/boards/m5stack/core-s3/hg_cam_stream.h
 new file mode 100644
-index 0000000..4a0a802
+index 0000000..625e139
 --- /dev/null
 +++ b/main/boards/m5stack/core-s3/hg_cam_stream.h
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,27 @@
 +// Live camera stream (camera-stream.patch): self.camera.stream and the task that pushes JPEG frames to the Pi.
 +// The rules live in hg_stream_logic.h (host-tested); this file is the ESP-IDF glue.
 +// AI-drafted (Claude Opus 5.5); human review pending.
@@ -549,13 +633,17 @@ index 0000000..4a0a802
 +
 +bool Streaming();
 +
++// The Pi asked for the stream while she was idle (no WebSocket): its wake request rode on her focus-timer poll reply
++// (hg_timer_overlay.cc). Same checks and the same stream as the MCP tool, without end_chat. Any task may call it.
++void StartFromPi(int seconds);
++
 +}  // namespace hg_cam_stream
 diff --git a/main/boards/m5stack/core-s3/hg_stream_logic.h b/main/boards/m5stack/core-s3/hg_stream_logic.h
 new file mode 100644
-index 0000000..ac1dcbb
+index 0000000..5d94ba4
 --- /dev/null
 +++ b/main/boards/m5stack/core-s3/hg_stream_logic.h
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,280 @@
 +// Live camera stream (camera-stream.patch): the pure rules, host-tested (host-tests/test_hg_stream.cc).
 +//
 +// While armed, the stream task pushes JPEG frames to the Pi over ONE chunked HTTP POST on a plain socket:
@@ -563,6 +651,10 @@ index 0000000..ac1dcbb
 +//   Content-Type: multipart/x-mixed-replace; boundary=hgframe
 +// and one multipart part per frame. The Pi keeps only the newest frame in memory and shows it on its dashboard
 +// behind the dashboard login; she never listens on a port herself.
++//
++// Started three ways, one pipeline: the MCP tool self.camera.stream (mid-conversation: voice, Hermes, the dashboard);
++// or, while she is idle and holds no WebSocket, a wake request the Pi adds to her focus-timer poll reply
++// ("cam_req": id, "cam_s": seconds), which she acts on once per id.
 +//
 +// No ESP-IDF headers here. AI-drafted (Claude Opus 5.5); human review pending.
 +#pragma once
@@ -612,7 +704,7 @@ index 0000000..ac1dcbb
 +    const char* wake_engine = "";    // the engine the AFE actually loaded ("microWakeWord", "MultiNet", "none")
 +    size_t internal_free = 0;
 +    size_t internal_largest = 0;
-+    bool server_known = false;       // the server gave her a plain-http vision URL
++    bool server_known = false;       // PickEndpoint found where to stream (see there)
 +};
 +
 +// Order matters only for the message: the first reason that applies is reported.
@@ -644,6 +736,108 @@ index 0000000..ac1dcbb
 +    *url = base + path.substr(0, path.size() - n) + "/stream";
 +    return true;
 +}
++
++// The per-device apps key the Pi issued in the OTA reply (NVS hg/apps_tok): exactly 64 hex digits.
++inline bool KeyLooksValid(const std::string& k) {
++    if (k.size() != 64) return false;
++    for (unsigned char ch : k) {
++        if (!std::isxdigit(ch)) return false;
++    }
++    return true;
++}
++
++// "http://host[:port]/xiaozhi/ota/" (Settings > Server) -> "http://host[:port]/mcp/vision/stream" on the same server.
++inline bool StreamUrlFromOta(const std::string& ota, std::string* url) {
++    std::string base;
++    if (!hg_timer::BaseFromOtaUrl(ota, &base)) return false;
++    *url = base + "/mcp/vision/stream";
++    return true;
++}
++
++struct Endpoint {
++    std::string url;
++    std::string token;   // sent as "Authorization: Bearer <token>"
++    const char* via = "";
++};
++
++// Where to stream, with which credential. First choice: the server she polls (her OTA URL) with her per-device apps key,
++// which never expires, so a wake from idle works hours after the last conversation or right after a reboot. Else the
++// vision URL and token the server gave her in a conversation (the token expires an hour after it was issued).
++inline bool PickEndpoint(const std::string& ota_url, const std::string& apps_key, const std::string& explain_url,
++                         const std::string& vision_token, Endpoint* out) {
++    Endpoint e;
++    if (KeyLooksValid(apps_key) && StreamUrlFromOta(ota_url, &e.url)) {
++        e.token = apps_key;
++        e.via = "apps key";
++    } else if (StreamUrlFromExplain(explain_url, &e.url)) {
++        e.token = vision_token;
++        e.via = "vision token";
++    } else {
++        return false;
++    }
++    *out = e;
++    return true;
++}
++
++// The Pi's wake request on her focus-timer poll reply: top-level "cam_req": <1..2^31-1> and optional "cam_s": <seconds>.
++// A plain scan (the reply's own parser takes no unknown structure): the key must be a top-level key, i.e. preceded by
++// '{' or ',' (so text inside a string value never matches). false when there is no valid request.
++struct WakeRequest {
++    uint32_t id = 0;
++    int seconds = kDefaultSeconds;
++};
++
++namespace detail {
++inline bool FindNumber(const char* body, size_t n, const char* key, int64_t* out) {
++    const std::string needle = std::string("\"") + key + "\"";
++    const std::string text(body, n);
++    for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) {
++        size_t b = at;
++        while (b > 0 && std::isspace(static_cast<unsigned char>(text[b - 1]))) --b;
++        if (b == 0 || (text[b - 1] != '{' && text[b - 1] != ',')) continue;
++        size_t p = at + needle.size();
++        while (p < n && std::isspace(static_cast<unsigned char>(text[p]))) ++p;
++        if (p >= n || text[p] != ':') continue;
++        ++p;
++        while (p < n && std::isspace(static_cast<unsigned char>(text[p]))) ++p;
++        int64_t v = 0;
++        size_t digits = 0;
++        while (p < n && std::isdigit(static_cast<unsigned char>(text[p])) && digits < 11) {
++            v = v * 10 + (text[p] - '0');
++            ++p;
++            ++digits;
++        }
++        if (digits == 0 || digits > 10) return false;
++        if (p < n && text[p] != ',' && text[p] != '}' && !std::isspace(static_cast<unsigned char>(text[p]))) return false;
++        *out = v;
++        return true;
++    }
++    return false;
++}
++}  // namespace detail
++
++inline bool ParseWakeRequest(const char* body, size_t n, WakeRequest* out) {
++    if (body == nullptr || n == 0 || n > 4096) return false;
++    int64_t id = 0, seconds = kDefaultSeconds;
++    if (!detail::FindNumber(body, n, "cam_req", &id) || id < 1 || id > 0x7fffffff) return false;
++    if (!detail::FindNumber(body, n, "cam_s", &seconds)) seconds = kDefaultSeconds;
++    out->id = static_cast<uint32_t>(id);
++    out->seconds = ClampSeconds(static_cast<int>(seconds > kMaxSeconds ? kMaxSeconds : seconds));
++    return true;
++}
++
++// Each request id starts at most one stream: the Pi repeats the request on every poll until her upload arrives.
++class WakeGate {
++public:
++    bool Take(uint32_t id) {
++        if (id == 0 || id == last_) return false;
++        last_ = id;
++        return true;
++    }
++
++private:
++    uint32_t last_ = 0;
++};
 +
 +// Header values come from the server (token) and the board (ids): anything that could break the header block is refused.
 +inline bool HeaderSafe(const std::string& v) {
@@ -730,6 +924,65 @@ index 0000000..ac1dcbb
 +};
 +
 +}  // namespace hg_stream
+diff --git a/main/boards/m5stack/core-s3/hg_timer_overlay.cc b/main/boards/m5stack/core-s3/hg_timer_overlay.cc
+index 2cbb743..d0cb71e 100644
+--- a/main/boards/m5stack/core-s3/hg_timer_overlay.cc
++++ b/main/boards/m5stack/core-s3/hg_timer_overlay.cc
+@@ -13,6 +13,8 @@
+ #include "hg_timer_menu_logic.h"
+ #include "hg_anki_logic.h"
+ #include "hg_settings.h"
++#include "hg_cam_stream.h"     // camera-stream.patch: a live-camera wake request rides on the poll reply
++#include "hg_stream_logic.h"
+ 
+ #include <esp_log.h>
+ #include <esp_timer.h>
+@@ -207,16 +209,18 @@ bool Exchange(const std::string& host, int port, const std::string& request, std
+     return ok;
+ }
+ 
+-// One short GET. true and *snap filled on a good answer.
+-bool Poll(const std::string& url, Snapshot* snap) {
++// One short GET. true and *snap filled on a good answer; *wake too when the Pi asks for the live camera (else id 0).
++bool Poll(const std::string& url, Snapshot* snap, hg_stream::WakeRequest* wake) {
+     std::string host, path, raw;
+     int port = 0;
+     if (!SplitHttpUrl(url, &host, &port, &path)) return false;
+     if (!Exchange(host, port, BuildRequest(host, port, path, SystemInfo::GetMacAddress()), &raw)) return false;
+     const char* body = nullptr;
+     size_t body_len = 0;
+-    return SplitHttpReply(raw.data(), raw.size(), &body, &body_len) && body_len <= kMaxBody &&
+-           ParseSnapshot(body, body_len, snap);
++    if (!(SplitHttpReply(raw.data(), raw.size(), &body, &body_len) && body_len <= kMaxBody &&
++          ParseSnapshot(body, body_len, snap))) return false;
++    if (!hg_stream::ParseWakeRequest(body, body_len, wake)) *wake = hg_stream::WakeRequest{};
++    return true;
+ }
+ 
+ bool ReadKey(std::string* key) {
+@@ -317,6 +321,7 @@ void Task(void*) {
+     bool have_snap = false;
+     int poll_fails = 0;
+     hg_anki::SyncWatch sync_watch;   // the follow-up reads after a Sync press
++    hg_stream::WakeGate cam_gate;    // camera-stream.patch: one stream per wake request id
+     for (;;) {
+         const int64_t now = NowMs();
+         if (g_dismiss.exchange(false)) tracker.DismissAlert();
+@@ -398,11 +403,13 @@ void Task(void*) {
+         } else if (now >= next_poll_ms) {
+             if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+                 Snapshot snap;
+-                if (Poll(url, &snap)) {
++                hg_stream::WakeRequest wake;
++                if (Poll(url, &snap, &wake)) {
+                     tracker.OnSnapshot(snap, NowMs());
+                     last_snap = snap;
+                     have_snap = true;
+                     poll_fails = 0;
++                    if (cam_gate.Take(wake.id)) hg_cam_stream::StartFromPi(wake.seconds);
+                 } else {
+                     tracker.OnPollFailed();
+                     if (poll_fails < 100) ++poll_fails;
 diff --git a/main/boards/m5stack/core-s3/m5stack_core_s3.cc b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
 index c6d66fc..88f50c3 100644
 --- a/main/boards/m5stack/core-s3/m5stack_core_s3.cc
@@ -761,10 +1014,10 @@ index c6d66fc..88f50c3 100644
          // and the bridge is back on the stock preview. Code kept in hg_meme_overlay.cc, unused.
 diff --git a/main/hg_end_chat.h b/main/hg_end_chat.h
 new file mode 100644
-index 0000000..08d4493
+index 0000000..60dd407
 --- /dev/null
 +++ b/main/hg_end_chat.h
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,47 @@
 +// camera-stream.patch: "end the conversation after this reply" (self.camera.stream end_chat=true).
 +//
 +// The tool arms it; Application's "tts stop" handler takes it and closes the audio channel (she goes to standby and
@@ -784,6 +1037,11 @@ index 0000000..08d4493
 +public:
 +    void Arm(int64_t now_ms) { armed_at_.store(now_ms); }
 +    void Clear() { armed_at_.store(kNone); }
++    // Armed and still inside the window, without taking it (a reply is coming that will close the conversation).
++    bool Pending(int64_t now_ms) const {
++        const int64_t at = armed_at_.load();
++        return at != kNone && now_ms >= at && now_ms - at <= kWindowMs;
++    }
 +    bool Take(int64_t now_ms) {
 +        const int64_t at = armed_at_.exchange(kNone);
 +        return at != kNone && now_ms >= at && now_ms - at <= kWindowMs;
@@ -796,6 +1054,13 @@ index 0000000..08d4493
 +
 +inline Flag& Get() {
 +    static Flag f;
++    return f;
++}
++
++// "Go to sleep" after the camera: the next time she becomes idle she shows the sleepy face instead of the neutral one.
++// One-shot; the idle handler takes it.
++inline std::atomic<bool>& SleepFace() {
++    static std::atomic<bool> f{false};
 +    return f;
 +}
 +

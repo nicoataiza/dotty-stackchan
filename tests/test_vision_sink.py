@@ -315,7 +315,7 @@ def test_sink_is_wired_only_when_enabled(http_server_mod, monkeypatch, sink_mod)
 def test_stream_routes_are_wired_with_the_sink(http_server_mod, monkeypatch):
     _, paths = routes_after_start(http_server_mod, monkeypatch, {"DOTTY_VISION_SINK": "1"})
     for path in ("/mcp/vision/stream", "/mcp/vision/stream/latest", "/mcp/vision/stream/status",
-                 "/mcp/vision/stream/stop"):
+                 "/mcp/vision/stream/stop", "/mcp/vision/stream/wake"):
         assert path in paths, path
     monkeypatch.delenv("DOTTY_VISION_SINK", raising=False)
     _, paths = routes_after_start(http_server_mod, monkeypatch, {})
@@ -336,7 +336,8 @@ def stream_client(handler):
     app.add_routes([web.post("/mcp/vision/stream", handler.handle_stream_post),
                     web.get("/mcp/vision/stream/latest", handler.handle_stream_latest),
                     web.get("/mcp/vision/stream/status", handler.handle_stream_status),
-                    web.post("/mcp/vision/stream/stop", handler.handle_stream_stop)])
+                    web.post("/mcp/vision/stream/stop", handler.handle_stream_stop),
+                    web.post("/mcp/vision/stream/wake", handler.handle_stream_wake)])
     return TestClient(TestServer(app))
 
 
@@ -397,6 +398,31 @@ def test_stream_upload_auth_and_device_checks(sink_mod, no_kid_mode):
     status, body = run(push(h, frames_then_end(JPEG), headers={
         "Device-Id": "other", "Content-Type": f"multipart/x-mixed-replace; boundary={BOUNDARY}"}))
     assert status == 200 and "does not match" in body["message"] and h.frames.latest() is None
+
+
+def test_stream_upload_with_the_robots_apps_key(sink_mod, no_kid_mode, monkeypatch):
+    """Woken from idle she may hold no live vision token (it expires after an hour): her per-device apps key works."""
+    spec = ilu.spec_from_file_location("core.api.robot_apps", PATCHES / "robot_apps.py")
+    apps = ilu.module_from_spec(spec)
+    spec.loader.exec_module(apps)
+    monkeypatch.setitem(sys.modules, "core.api.robot_apps", apps)
+    monkeypatch.setattr(sys.modules["core.api"], "robot_apps", apps, raising=False)
+    monkeypatch.setenv("DOTTY_APPS_SECRET", "s" * 40)
+    key = apps.derive_key("s" * 40, "aa:bb:cc:dd:ee:ff")
+
+    class Expired(sink_mod.VisionSinkHandler):
+        def _verify_auth_token(self, request):
+            return False, None
+    head = {"Device-Id": "aa:bb:cc:dd:ee:ff", "Content-Type": f"multipart/x-mixed-replace; boundary={BOUNDARY}"}
+    h = Expired({})
+    status, body = run(push(h, frames_then_end(JPEG), headers={**head, "Authorization": f"Bearer {key}"}))
+    assert status == 200 and body["frames"] == 1 and h.frames.latest() == (JPEG, 1)
+    for bad in (f"Bearer {key[:-1]}0", "Bearer ", ""):          # wrong key, empty, none
+        assert run(push(Expired({}), frames_then_end(JPEG), headers={**head, "Authorization": bad}))[0] == 401, bad
+    other = {**head, "Device-Id": "11:22:33:44:55:66", "Authorization": f"Bearer {key}"}   # another device's key
+    assert run(push(Expired({}), frames_then_end(JPEG), headers=other))[0] == 401
+    monkeypatch.delenv("DOTTY_APPS_SECRET")                     # no secret: the key path is off
+    assert run(push(Expired({}), frames_then_end(JPEG), headers={**head, "Authorization": f"Bearer {key}"}))[0] == 401
 
 
 @pytest.mark.parametrize("state", ["true", "garbage", None])
@@ -481,3 +507,48 @@ def test_stream_latest_long_polls_and_is_loopback_only(sink_mod):
     for handler in (h.handle_stream_latest, h.handle_stream_status, h.handle_stream_stop):
         resp = run(handler(types.SimpleNamespace(remote="192.168.1.9", query={})))
         assert resp.status == 403
+
+
+# --- waking the idle robot (the wake request rides on her focus-timer poll) -------------------------------------------
+def test_wake_request_lifecycle(sink_mod):
+    now = [100.0]
+    fs = sink_mod.FrameStore(clock=lambda: now[0])
+    assert fs.pending_wake() is None and fs.status()["waking"] is False
+    rid = fs.request_wake(5)                       # clamped to 10..600
+    assert fs.pending_wake() == (rid, 10) and rid > 0 and fs.status()["waking"] is True
+    rid2 = fs.request_wake(9999)
+    assert rid2 != rid and fs.pending_wake() == (rid2, 600)   # a new press is a new id: she acts once per id
+    fs.open("dev-1")                               # her upload arrived: the request is answered
+    assert fs.pending_wake() is None
+    fs.request_wake(300)
+    fs.request_stop()                              # Stop before she woke: she must not start later
+    assert fs.pending_wake() is None
+    fs.request_wake(300)
+    now[0] += sink_mod.WAKE_TTL_S + 1              # nobody picked it up: it expires, no stale start after a reboot
+    assert fs.pending_wake() is None
+
+
+def test_wake_route_and_poll_fields(sink_mod, no_kid_mode):
+    h = sink_mod.VisionSinkHandler({})
+
+    async def scenario():
+        async with stream_client(h) as c:
+            r = await c.post("/mcp/vision/stream/wake", json={"seconds": 120})
+            body = await r.json()
+            assert r.status == 200 and body["ok"] is True and body["active"] is False
+            assert h.wake_fields() == {"cam_req": body["id"], "cam_s": 120}
+            for bad in ({"seconds": "x"}, {"seconds": True}, ["x"]):
+                assert (await c.post("/mcp/vision/stream/wake", json=bad)).status == 400, bad
+            assert (await c.post("/mcp/vision/stream/wake", data=b"not json")).status == 400
+            no_kid_mode.write_text("true")
+            assert h.wake_fields() == {}            # Kid Mode turned on after the press: she is not woken
+            r = await c.post("/mcp/vision/stream/wake", json={"seconds": 120})
+            assert r.status == 403 and (await r.json())["error"] == "kid_mode"
+            no_kid_mode.write_text("false")
+            h.frames.open("dev-1")
+            r = await c.post("/mcp/vision/stream/wake", json={})
+            assert (await r.json()) == {"ok": True, "active": True}
+            assert h.wake_fields() == {}
+    run(scenario())
+    resp = run(h.handle_stream_wake(types.SimpleNamespace(remote="192.168.1.9", query={})))
+    assert resp.status == 403

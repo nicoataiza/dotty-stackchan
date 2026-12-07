@@ -171,7 +171,7 @@ _TOOL_ROUTES = {
     "think_hard": _Route("question", timeout_s=30.0,
                          preamble=f"{FACE_THINKING} Let me think hard about that. "),
     # The live camera stream (robot library): "on" waits for the first frame, then the robot ends the chat.
-    "camera_on": _Route(None, timeout_s=14.0, robot_tool="robot_camera", fixed=(("on", True),)),
+    "camera_on": _Route(None, timeout_s=20.0, robot_tool="robot_camera", fixed=(("on", True),)),
     "camera_off": _Route(None, timeout_s=6.0, robot_tool="robot_camera", fixed=(("on", False),)),
 }
 _CAMERA_TOOLS = frozenset({"take_photo", "camera_on"})   # refused in Kid Mode before anything is sent

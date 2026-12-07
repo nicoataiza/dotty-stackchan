@@ -928,6 +928,11 @@ class SimpleHttpServer:
         path = _os_mod.environ.get("STACKCHAN_FOCUS_TIMER_FILE", "").strip()
         # off the event loop: a slow or odd filesystem must never stall the voice server
         body = await asyncio.to_thread(_dotty_focus_timer_view, path, _time.time()) if path else dict(_FOCUS_IDLE)
+        wake = getattr(getattr(self, "vision_handler", None), "wake_fields", None)
+        if wake is not None:                 # DOTTY-PATCH: a pending live-camera wake request (vision_sink.py)
+            extra = await asyncio.to_thread(wake)
+            if isinstance(extra, dict):
+                body.update(extra)
         return web.json_response(body, headers={"Cache-Control": "no-store"})
 
     async def _dotty_focus_timer_write(self, request: "web.Request") -> "web.Response":
@@ -1096,6 +1101,7 @@ class SimpleHttpServer:
                         web.get("/mcp/vision/stream/latest", vh.handle_stream_latest),
                         web.get("/mcp/vision/stream/status", vh.handle_stream_status),
                         web.post("/mcp/vision/stream/stop", vh.handle_stream_stop),
+                        web.post("/mcp/vision/stream/wake", vh.handle_stream_wake),
                     ])
 
                 runner = web.AppRunner(app)

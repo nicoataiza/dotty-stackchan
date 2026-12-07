@@ -684,7 +684,7 @@ def test_camera_phrases_go_straight_to_the_robot_library(monkeypatch, text, on):
     out = "".join(run(make(client, tools), text))
     assert client.calls == [] and tools.calls == []
     assert [(t, a) for t, a, _ in robot.calls] == [("robot_camera", {"on": on})]
-    assert robot.calls[0][2] >= (14.0 if on else 6.0)
+    assert robot.calls[0][2] >= (20.0 if on else 6.0)
     assert out.startswith(hv.FACE_OK) and "camera is on" in out
 
 

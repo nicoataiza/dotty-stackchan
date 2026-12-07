@@ -34,8 +34,10 @@ Additions AI-drafted (Claude Opus 5.5); human review pending.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
+import secrets
 import time
 from typing import Optional
 
@@ -59,6 +61,10 @@ FRAME_GAP_TIMEOUT_S = 10.0   # no frame for this long: the upload is treated as 
 MAX_STREAM_S = 15 * 60       # the robot stops itself at 10 min at most; this is the server's backstop
 MAX_WAIT_S = 5.0
 KID_RECHECK_S = 1.0
+# Waking the idle robot: she holds no WebSocket while idle, but she polls the focus-timer route every ~5 s. A wake
+# request rides on that reply ("cam_req" id + "cam_s" seconds) until her upload starts, a stop, or WAKE_TTL_S.
+WAKE_TTL_S = 30.0
+WAKE_MIN_S, WAKE_MAX_S = 10, 600
 _TRUE, _FALSE = {"true", "1", "yes", "on"}, {"false", "0", "no", "off"}
 
 
@@ -128,11 +134,13 @@ class FrameStore:
         self.frames = 0
         self._stop = False
         self._changed = asyncio.Event()
+        self._wake: Optional[tuple[int, int, float]] = None   # (id, seconds, asked at)
 
     def open(self, device: str) -> int:
         self.generation += 1
         self.active, self.device, self._stop = True, device, False
         self.started, self.frames = self._clock(), 0
+        self._wake = None            # she is here: the wake request is answered
         self._notify()
         return self.generation
 
@@ -148,7 +156,29 @@ class FrameStore:
         """Ask the open upload to end; True if one was open."""
         was = self.active
         self._stop = True
+        self._wake = None
         return was
+
+    def request_wake(self, seconds: int) -> int:
+        """Ask the idle robot to start streaming at her next poll. Returns the request id (random, never 0, never the
+        previous one: she acts once per id, and the ids must not repeat after a restart of this process)."""
+        seconds = min(max(int(seconds), WAKE_MIN_S), WAKE_MAX_S)
+        old = self._wake[0] if self._wake else 0
+        rid = old
+        while rid in (0, old):
+            rid = secrets.randbelow(2**31 - 1) + 1
+        self._wake = (rid, seconds, self._clock())
+        self._notify()
+        return rid
+
+    def pending_wake(self) -> Optional[tuple[int, int]]:
+        if self._wake is None:
+            return None
+        rid, seconds, asked = self._wake
+        if self._clock() - asked > WAKE_TTL_S:
+            self._wake = None
+            return None
+        return rid, seconds
 
     def put(self, generation: int, jpeg: bytes) -> bool:
         if not self.owns(generation):
@@ -183,11 +213,25 @@ class FrameStore:
     def status(self) -> dict:
         span = max(self.last_frame - self.first_frame, 0.0)
         fps = round((self.frames - 1) / span, 1) if self.frames > 1 and span > 0 else 0.0
-        return {"active": self.active, "seq": self.seq, "frames": self.frames, "fps": fps,
-                "started": round(self.started, 3), "last_frame": round(self.last_frame, 3)}
+        # a stream that was asked to stop reads as stopped at once (its upload ends at the next frame)
+        return {"active": self.active and not self._stop, "seq": self.seq, "frames": self.frames, "fps": fps,
+                "started": round(self.started, 3), "last_frame": round(self.last_frame, 3),
+                "waking": self.pending_wake() is not None}
 
     def _notify(self) -> None:
         self._changed.set()
+
+
+def _apps_key(device: str) -> Optional[str]:
+    """This device's apps key (robot_apps.derive_key), or None when the apps secret is unset or the id is malformed."""
+    try:
+        from core.api import robot_apps
+    except ImportError:  # pragma: no cover - outside the xiaozhi image
+        return None
+    secret = robot_apps.apps_secret(os.environ)
+    if secret is None or not robot_apps.DEVICE_ID_RE.fullmatch(device or ""):
+        return None
+    return robot_apps.derive_key(secret, device)
 
 
 def _fail(message: str, status: int = 200) -> web.Response:
@@ -275,12 +319,9 @@ class VisionSinkHandler(VisionHandler):
 
     async def handle_stream_post(self, request: web.Request) -> web.Response:
         """The robot's live stream upload: one long multipart/x-mixed-replace body, one JPEG per part."""
-        valid, token_device = self._verify_auth_token(request)
-        if not valid:
-            return self._refuse(request, "invalid or expired token", 401)
-        device = request.headers.get("Device-Id", "")
-        if device != token_device:
-            return self._refuse(request, "device id does not match the token")
+        device, why, status = self._stream_device(request)
+        if device is None:
+            return self._refuse(request, why, status)
         if kid_mode_on():
             return self._refuse(request, "the camera is off in Kid Mode", 403)
         try:
@@ -327,6 +368,23 @@ class VisionSinkHandler(VisionHandler):
         return self._cors(web.Response(text=json.dumps(body, separators=(",", ":")),
                                        content_type="application/json", headers={"Connection": "close"}))
 
+    def _stream_device(self, request: web.Request) -> tuple[Optional[str], str, int]:
+        """(device id, "", 200) for an upload the robot may make, else (None, why, status). Two credentials work:
+        the vision token the server gives her in a conversation (expires after an hour), or her per-device apps key
+        (robot_apps.py, the focus timer's key; never expires): woken from idle, she may hold no live vision token."""
+        device = request.headers.get("Device-Id", "")
+        auth = request.headers.get("Authorization", "")
+        presented = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+        key = _apps_key(device)
+        if key is not None and presented and hmac.compare_digest(presented.encode(), key.encode()):
+            return device, "", 200
+        valid, token_device = self._verify_auth_token(request)
+        if not valid:
+            return None, "invalid or expired token", 401
+        if device != token_device:
+            return None, "device id does not match the token", 200
+        return device, "", 200
+
     @staticmethod
     async def _read_frame(part) -> bytes:
         data = bytearray()
@@ -363,6 +421,32 @@ class VisionSinkHandler(VisionHandler):
         if request.remote not in LOOPBACK:
             return web.json_response({"error": "loopback only"}, status=403)
         return web.json_response({"ok": True, "was_active": self.frames.request_stop()})
+
+    async def handle_stream_wake(self, request: web.Request) -> web.Response:
+        """POST /mcp/vision/stream/wake {"seconds": 10..600} (loopback only): ask the robot to start streaming at her
+        next focus-timer poll (~5 s while idle). Refused in Kid Mode. A stream that already runs is left alone."""
+        if request.remote not in LOOPBACK:
+            return web.json_response({"error": "loopback only"}, status=403)
+        if kid_mode_on():
+            return web.json_response({"ok": False, "error": "kid_mode"}, status=403)
+        try:
+            body = await request.json()
+            seconds = body.get("seconds", 300) if isinstance(body, dict) else None
+            if isinstance(seconds, bool) or not isinstance(seconds, int):
+                raise ValueError("seconds")
+        except ValueError:
+            return web.json_response({"ok": False, "error": "seconds must be an integer"}, status=400)
+        if self.frames.active:
+            return web.json_response({"ok": True, "active": True})
+        return web.json_response({"ok": True, "active": False, "id": self.frames.request_wake(seconds)})
+
+    def wake_fields(self) -> dict:
+        """The keys added to the robot's focus-timer reply while a wake request is pending (flat numbers: her parser
+        takes no nested objects, and firmware without the live camera ignores unknown numeric keys)."""
+        got = self.frames.pending_wake()
+        if got is None or kid_mode_on():
+            return {}
+        return {"cam_req": got[0], "cam_s": got[1]}
 
     def _cors(self, response: web.Response) -> web.Response:
         add = getattr(self, "_add_cors_headers", None)

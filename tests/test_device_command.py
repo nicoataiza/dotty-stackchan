@@ -195,6 +195,7 @@ class TestNousGirlAllowList(unittest.TestCase):
         v = dc.validate_mcp_call
         self.assertIsNone(v("self.camera.stream", {"on": True, "seconds": 300, "end_chat": True}))
         self.assertIsNone(v("self.camera.stream", {"on": False}))
+        self.assertIsNone(v("self.camera.stream", {"on": False, "end_chat": True}))
         self.assertIsNone(v("self.camera.stream", {"on": True, "seconds": 10}))
         self.assertIsNone(v("self.camera.stream", {"on": True, "seconds": 600}))
         self.assertIn("'on' required", v("self.camera.stream", {"seconds": 60}))
