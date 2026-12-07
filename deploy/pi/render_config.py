@@ -159,15 +159,13 @@ def write_private(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def detect_ip() -> str:
-    """First non-loopback IPv4 of this host (no packets are sent by a UDP connect)."""
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.connect(("192.0.2.1", 9))
-        return s.getsockname()[0]
+def default_address() -> str:
+    """The Pi's mDNS name (short hostname + .local). It survives a WiFi or DHCP change, unlike an IP."""
+    return socket.gethostname().split(".")[0] + ".local"
 
 
-def init_env(env_path: Path, example_path: Path, detect=detect_ip) -> bool:
-    """Create .env from the example with a fresh token, a fresh apps secret and the detected IP. Never overwrites a
+def init_env(env_path: Path, example_path: Path, detect=default_address) -> bool:
+    """Create .env from the example with a fresh token, a fresh apps secret and the Pi's <hostname>.local name. Never overwrites a
     value; an existing .env that predates the apps secret gets one appended (mode kept 600). True when created."""
     if env_path.exists():
         os.chmod(env_path, 0o600)

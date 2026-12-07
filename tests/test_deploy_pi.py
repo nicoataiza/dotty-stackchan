@@ -105,8 +105,22 @@ def test_init_env_generates_token_once_with_mode_600(tmp_path):
     assert env.read_text() == first and mode(env) == 0o600
 
 
-def test_detect_ip_returns_an_ipv4():
-    assert rc.HOST_RE.match(rc.detect_ip())
+def test_DW_1_3_default_address_is_short_hostname_dot_local(monkeypatch):
+    monkeypatch.setattr(rc.socket, "gethostname", lambda: "stackchan-pi.lan")
+    assert rc.default_address() == "stackchan-pi.local" and rc.HOST_RE.match(rc.default_address())
+
+
+def test_DW_1_3_init_env_without_an_address_writes_hostname_local(tmp_path, monkeypatch):
+    monkeypatch.setattr(rc.socket, "gethostname", lambda: "stackchan-pi")
+    env = tmp_path / ".env"
+    rc.init_env(env, PI / ".env.example")
+    vals = rc.parse_env_file(env)
+    assert vals["PI_IP"] == "stackchan-pi.local"
+    rc.validate({**VALUES, **vals, "MODELS_DIR": "/m"})
+
+
+def test_DW_1_3_ip_address_still_validates():
+    rc.validate({**VALUES, "PI_IP": "192.168.1.128"})
 
 
 def test_build_values_falls_back_to_hermes_profile_key(tmp_path):

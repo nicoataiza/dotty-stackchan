@@ -2,7 +2,7 @@
 **Created:** 2026-12-07
 **Status:** in-progress
 **Started:** 2026-12-07 20:05
-**Current Phase:** 3
+**Current Phase:** 4
 **Complexity:** complex
 **Review cadence:** 2
 **Check-ins:** checkpoints
@@ -278,7 +278,23 @@ _Filled by /code-foundations:build — one row per decision an agent made or que
 | 5 | 3 | Accepted risk: `SsidManager` has no lock; a tool call racing a connect-time channel update is not guarded | default | assumed |
 | 6 | 3 | Reply `saved` = list size after the call (unchanged size on refusal) | plan contract | assumed |
 | 7 | 3 | `MCP_CALL_TOOLS` entry for `self.wifi.add_network` lands in Phase 5 (server side), not Phase 3 | plan scope | assumed |
+| 9 | 1 | Live render on the Pi writes only `.config.yaml` (`--out`); `dashboard.env`/`voice.env` untouched so `DOTTY_CSRF_SECRET` is not rotated | discovery | assumed |
+| 10 | 1 | `init_env` default `PI_IP` = `socket.gethostname()` short name + `.local`; `detect` hook kept for injected IPs | plan | assumed |
 | 8 | 3 | `wifi-add.patch` applies last (after `--diag`); build.sh header kept at 21 lines (pinned by a test) | discovery | assumed |
 ---
 ## Execution Log
 _To be filled during /code-foundations:build_
+
+### Phase 3: Firmware tool `self.wifi.add_network` (Gate: Standard, security-sensitive)
+- [x] BUILD: Discovery + design + implementation (stub → implement → validate) complete
+- [x] REVIEW: Verification passed
+- [x] Committed
+Commit: 2d00dc7
+Summary: `wifi-add.patch` adds the add-only MCP tool `self.wifi.add_network {ssid,password}` → `{"ok","saved","error"?}` (refuses current_network/list_full/invalid_*; never logs the password); image `~/stackchan-fw-build/out/jenny-wifi-run1` built (SHA256SUMS sha 6f62ae06…, app partition 4.83% free), not flashed; `MCP_CALL_TOOLS` entry still to come in Phase 5.
+
+### Phase 1: Pi name + server address (Gate: Minimal)
+- [x] BUILD: implementation (stub → implement → validate) complete
+- [x] REVIEW: DEFERRED — batch pending (tests green at commit)
+- [x] Committed
+Commit: (this commit)
+Summary: Pi renamed to `stackchan-pi` (owner) and the live server now hands out only `stackchan-pi.local` (`websocket` + `vision_explain`; backups `*.bak-20261207` on the Pi); `init_env` defaults `PI_IP` to `<hostname>.local`. Note for Phase 6: render only `--out` live, or pass the existing `dashboard.env`, so the CSRF secret is not rotated.
