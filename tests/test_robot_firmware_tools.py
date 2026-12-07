@@ -11,7 +11,7 @@ REPORT = (DOCS / "nous-girl-firmware.md").read_text(encoding="utf-8")
 
 
 def test_DW_9_2_manifest_has_the_advertised_tools_in_the_stock_manifest_shape():
-    assert len(TOOLS) == 51 and len(BY_NAME) == 51
+    assert len(TOOLS) == 52 and len(BY_NAME) == 52
     for tool in TOOLS:
         assert set(tool) == {"name", "description", "inputSchema"}
         assert tool["name"].startswith("self.") and tool["description"].strip()
@@ -47,4 +47,4 @@ def test_DW_9_2_report_is_ai_marked_and_names_every_advertised_tool():
 
 
 def test_report_tool_count_matches_the_manifest():
-    assert re.search(r"\b51 tools\b", REPORT)
+    assert re.search(r"\b52 tools\b", REPORT)

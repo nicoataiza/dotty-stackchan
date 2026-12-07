@@ -1,0 +1,167 @@
+diff --git a/main/boards/m5stack/core-s3/hg_wifi_add.cc b/main/boards/m5stack/core-s3/hg_wifi_add.cc
+new file mode 100644
+index 0000000..7dabdf1
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_wifi_add.cc
+@@ -0,0 +1,47 @@
++// self.wifi.add_network (wifi-add.patch): ESP-IDF glue. The rules are in hg_wifi_add_logic.h (host-tested).
++// Add-only: no switching, no removing, no scanning, and the current connection is never touched.
++// AI-drafted (Claude Sonnet 5.5); human review pending.
++#include "hg_wifi_add.h"
++
++#include <esp_log.h>
++#include <ssid_manager.h>
++#include <wifi_manager.h>
++
++#include <string>
++#include <vector>
++
++#include "hg_wifi_add_logic.h"
++#include "mcp_server.h"
++
++#define TAG "HgWifiAdd"
++
++namespace hg_wifi_add {
++
++void Init() {
++    McpServer::GetInstance().AddTool(
++        "self.wifi.add_network",
++        "Save a Wi-Fi network to her list so she can join it later (a new venue, a phone hotspot). Add only: it does "
++        "not switch networks and does not disturb the current connection.\n"
++        "password: empty for an open network, otherwise 8-63 printable ASCII characters.\n"
++        "Refused with error current_network (the network she is connected to now), list_full (10 saved), "
++        "invalid_ssid (1-32 bytes) or invalid_password. A saved network that is not the current one gets its "
++        "password updated.\n"
++        "Returns JSON: ok, saved (how many networks are saved) and error when refused.",
++        PropertyList({Property("ssid", kPropertyTypeString), Property("password", kPropertyTypeString)}),
++        [](const PropertyList& p) -> ReturnValue {
++            const std::string ssid = p["ssid"].value<std::string>();
++            const std::string pw = p["password"].value<std::string>();
++            auto& ssids = SsidManager::GetInstance();
++            std::vector<std::string> saved;
++            for (const auto& item : ssids.GetSsidList()) saved.push_back(item.ssid);
++            auto& wifi = WifiManager::GetInstance();
++            const Plan plan = Decide(ssid, pw, saved, wifi.IsConnected() ? wifi.GetSsid() : std::string());
++            if (plan.error == Error::kNone) ssids.AddSsid(ssid, pw);
++            // never the password, and not the SSID either: the outcome and the count only
++            ESP_LOGI(TAG, "add_network: %s, saved %u", ErrorName(plan.error) ? ErrorName(plan.error) : "ok",
++                     static_cast<unsigned>(plan.saved_after));
++            return Reply(plan);
++        });
++}
++
++}  // namespace hg_wifi_add
+diff --git a/main/boards/m5stack/core-s3/hg_wifi_add.h b/main/boards/m5stack/core-s3/hg_wifi_add.h
+new file mode 100644
+index 0000000..0f2c93d
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_wifi_add.h
+@@ -0,0 +1,10 @@
++// self.wifi.add_network (wifi-add.patch): add a Wi-Fi network to her saved list without touching the current connection.
++// AI-drafted (Claude Sonnet 5.5); human review pending.
++#pragma once
++
++namespace hg_wifi_add {
++
++// Registers the MCP tool. Call once from the board constructor, before the tool list is sent.
++void Init();
++
++}  // namespace hg_wifi_add
+diff --git a/main/boards/m5stack/core-s3/hg_wifi_add_logic.h b/main/boards/m5stack/core-s3/hg_wifi_add_logic.h
+new file mode 100644
+index 0000000..9ab3888
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_wifi_add_logic.h
+@@ -0,0 +1,80 @@
++// self.wifi.add_network (wifi-add.patch), pure logic (no ESP-IDF): the checks that decide whether a network may be saved
++// to her list, and the reply. Host-tested (deploy/robot/nous-girl-build/host-tests/test_hg_wifi_add.cc).
++// AI-drafted (Claude Sonnet 5.5); human review pending.
++//
++// Every argument is untrusted input (it arrives over the network from the Pi). The rules:
++//   * SSID 1-32 bytes, no NUL (it is stored as a C string); password empty (open network) or 8-63 printable ASCII.
++//   * Never the network she is connected to: SsidManager::AddSsid would overwrite its password and a typo would
++//     strand her. Saved but not current: update its password. List full: refuse, because AddSsid would silently pop
++//     the oldest entry, which may be the owner's phone hotspot.
++// The password is never part of a reply or a log line; the reply carries only fixed words and a count.
++#pragma once
++
++#include <cstddef>
++#include <string>
++#include <vector>
++
++namespace hg_wifi_add {
++
++constexpr size_t kMaxSsidBytes = 32;
++constexpr size_t kMinPasswordChars = 8;
++constexpr size_t kMaxPasswordChars = 63;
++constexpr size_t kMaxSaved = 10;          // MAX_WIFI_SSID_COUNT in esp-wifi-connect's ssid_manager.cc
++
++enum class Error { kNone, kCurrentNetwork, kListFull, kInvalidSsid, kInvalidPassword };
++
++inline const char* ErrorName(Error e) {
++    switch (e) {
++        case Error::kCurrentNetwork: return "current_network";
++        case Error::kListFull: return "list_full";
++        case Error::kInvalidSsid: return "invalid_ssid";
++        case Error::kInvalidPassword: return "invalid_password";
++        case Error::kNone: break;
++    }
++    return nullptr;
++}
++
++inline bool ValidSsid(const std::string& ssid) {
++    return !ssid.empty() && ssid.size() <= kMaxSsidBytes && ssid.find('\0') == std::string::npos;
++}
++
++inline bool ValidPassword(const std::string& pw) {
++    if (pw.empty()) return true;   // open network
++    if (pw.size() < kMinPasswordChars || pw.size() > kMaxPasswordChars) return false;
++    for (unsigned char c : pw) {
++        if (c < 0x20 || c > 0x7E) return false;
++    }
++    return true;
++}
++
++struct Plan {
++    Error error = Error::kNone;
++    bool update_existing = false;   // true: the SSID is saved already, only its password changes
++    size_t saved_after = 0;         // how many networks the list holds once the plan is carried out
++};
++
++// saved: the SSIDs in her list now. current: the SSID she is connected to, empty when she is not connected.
++inline Plan Decide(const std::string& ssid, const std::string& password, const std::vector<std::string>& saved,
++                   const std::string& current) {
++    Plan plan;
++    plan.saved_after = saved.size();
++    if (!ValidSsid(ssid)) { plan.error = Error::kInvalidSsid; return plan; }
++    if (!ValidPassword(password)) { plan.error = Error::kInvalidPassword; return plan; }
++    if (!current.empty() && ssid == current) { plan.error = Error::kCurrentNetwork; return plan; }
++    for (const auto& s : saved) {
++        if (s == ssid) { plan.update_existing = true; return plan; }
++    }
++    if (saved.size() >= kMaxSaved) { plan.error = Error::kListFull; return plan; }
++    plan.saved_after = saved.size() + 1;
++    return plan;
++}
++
++// {"ok":true,"saved":3} or {"ok":false,"saved":3,"error":"list_full"}
++inline std::string Reply(const Plan& plan) {
++    std::string out = std::string("{\"ok\":") + (plan.error == Error::kNone ? "true" : "false") +
++                      ",\"saved\":" + std::to_string(plan.saved_after);
++    if (const char* name = ErrorName(plan.error)) out += std::string(",\"error\":\"") + name + "\"";
++    return out + "}";
++}
++
++}  // namespace hg_wifi_add
+diff --git a/main/boards/m5stack/core-s3/m5stack_core_s3.cc b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
+index f28fd66..48d644f 100644
+--- a/main/boards/m5stack/core-s3/m5stack_core_s3.cc
++++ b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
+@@ -37,2 +37,3 @@
+ #include "hg_follow_tool.h"   // v3.6.3 voice switch for follow faces
++#include "hg_wifi_add.h"   // wifi-add.patch: self.wifi.add_network
+ #include "hg_dj_logic.h"   // v3.6.7-dj tap vs swipe, DJ buttons
+@@ -1095,2 +1096,3 @@ public:
+         InitializeSensors();   // ★ 传感器（摸头/摇晃）+ 待机小动作
++        hg_wifi_add::Init();   // wifi-add.patch: self.wifi.add_network (add only, never touches the live connection)
+         // headphone-girl patch: SD / profile / face-cache / dance / face tools

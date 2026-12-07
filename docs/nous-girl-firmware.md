@@ -94,13 +94,14 @@ So the code and data are bit-for-bit reproducible; only the compiled-in build ti
 3. Photos: `POST` multipart (JPEG plus `question`) to the `vision.url` from MCP `initialize`; on the Pi this is `/mcp/vision/explain`, handled by `vision_sink.py`. Same upstream code path as stock.
 4. Not needed, not configured: the **Home server** button (preset `https://your-server.example.invalid/xiaozhi/ota/?k=`, cannot be saved empty), the **meme allowlist** (`https://your-server.example.invalid/hg/`, only the dormant `self.screen.show_image`, which dj7 does not register), and the **hg bridge** (patched-server add-on that adds DJ/radio/memes/glyph push on the xiaozhi side; none of it exists on the Pi).
 
-**Device tools: 51 tools, all the non-user-only tools registered on the CoreS3 board** (50 in dj7, plus `self.camera.stream` from our `camera-stream.patch`). Extracted from the source with a one-off script (Property types, ranges, defaults, comments stripped) into `docs/nous-girl-firmware-tools.json`, the same shape as `docs/stock-firmware-tools.json`. After the flash, `deploy/pi/capture_tools.py --out <file>` captures the live list; diff it against this one. The `self.led.*`, `self.servo.*` and `self.sensor.*` groups register only when that hardware initialises, so a live list can be shorter.
+**Device tools: 52 tools, all the non-user-only tools registered on the CoreS3 board** (50 in dj7, plus `self.camera.stream` from our `camera-stream.patch` and `self.wifi.add_network` from our `wifi-add.patch`). Extracted from the source with a one-off script (Property types, ranges, defaults, comments stripped) into `docs/nous-girl-firmware-tools.json`, the same shape as `docs/stock-firmware-tools.json`. After the flash, `deploy/pi/capture_tools.py --out <file>` captures the live list; diff it against this one. The `self.led.*`, `self.servo.*` and `self.sensor.*` groups register only when that hardware initialises, so a live list can be shorter.
 
 | Tool | Parameters | Used by the Pi stack |
 |---|---|---|
 | `self.audio_speaker.set_volume` | volume:integer 0..100 (req) | - |
 | `self.camera.follow_faces` | enabled:boolean (req) | - |
 | `self.camera.stream` | on:boolean (req); seconds:integer 10..600 =`300`; end_chat:boolean =`false` | `robot_camera` (route `mcp-call`); only with `camera-stream.patch` |
+| `self.wifi.add_network` | ssid:string (req); password:string (req) | add-only: saves a network to her list (refuses the current network, a full list, bad input); only with `wifi-add.patch` |
 | `self.camera.take_photo` | question:string (req) | `robot_what_do_you_see` (route `take-photo`), same on stock |
 | `self.dance.groove` | on:boolean =`true`; max_seconds:integer 10..1800 =`600` | - |
 | `self.dance.list` | none | - |

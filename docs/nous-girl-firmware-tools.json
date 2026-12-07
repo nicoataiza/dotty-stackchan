@@ -768,5 +768,24 @@
       "type": "object",
       "properties": {}
     }
+  },
+  {
+    "name": "self.wifi.add_network",
+    "description": "Save a Wi-Fi network to her list so she can join it later (a new venue, a phone hotspot). Add only: it does not switch networks and does not disturb the current connection.\npassword: empty for an open network, otherwise 8-63 printable ASCII characters.\nRefused with error current_network (the network she is connected to now), list_full (10 saved), invalid_ssid (1-32 bytes) or invalid_password. A saved network that is not the current one gets its password updated.\nReturns JSON: ok, saved (how many networks are saved) and error when refused.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "ssid": {
+          "type": "string"
+        },
+        "password": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ssid",
+        "password"
+      ]
+    }
   }
 ]
