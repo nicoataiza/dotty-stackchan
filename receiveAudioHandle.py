@@ -22,8 +22,12 @@ TAG = __name__
 
 def _advertised_tools(conn):
     """Original names of the tools the device listed in its MCP tools/list, or None while unknown
-    (no MCP client on the connection, or the list has not arrived yet)."""
+    (no MCP client on the connection, or the list has not fully arrived yet). The list comes in pages and
+    upstream sets `mcp_client.ready` only after the last one, so a partial list counts as unknown (same rule
+    as core.utils.device_command.advertised_tools)."""
     client = getattr(conn, "mcp_client", None)
+    if client is not None and getattr(client, "ready", True) is not True:
+        return None
     mapping = getattr(client, "name_mapping", None)
     if not isinstance(mapping, dict) or not mapping:
         return None
