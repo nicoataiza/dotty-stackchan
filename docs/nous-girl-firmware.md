@@ -606,7 +606,7 @@ The Flashcards page gets a green **Sync with AnkiWeb** button and a status line 
 
 - `mww-tflm.patch`: `espressif/esp-tflite-micro` 1.4.3 + `esp-nn` 1.6.0 in the manifest and lock (no other component moves), their Kconfig defaults in `sdkconfig` (`NN_SKIP_NUDGE` off: bit-exact int8), TFLM built `-Os` instead of its own `-O3` (that alone was ~60 KB) and its `-Wshadow` noise quieted on that library only.
 - `mww-engine.patch`: `MicroWakeWord` (`main/audio/wake_words/mww_wake_word.{h,cc}`, written against the TFLM API; no ESPHome code, which is GPLv3) and its pure logic `hg_mww_logic.h` (config checks, feature quantisation, the sliding-window detector; host-tested). The feature front-end is the TFLM microfrontend + kissfft, vendored with their Apache-2.0 / BSD-3 notices; compiled on the host it is **bit-exact** with the `pymicro-features` front-end the model was trained on. Arena, interpreter, resolver and front-end state are in PSRAM. `Start()` clears the model's streaming state, so the "Hey Jenny" that started a conversation cannot wake her again when it ends.
-- **Settings > Wake words > Light wake word (microWakeWord)** (NVS `hg`/`ww_eng`, 0 = MultiNet, 1 = microWakeWord) picks the engine after a restart. **MultiNet stays the default.** If the model does not start (bad model, arena too small, no memory) or the value is unknown, she uses MultiNet. Sensitivity Low/Normal/High moves the model's cutoff (halfway to 1.0 / as trained / 0.10 lower, never under 0.50).
+- **Settings > Wake words > Light wake word (microWakeWord)** (NVS `hg`/`ww_eng`, 0 = MultiNet, 1 = microWakeWord) picks the engine after a restart. MultiNet was the default until `jenny-stream-run2` (section 17); microWakeWord is now. If the model does not start (bad model, arena too small, no memory) or the value is unknown, she uses MultiNet. Sensitivity Low/Normal/High moves the model's cutoff (halfway to 1.0 / as trained / 0.10 lower, never under 0.50).
 - Every boot logs one line to compare the engines on the **same firmware**: `wake engine <name>: internal free=… min=…, PSRAM free=… min=…, N ms since boot`. microWakeWord also logs `mww: ready … arena used N of M … internal -X B, PSRAM -Y B`, a statistics line every ~30 s of listening (`mww: frame N us avg, … prob max P/255`) and each wake (`mww: wake "Hey Jenny", frame N us, prob P/255`).
 - `build.sh` applies both and installs the model with `mww_model_header.py` (checks the manifest, the file's sha256 and that it is a TFLite flatbuffer; a bad model fails the build). `--no-mww-patch` gives the `jenny-camfix-run1` tree byte for byte. App partition: **5% free** (0x46b40 bytes).
 
@@ -639,7 +639,7 @@ Held out: 2,400 synthetic "Hey Jenny" clips with noise and reverb, 1,150 close p
 
 **Rollback:** the switch off is enough for the wake word. For the whole image: `flash_firmware.py --update --images ~/stackchan-fw-build/out/jenny-camfix-run1` (the previous app), or `--restore` with the backup taken in step 1.
 
-## 17. Live camera on the Pi dashboard (`camera-stream.patch`, `jenny-stream-run1`)
+## 17. Live camera on the Pi dashboard (`camera-stream.patch`, `jenny-stream-run2`) and microWakeWord by default
 
 *AI-drafted (Claude Opus 5.5); human review pending.*
 
@@ -683,17 +683,19 @@ the camera streams. The Pi side (sink, `robot_camera` tool, voice phrases, dashb
 This image also carries `pmic-i2c.patch` (built as `jenny-mww-run2`, not flashed before): the power-key poll, every 100 ms on
 the shared I2C bus, skips one failed transfer instead of aborting, so one I2C timeout no longer reboots her.
 
-**Images**: `~/stackchan-fw-build/out/jenny-stream-run1/` (`build.sh` from an empty `work-stream2`, no compiler warning; partition table and assets identical to `jenny-mww-run1`, so `--update` writes the app only).
-`SHA256SUMS` sha256 `cf60d79a29c628ae4e45a4ed2c291519694a9f80154acf56f7557789090d5b61`; `xiaozhi.bin` `53d53496900ec7b45aefb54562b935b4828226d5e5f799b499ae0bf5d688a375`. App partition: **0x44ce0 bytes free (4.96%)**, about 7.7 KB less than
+**microWakeWord is now the default** (owner's robot test, 2026-12-07: responsive). `mww-engine.patch` reads NVS `hg`/`ww_eng` with default 1, so a robot that never touched the switch boots microWakeWord; one that saved the switch keeps its choice, and switching it off still gives MultiNet after a restart. `jenny-stream-run1` (same code, MultiNet default; SHA256SUMS `cf60d79a…5b61`) was built and never flashed.
+
+**Images**: `~/stackchan-fw-build/out/jenny-stream-run2/` (`build.sh` from an empty `work-stream4`, no compiler warning; partition table and assets identical to `jenny-mww-run1`, so `--update` writes the app only).
+`SHA256SUMS` sha256 `2dcb8c3d5f13266de5c1b4ccb800d981ed227013babd595ce0bce7aeedb6246c`; `xiaozhi.bin` `94f956e91ee8f89cf7167df79cf67b27700145730b26e076a9df61fad3d76279`. App partition: **0x44ce0 bytes free (4.96%)**, about 7.7 KB less than
 `jenny-mww-run1`; this is just under the 5% the earlier builds kept. **Not flashed.**
 
 ### Robot test (owner present; flash only on the owner's go)
 
 1. Plan, then flash the app only (no erase; Wi-Fi and settings stay; a fresh full backup is taken first):
    ```bash
-   uv run --with esptool deploy/robot/flash_firmware.py --plan --images ~/stackchan-fw-build/out/jenny-stream-run1
-   uv run --with esptool deploy/robot/flash_firmware.py --update --backup-now --images ~/stackchan-fw-build/out/jenny-stream-run1 \
-     --expect-sums-sha256 cf60d79a29c628ae4e45a4ed2c291519694a9f80154acf56f7557789090d5b61
+   uv run --with esptool deploy/robot/flash_firmware.py --plan --images ~/stackchan-fw-build/out/jenny-stream-run2
+   uv run --with esptool deploy/robot/flash_firmware.py --update --backup-now --images ~/stackchan-fw-build/out/jenny-stream-run2 \
+     --expect-sums-sha256 2dcb8c3d5f13266de5c1b4ccb800d981ed227013babd595ce0bce7aeedb6246c
    ```
 2. Deploy the Pi side (sink, tool, dashboard) and restart xiaozhi, the dashboard and the Hermes gateway.
 3. With Settings > Wake words > Light wake word **on** (and restarted): "Hey Jenny, turn on the camera". Expect one line, the

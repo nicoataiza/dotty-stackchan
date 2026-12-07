@@ -1,6 +1,6 @@
 """The light "Hey Jenny" detector: deploy/robot/nous-girl-build/mww-tflm.patch + mww-engine.patch (microWakeWord on TFLite
 Micro) and mww_model_header.py (installs the trained model). Checked for what each may change, for the rules that keep the
-robot safe (MultiNet stays the default and the fallback, the model memory lives in PSRAM, a bad model fails the build), and
+robot safe (microWakeWord is the default since jenny-stream-run1, MultiNet the switch-off choice and the fallback, the model memory lives in PSRAM, a bad model fails the build), and
 for licences (no ESPHome GPLv3 code; the vendored front-end keeps its Apache-2.0 / BSD notices). The engine's pure logic is
 pulled out of the patch and run through the C++ host test with the sanitizers. AI-drafted (Claude Opus 5.5); human review pending.
 """
@@ -117,13 +117,13 @@ def test_start_forgets_the_audio_from_before_the_conversation():
 
 def test_engine_switch_defaults_to_multinet_and_falls_back_to_it():
     afe = added(hunk(ENGINE, AFE))
-    assert 'HgWw("ww_eng", 0)' in afe                                       # default 0 = MultiNet
+    assert 'HgWw("ww_eng", 1)' in afe                                       # default 1 = microWakeWord (owner test 2026-12-07)
     assert 'ww_eng == 1' in afe and "falling back to MultiNet" in afe
     assert "unknown wake-word engine" in afe
     assert "if (custom_wake_word_ == nullptr && multinet_model_name != nullptr)" in afe
     assert "CutoffForSensitivity(HG_MWW_PROBABILITY_CUTOFF, HgWw(\"ww_sens\", 1))" in afe
     settings = added(hunk(ENGINE, "main/boards/m5stack/core-s3/hg_settings.cc"))
-    assert 'w.SetInt("ww_eng", on ? 1 : 0)' in settings and 's.GetInt("ww_eng", 0) == 1' in settings
+    assert 'w.SetInt("ww_eng", on ? 1 : 0)' in settings and 's.GetInt("ww_eng", 1) == 1' in settings
 
 
 def test_multinet_path_is_unchanged_apart_from_its_base_class():

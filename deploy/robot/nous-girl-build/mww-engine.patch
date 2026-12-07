@@ -59,10 +59,10 @@ index 463b2bf..bd900b1 100644
 +            wake_word_detected_callback_(wake_word);
 +        }
 +    };
-+    // mww-switch.patch: Settings > Wake words > engine (NVS hg/ww_eng): 0 = MultiNet (default), 1 = microWakeWord.
++    // mww-switch.patch: Settings > Wake words > engine (NVS hg/ww_eng): 0 = MultiNet, 1 = microWakeWord (default since jenny-stream-run1).
 +    // microWakeWord that fails to start (bad model, no memory) or an unknown value falls back to MultiNet below.
 +    // Both run on the AFE output, so the rest of the engine treats them alike (wake_detector_ kMultiNet).
-+    const int ww_eng = HgWw("ww_eng", 0);
++    const int ww_eng = HgWw("ww_eng", 1);
 +    if (HgWw("ww_on", 1) != 0 && ww_eng == 1) {
 +        hg_mww::Config mcfg;
 +        mcfg.probability_cutoff = hg_mww::CutoffForSensitivity(HG_MWW_PROBABILITY_CUTOFF, HgWw("ww_sens", 1));
@@ -4239,7 +4239,7 @@ index e97ba17..2ec367a 100644
      Label("The wake word is \"Hey Jenny\".", true);
 +    // mww-switch.patch: which detector hears "Hey Jenny" (NVS hg/ww_eng, applies after a restart). If the light one
 +    // cannot start, she uses MultiNet anyway (the boot log says which one runs).
-+    SwitchRow("Light wake word (microWakeWord)", s.GetInt("ww_eng", 0) == 1, [](bool on) {
++    SwitchRow("Light wake word (microWakeWord)", s.GetInt("ww_eng", 1) == 1, [](bool on) {
 +        Settings w("hg", true);
 +        w.SetInt("ww_eng", on ? 1 : 0);
 +        ESP_LOGI(TAG, "settings: wake-word engine -> %s (after restart)", on ? "microWakeWord" : "MultiNet");
