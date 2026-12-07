@@ -42,7 +42,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 
 from bridge import dashboard as dash
-from bridge import pi_host
+from bridge import pi_host, pi_robot_health
 from bridge.hermes_memory import HermesMemory, MemoryAdminError, TARGETS
 
 log = logging.getLogger("pi-dashboard")
@@ -610,6 +610,15 @@ async def health_card(request: Request) -> Any:
     temp = h["cpu_temp_c"]
     warn = (temp is not None and temp >= 75) or bool(h["throttled"] and h["throttled"]["now"])
     return _render(request, "health.html", h=h, warn=warn)
+
+
+@router.get("/robot-health", response_class=HTMLResponse, include_in_schema=False)
+async def robot_health_card(request: Request) -> Any:
+    """The robot's RAM, Wi-Fi, chip temperature and uptime, from the status header on her focus-timer poll (read through
+    the voice server's admin route). Offline when she has not reported for a minute."""
+    url, headers = _admin()
+    rows = await asyncio.to_thread(pi_robot_health.fetch, url, headers)
+    return _render(request, "robot_health.html", v=pi_robot_health.view(rows))
 
 
 @router.get("/turns", response_class=HTMLResponse, include_in_schema=False)

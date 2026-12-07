@@ -71,6 +71,7 @@ class FakeStack:
     def __init__(self) -> None:
         self.online = True
         self.presence: list | None = None   # the idle-poll rows of /xiaozhi/admin/devices; None = an older server without them
+        self.robot_status: list | None = []   # /xiaozhi/admin/robot-status rows ({device_id, age_s, report}); None = a 404 from an older server
         self.photo_on_take = True
         self.photo: tuple[bytes, float] | None = None
         self.calls: list[tuple[str, dict]] = []
@@ -124,6 +125,10 @@ class FakeStack:
                     if outer.presence is not None:
                         body["presence"] = outer.presence
                     return self._send(200, json.dumps(body).encode())
+                if url.path == "/xiaozhi/admin/robot-status":
+                    if outer.robot_status is None:
+                        return self._send(404, b"{}")
+                    return self._send(200, json.dumps({"devices": outer.robot_status}).encode())
                 if url.path == "/xiaozhi/admin/songs":
                     return self._send(200, json.dumps({"files": ["tune.mid"]}).encode())
                 self._send(404, b"{}")

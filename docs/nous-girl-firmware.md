@@ -882,3 +882,32 @@ uv run --with esptool deploy/robot/flash_firmware.py --update --backup-now \
 # rollback: restore the backup that run took (previous image: jenny-stream-run4)
 uv run --with esptool deploy/robot/flash_firmware.py --restore ~/stackchan-robot-backup/<timestamp>
 ```
+
+### 17h. The robot's status on the dashboard (`robot-status.patch`, `jenny-status-run1`)
+
+`robot-status.patch` (applied right after `mdns-cache.patch`, on the overlay's `Poll()` as that patch leaves it, so it needs the same chain; `--no-robot-status-patch` leaves it out, i.e. `jenny-wifi-run2`; `--no-mdns-cache-patch` skips both) adds one request header to her focus-timer GET, the poll she already makes every 5-12 s (no new connection, no new lookup; the POSTs and the flashcard calls do not carry it):
+
+```
+X-HG-Status: v=1;if=61234;im=48012;pf=6123456;rssi=-58;t=41;up=3600
+```
+
+All integers: `if` internal SRAM free and `im` its lowest ever since boot (bytes), `pf` PSRAM free (bytes), `rssi` dBm, `t` chip temperature (whole degrees C), `up` seconds since boot; `bat` (percent) and `chg` (0/1) exist in the format but she does not send them. A field she cannot read, or whose value is outside its range, is left out, never guessed. The pure encoder is `hg_status_logic.h` (host test `host-tests/test_hg_status.cc`, ASan/UBSan); the sampling is `hg_status.cc`: `heap_caps_*` counters, `WifiManager::GetRssi()`, the ESP-IDF `temperature_sensor` (installed once, on the first poll; if that fails the `t` field is dropped and one warning is logged), `esp_timer_get_time()`. The line is built in a 160-byte stack buffer: no task, no heap buffer.
+
+Decisions: the battery is left out because `Board::GetBatteryLevel` reads the PMIC over the shared I2C bus with `ESP_ERROR_CHECK`, so one I2C timeout (the camera, touch and LEDs share the bus) would reboot her from the timer task; a later patch can add it through a non-aborting read. `Board::GetTemperature` is the base-class stub on this board, hence the chip sensor directly.
+
+The Pi side: `robot_apps.py` parses the header strictly (at most 200 characters, ASCII, `v=1` first, only integers inside the ranges above, no repeated key; any violation drops the whole header, an unknown well-formed key is ignored) and keeps the latest report per device in memory (at most 8 devices, never on disk, never logged). Only a request that passes the existing Device-Id check (well formed, on the allowlist if one is set) is looked at. `GET /xiaozhi/admin/robot-status` (admin token) returns `{"devices": [{"device_id", "age_s", "report"}]}`; the dashboard's Robot health card ([standalone-pi.md](./standalone-pi.md)) reads it. The Pi needs the updated `robot_apps.py` and `http_server.py` (restart the voice server) for the header to be picked up; without them the extra header is ignored.
+
+Image `jenny-status-run1` = `jenny-wifi-run2` + `robot-status.patch`. In `~/stackchan-fw-build/out/jenny-status-run1/`: `SHA256SUMS` sha256 `981d9af93dadd997417824168d8e9b8c4d40d714f1aded94cd762a2a1a5a7fe1`, `xiaozhi.bin` sha256 `bf2a31fe709304bf672d6809afd1d3123edfc6fda918a7fdf9d56d144cef006f`, app partition 4.74% free. Not flashed yet (flash only on the owner's go).
+
+```bash
+# read-only plan
+uv run --with esptool deploy/robot/flash_firmware.py --plan --images ~/stackchan-fw-build/out/jenny-status-run1
+# backup, then app-only update (no erase: her Wi-Fi and settings are kept)
+uv run --with esptool deploy/robot/flash_firmware.py --update --backup-now \
+  --images ~/stackchan-fw-build/out/jenny-status-run1 \
+  --expect-sums-sha256 981d9af93dadd997417824168d8e9b8c4d40d714f1aded94cd762a2a1a5a7fe1
+# rollback: restore the backup that run took (previous image: jenny-wifi-run2)
+uv run --with esptool deploy/robot/flash_firmware.py --restore ~/stackchan-robot-backup/<timestamp>
+```
+
+Check after flashing: the card's "last seen" stays under about 15 s and RAM stays near the 55-65 KB she had before; `curl -H "X-Admin-Token: $DOTTY_ADMIN_TOKEN" http://127.0.0.1:8003/xiaozhi/admin/robot-status` on the Pi shows the raw report.

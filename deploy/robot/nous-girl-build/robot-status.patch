@@ -1,0 +1,194 @@
+diff --git a/main/boards/m5stack/core-s3/hg_status.cc b/main/boards/m5stack/core-s3/hg_status.cc
+new file mode 100644
+index 0000000..4009fca
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_status.cc
+@@ -0,0 +1,52 @@
++// Robot status line (robot-status.patch): sampling. See hg_status.h.
++// AI-drafted (Claude Sonnet 5.5); human review pending.
++#include "hg_status.h"
++
++#include <driver/temperature_sensor.h>
++#include <esp_heap_caps.h>
++#include <esp_log.h>
++#include <esp_timer.h>
++
++#include <wifi_manager.h>
++
++#include "hg_status_logic.h"
++
++#define TAG "HgStatus"
++
++namespace hg_status {
++namespace {
++
++// Chip temperature in whole degrees, or kAbsent. The sensor is installed once, by the first (only) caller.
++int64_t ChipTemp() {
++    static temperature_sensor_handle_t handle = nullptr;
++    static bool tried = false;
++    if (!tried) {
++        tried = true;
++        temperature_sensor_config_t cfg = TEMPERATURE_SENSOR_CONFIG_DEFAULT(-10, 80);
++        if (temperature_sensor_install(&cfg, &handle) != ESP_OK || temperature_sensor_enable(handle) != ESP_OK) {
++            ESP_LOGW(TAG, "chip temperature sensor unavailable: the t field is left out");
++            handle = nullptr;
++        }
++    }
++    float c = 0;
++    if (handle == nullptr || temperature_sensor_get_celsius(handle, &c) != ESP_OK) return kAbsent;
++    return static_cast<int64_t>(c < 0 ? c - 0.5f : c + 0.5f);
++}
++
++}  // namespace
++
++bool Sample(char* out, size_t cap) {
++    Report r;
++    r.internal_free = static_cast<int64_t>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
++    r.internal_min = static_cast<int64_t>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
++    r.psram_free = static_cast<int64_t>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
++    // Battery and charging are left out on purpose: Board::GetBatteryLevel reads the PMIC with ESP_ERROR_CHECK, so one
++    // I2C timeout on the shared bus (the camera, touch and LEDs use it too) would reboot her from this task.
++    const int rssi = WifiManager::GetInstance().GetRssi();   // 0 when not connected
++    if (rssi != 0) r.rssi = rssi;
++    r.temp_c = ChipTemp();
++    r.uptime_s = esp_timer_get_time() / 1000000;
++    return Encode(r, out, cap) > 0;
++}
++
++}  // namespace hg_status
+diff --git a/main/boards/m5stack/core-s3/hg_status.h b/main/boards/m5stack/core-s3/hg_status.h
+new file mode 100644
+index 0000000..1c82f65
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_status.h
+@@ -0,0 +1,14 @@
++// Robot status line (robot-status.patch): ESP-IDF glue. The format and the ranges are in hg_status_logic.h (host-tested).
++// AI-drafted (Claude Sonnet 5.5); human review pending.
++#pragma once
++
++#include <cstddef>
++
++namespace hg_status {
++
++// Reads the numbers and writes the header line (no line ending) into out; false when it does not fit (nothing written).
++// Cheap (a few register reads and heap counters, no I/O). Call it from the focus-timer task only: the chip temperature
++// sensor is installed on the first call and is not guarded against a second caller.
++bool Sample(char* out, size_t cap);
++
++}  // namespace hg_status
+diff --git a/main/boards/m5stack/core-s3/hg_status_logic.h b/main/boards/m5stack/core-s3/hg_status_logic.h
+new file mode 100644
+index 0000000..6c6e87a
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_status_logic.h
+@@ -0,0 +1,84 @@
++// Robot status line (robot-status.patch). Pure C++: no ESP-IDF, no I/O (host-tested). The focus-timer poll carries one
++// extra request header so the Pi dashboard can show how she is doing:
++//   X-HG-Status: v=1;if=61234;im=48012;pf=6123456;bat=87;chg=1;rssi=-58;t=41;up=3600
++// integers only; a field she cannot read (or whose value is out of range) is left out, never guessed. The Pi parses it
++// strictly with the same ranges (custom-providers/xiaozhi-patches/robot_apps.py).
++// AI-drafted (Claude Sonnet 5.5); human review pending.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++
++namespace hg_status {
++
++constexpr int64_t kAbsent = INT64_MIN;   // "not read": the field is omitted
++constexpr size_t kMaxLine = 160;         // buffer for the whole header line (a full one is about 90 characters)
++constexpr char kName[] = "X-HG-Status";
++
++struct Report {
++    int64_t internal_free = kAbsent;   // if: internal SRAM free now, bytes
++    int64_t internal_min = kAbsent;    // im: internal SRAM free, lowest ever since boot, bytes
++    int64_t psram_free = kAbsent;      // pf: PSRAM free now, bytes
++    int64_t battery = kAbsent;         // bat: percent
++    int64_t charging = kAbsent;        // chg: 0 or 1
++    int64_t rssi = kAbsent;            // rssi: dBm (-127..-1; 0 means "not connected" and is left out)
++    int64_t temp_c = kAbsent;          // t: chip temperature, whole degrees C
++    int64_t uptime_s = kAbsent;        // up: seconds since boot
++};
++
++struct Field {
++    const char* key;
++    int64_t Report::*member;
++    int64_t lo, hi;
++};
++
++constexpr int64_t kMaxBytes = int64_t{1} << 30;
++constexpr int64_t kMaxSeconds = int64_t{INT32_MAX};
++constexpr Field kFields[] = {
++    {"if", &Report::internal_free, 0, kMaxBytes},
++    {"im", &Report::internal_min, 0, kMaxBytes},
++    {"pf", &Report::psram_free, 0, kMaxBytes},
++    {"bat", &Report::battery, 0, 100},
++    {"chg", &Report::charging, 0, 1},
++    {"rssi", &Report::rssi, -127, -1},
++    {"t", &Report::temp_c, -40, 150},
++    {"up", &Report::uptime_s, 0, kMaxSeconds},
++};
++
++// "X-HG-Status: v=1;..." (no line ending) into out. Returns its length, or 0 (and out[0] = 0) when cap is too small.
++inline size_t Encode(const Report& r, char* out, size_t cap) {
++    if (out == nullptr || cap == 0) return 0;
++    out[0] = '\0';
++    size_t n = 0;
++    auto put = [&](const char* fmt, const char* key, long long v) {
++        const int w = key == nullptr ? std::snprintf(out + n, cap - n, "%s", fmt)
++                                     : std::snprintf(out + n, cap - n, fmt, key, v);
++        if (w < 0 || static_cast<size_t>(w) >= cap - n) return false;
++        n += static_cast<size_t>(w);
++        return true;
++    };
++    bool ok = put("X-HG-Status: v=1", nullptr, 0);
++    for (const Field& f : kFields) {
++        const int64_t v = r.*(f.member);
++        if (!ok) break;
++        if (v == kAbsent || v < f.lo || v > f.hi) continue;
++        ok = put(";%s=%lld", f.key, static_cast<long long>(v));
++    }
++    if (!ok) { out[0] = '\0'; return 0; }
++    return n;
++}
++
++// Insert `line` (no line ending) as the last header of a complete request (it must end "\r\n\r\n"). false, request
++// untouched, when the request is not complete or the line holds a CR/LF (header injection) or is empty.
++inline bool AddHeader(std::string* request, const char* line) {
++    static const char kEnd[] = "\r\n\r\n";
++    if (request == nullptr || line == nullptr || line[0] == '\0' || std::strpbrk(line, "\r\n") != nullptr) return false;
++    if (request->size() < 4 || request->compare(request->size() - 4, 4, kEnd) != 0) return false;
++    request->insert(request->size() - 2, std::string(line) + "\r\n");
++    return true;
++}
++
++}  // namespace hg_status
+diff --git a/main/boards/m5stack/core-s3/hg_timer_overlay.cc b/main/boards/m5stack/core-s3/hg_timer_overlay.cc
+index c300412..b598fea 100644
+--- a/main/boards/m5stack/core-s3/hg_timer_overlay.cc
++++ b/main/boards/m5stack/core-s3/hg_timer_overlay.cc
+@@ -16,6 +16,8 @@
+ #include "hg_cam_stream.h"     // camera-stream.patch: a live-camera wake request rides on the poll reply
+ #include "hg_stream_logic.h"
+ #include "hg_host_cache.h"       // mdns-cache.patch: one lookup of a .local server, reused
++#include "hg_status.h"           // robot-status.patch: the status header on the poll
++#include "hg_status_logic.h"
+ 
+ #include <esp_log.h>
+ #include <esp_timer.h>
+@@ -220,7 +222,11 @@ bool Poll(const std::string& url, Snapshot* snap, hg_stream::WakeRequest* wake)
+     std::string host, path, raw;
+     int port = 0;
+     if (!SplitHttpUrl(url, &host, &port, &path)) return false;
+-    if (!Exchange(host, port, BuildRequest(host, port, path, SystemInfo::GetMacAddress()), &raw)) return false;
++    std::string request = BuildRequest(host, port, path, SystemInfo::GetMacAddress());
++    // robot-status.patch: how she is doing rides on the poll (the GET only), for the Pi dashboard; a failure just leaves it out.
++    char status[hg_status::kMaxLine];
++    if (hg_status::Sample(status, sizeof(status))) hg_status::AddHeader(&request, status);
++    if (!Exchange(host, port, request, &raw)) return false;
+     const char* body = nullptr;
+     size_t body_len = 0;
+     if (!(SplitHttpReply(raw.data(), raw.size(), &body, &body_len) && body_len <= kMaxBody &&

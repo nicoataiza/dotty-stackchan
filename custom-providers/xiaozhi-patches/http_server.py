@@ -6,7 +6,9 @@ from core.api.vision_handler import VisionHandler
 # DOTTY-PATCH: presence of the idle robot (it polls the focus-timer route while it holds no WebSocket).
 from core.api.robot_apps import AnkiDeckApi as _AnkiDeckApi
 from core.api.robot_apps import FocusWriter as _FocusWriter
+from core.api.robot_apps import RobotStatusRegistry as _RobotStatusRegistry
 from core.api.robot_apps import SeenRegistry as _SeenRegistry
+from core.api.robot_apps import STATUS_HEADER as _STATUS_HEADER
 from core.api.robot_apps import device_ok as _dotty_focus_timer_device_ok
 from core.api.robot_apps import presence as _presence
 # DOTTY-PATCH: shared registry populated by the patched WebSocketServer
@@ -209,6 +211,7 @@ _FOCUS_MAX_S = 180 * 60
 _FOCUS_LABEL_MAX = 40
 _FOCUS_MAX_BYTES = 8192          # a real record is under 400 bytes
 _dotty_seen = _SeenRegistry()   # device id -> last focus-timer poll, in memory only (never a file)
+_dotty_status = _RobotStatusRegistry()   # device id -> its latest X-HG-Status report (robot_apps.py), in memory only
 _FOCUS_IDLE = {"state": "idle", "remaining_s": 0, "duration_s": 0, "rev": 0, "id": 0, "label": "", "finished_ago_s": 0}
 
 
@@ -373,6 +376,11 @@ class SimpleHttpServer:
         seen either way with ``last_seen_s`` (seconds since its last focus-timer poll, null if never) and ``ws``."""
         ws_ids = list(_dotty_active_connections)
         return web.json_response({"devices": ws_ids, "presence": _presence(_dotty_seen.ages(), ws_ids)})
+
+    async def _dotty_robot_status(self, request: "web.Request") -> "web.Response":
+        """GET /xiaozhi/admin/robot-status -- the latest X-HG-Status report of each robot that sent one with its focus-timer
+        poll: ``{"devices": [{"device_id", "age_s", "report": {...}}]}`` (robot_apps.py). Empty until one has."""
+        return web.json_response({"devices": _dotty_status.snapshot()}, headers={"Cache-Control": "no-store"})
 
     async def _dotty_abort(self, request: "web.Request") -> "web.Response":
         """POST /xiaozhi/admin/abort  Body: {"device_id": "<optional>"}
@@ -950,6 +958,7 @@ class SimpleHttpServer:
         if status != 200:
             return web.json_response({"error": why}, status=status, headers={"Cache-Control": "no-store"})
         _dotty_seen.note(request.headers["Device-Id"].strip())
+        _dotty_status.offer(request.headers["Device-Id"].strip(), request.headers.getall(_STATUS_HEADER, []))
         path = _os_mod.environ.get("STACKCHAN_FOCUS_TIMER_FILE", "").strip()
         # off the event loop: a slow or odd filesystem must never stall the voice server
         body = await asyncio.to_thread(_dotty_focus_timer_view, path, _time.time()) if path else dict(_FOCUS_IDLE)
@@ -1046,6 +1055,9 @@ class SimpleHttpServer:
                         ),
                         web.get(
                             "/xiaozhi/admin/devices", self._dotty_list_devices
+                        ),
+                        web.get(
+                            "/xiaozhi/admin/robot-status", self._dotty_robot_status
                         ),
                         web.post(
                             "/xiaozhi/admin/abort", self._dotty_abort
