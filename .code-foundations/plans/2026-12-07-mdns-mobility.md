@@ -192,7 +192,7 @@
 **Produces:** verified system plus evidence (image hash, backup path, log lines) for the docs.
 
 **Done when:**
-- [ ] DW-6.1: the robot boots `jenny-wifi-run2` (hash matches `SHA256SUMS`), the server log shows `self.wifi.add_network` in her tools list, and voice + camera still work
+- [x] DW-6.1: the robot boots `jenny-wifi-run2` (hash matches `SHA256SUMS`), the server log shows `self.wifi.add_network` in her tools list, and voice + camera still work
 - [ ] DW-6.2: one form submit of the hotspot shows saved for both the Pi and the robot
 - [ ] DW-6.3: home WiFi off and hotspot on → both connect with no input, a voice turn works, and the dashboard opens from the phone over the tailnet
 - [ ] DW-6.4: a form submit for the current network (any password) is refused for both with `current_network`; a submit for a new SSID with a wrong password is saved on both, and both stay connected to their current network
@@ -347,3 +347,4 @@ Summary: `mdns-cache.patch` makes her timer/apps polls and camera stream resolve
 - Batch review 2 (2026-12-08; P1 fix 00e13eb + P7 docs 6c11b45): P1 PASS, docs accuracy PASS, DW-7.2 FAIL (real SSID + LAN IPs in build notes/tests) → fixed forward (placeholders, RFC 5737 test addresses). Covered by batch review (phases 1, 2, 7). Follow-ups: `wifi-polkit.rules` hard-codes the Pi user; Kid Mode wake block undocumented.
 - Phase 6 run 2026-12-08 01:38-01:39 (owner): hotspot submit 1 → pi=saved robot=not_connected (the camera wake did not open her WebSocket; decision #17 resolved: say "Hey Jenny" first). Submit 2, 3 s after she connected → robot=not_supported: her tools/list arrives in pages and is_advertised judged the partial list. Fix: advertised_tools returns None until mcp_client.ready; deployed to the Pi 2026-12-08.
 - Sibling fix (review-2 finding): receiveAudioHandle._advertised_tools had the same partial-list flaw (dropped calls; toggle sync could give up for the session); same ready guard, test added, full gate green (2877 + 317 passed), deployed 2026-12-08. Phase 5 review-2: PASS.
+- DW-6.1 evidence (2026-12-08): flash verified app sha c0106e9e… = SHA256SUMS (5ec7c200…); server log 01:39:16 tools/list continues at `self.wifi.add_network` (advertised); owner voice turn 01:39:15; camera 01:36:22-01:37:10 220 frames 4.5 fps "stopped from the Pi" (pre-fix runs broke off at 7-14 s). DW-6.5 non-physical half: robot ota_url = stackchan-pi.local (set_ota_url write, byte-verified); Pi live config 0 × 192.168 (batch review 1); branch files free of real IPs/SSIDs (5174b55). Remaining for the owner (deferred to 2026-12-09 at their request): DW-6.2, 6.3, 6.4, 6.6 and the reboot half of 6.5.
