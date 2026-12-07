@@ -1,0 +1,137 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8ae130c..77596a2 100755
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -11,3 +11,12 @@ idf_build_set_property(MINIMAL_BUILD ON)
+ 
+ set(PROJECT_VER "2.5.0")
+ project(xiaozhi)
++
++# mww-tflm.patch: TFLite Micro (third-party) shadows names (-Wshadow): quiet that there only.
++if(TARGET __idf_espressif__esp-tflite-micro)
++    set(_hg_tflm_lib __idf_espressif__esp-tflite-micro)
++    # -Os after its own -O3: the framework code is not the hot path (the conv kernels are esp-nn, -O2), and -O3
++    # costs ~60 KB of the app partition.
++    # (SHELL: so CMake does not drop it as a duplicate of the -Os already earlier on the line)
++    target_compile_options(${_hg_tflm_lib} PRIVATE -Wno-shadow "SHELL:-Os")
++endif()
+diff --git a/dependencies.lock b/dependencies.lock
+index adb88a4..bf24f63 100644
+--- a/dependencies.lock
++++ b/dependencies.lock
+@@ -219,6 +219,16 @@ dependencies:
+       registry_url: https://components.espressif.com
+       type: service
+     version: 1.8.0
++  espressif/esp-nn:
++    component_hash: 8fbf80c68542745b9fe5b83f50f10c724b319fbb1e06becb78be7810ef54952a
++    dependencies:
++    - name: idf
++      require: private
++      version: '>=5.1'
++    source:
++      registry_url: https://components.espressif.com
++      type: service
++    version: 1.6.0
+   espressif/esp-sr:
+     component_hash: 809d0041cdddd98a278f0d5afef7bb60a451290577b98cf718dfffc91bdcbd9b
+     dependencies:
+@@ -241,6 +251,20 @@ dependencies:
+       registry_url: https://components.espressif.com/
+       type: service
+     version: 2.4.7
++  espressif/esp-tflite-micro:
++    component_hash: 6509fe52baded3968ac4d636c9c932fdfda2f86cf3d2f4f7919cf650ad3b8adc
++    dependencies:
++    - name: espressif/esp-nn
++      registry_url: https://components.espressif.com
++      require: private
++      version: '>=1.4.2'
++    - name: idf
++      require: private
++      version: '>=5.1'
++    source:
++      registry_url: https://components.espressif.com/
++      type: service
++    version: 1.4.3
+   espressif/esp32-camera:
+     component_hash: d1770097ec47996a9aba49b8d99672863c9855ea2d47e91fe31e11e58e8c7813
+     dependencies:
+@@ -1131,6 +1155,7 @@ direct_dependencies:
+ - espressif/cjson
+ - espressif/dl_fft
+ - espressif/esp-sr
++- espressif/esp-tflite-micro
+ - espressif/esp32-camera
+ - espressif/esp_audio_codec
+ - espressif/esp_audio_effects
+@@ -1173,6 +1198,6 @@ direct_dependencies:
+ - waveshare/esp_lcd_sh8601
+ - waveshare/esp_lcd_touch_cst9217
+ - wvirgil123/sscma_client
+-manifest_hash: 5eb1361d6be92ac7b8c64816f09a408d262dea90a1a89b672a226e0b5763dd90
++manifest_hash: 660abc142f534016adae46784c8567f2ebae504861097e4bcf791435260da8df
+ target: esp32s3
+ version: 3.0.0
+diff --git a/main/idf_component.yml b/main/idf_component.yml
+index 9e29091..3ffa8f6 100644
+--- a/main/idf_component.yml
++++ b/main/idf_component.yml
+@@ -41,6 +41,8 @@ dependencies:
+   espressif/led_strip: ~3.0.3
+   espressif/esp_codec_dev: ~1.6.2
+   espressif/esp-sr: ==2.4.7
++  # mww-tflm.patch: TensorFlow Lite Micro for the microWakeWord engine (Apache-2.0)
++  espressif/esp-tflite-micro: ==1.4.3
+   espressif/button: ~4.2.1
+   espressif/knob: ^1.1.0
+   esphome/esp-hub75:
+diff --git a/sdkconfig b/sdkconfig
+index 4755dc9..d8ace1a 100644
+--- a/sdkconfig
++++ b/sdkconfig
+@@ -1201,6 +1201,30 @@ CONFIG_EMOTE_DEF_BG_COLOR=0x000000
+ CONFIG_EMOTE_ASSETS_HASH_TABLE_SIZE=32
+ # end of Expression Emote Configuration
+ 
++#
++# ESP-NN
++#
++# default:
++# CONFIG_NN_ANSI_C is not set
++# default:
++CONFIG_NN_OPTIMIZED=y
++# default:
++CONFIG_NN_OPTIMIZATIONS=1
++# default:
++# CONFIG_NN_SKIP_NUDGE is not set
++
++#
++# Dual-core worker
++#
++# default:
++CONFIG_NN_DUAL_CORE_WORKER_STACK_SIZE=4096
++# default:
++CONFIG_NN_DUAL_CORE_WORKER_STACK_INTERNAL_FIRST=y
++# default:
++# CONFIG_NN_DUAL_CORE_WORKER_STACK_PSRAM is not set
++# end of Dual-core worker
++# end of ESP-NN
++
+ #
+ # ESP Speech Recognition
+ #
+@@ -4398,6 +4422,13 @@ CONFIG_DSP_MAX_FFT_SIZE_4096=y
+ CONFIG_DSP_MAX_FFT_SIZE=4096
+ # end of DSP Library
+ 
++#
++# ESP TFLite-Micro
++#
++# default:
++CONFIG_ESP_TFLITE_MICRO_USE_ESP_NN=y
++# end of ESP TFLite-Micro
++
+ #
+ # Camera configuration
+ #

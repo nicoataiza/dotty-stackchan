@@ -1,0 +1,2 @@
+{# HOOK (Phase 7): rendered by /ui/pi/active-tool; empty unless Hermes is running a tool. #}
+{% if tool %}<span class="badge badge-info badge-sm gap-1" data-active-tool="{{ tool }}" title="Hermes is running a tool">&#9881; {{ tool }}</span>{% endif %}

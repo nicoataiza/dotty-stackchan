@@ -1,0 +1,162 @@
+# Pi voice server: Dotty's xiaozhi-esp32-server on arm64, host networking so it reaches the
+# Hermes gateway on 127.0.0.1:8650. Run from this directory: `docker compose up -d --build`.
+# Ports (0.0.0.0, LAN): 8000 WebSocket, 8003 OTA + /xiaozhi/admin/* (X-Admin-Token required).
+# AI-drafted (Claude Sonnet 5.5); human review pending.
+name: stackchan-pi
+services:
+  xiaozhi:
+    build:
+      context: ../..
+      dockerfile: deploy/pi/Dockerfile
+    image: stackchan-xiaozhi-pi:local
+    container_name: xiaozhi-esp32-server
+    restart: unless-stopped
+    network_mode: host
+    security_opt:
+      - no-new-privileges:true
+    # Only API_SERVER_KEY and DEEPSEEK_API_KEY, rendered by render_config.py (mode 600); the rest of
+    # the Hermes profile .env never enters the container.
+    env_file:
+      - ./data/voice.env
+    environment:
+      - TZ=${TZ:-UTC}
+      # Fail closed: compose refuses to start without a token (the check does not catch a
+      # whitespace-only value; the server and render_config.py do).
+      - DOTTY_ADMIN_TOKEN=${DOTTY_ADMIN_TOKEN:?set DOTTY_ADMIN_TOKEN in deploy/pi/.env}
+      # The patched server also fails closed (503) on an empty/whitespace token when this is set.
+      - DOTTY_ADMIN_AUTH_REQUIRED=1
+      - DOTTY_KID_MODE=${DOTTY_KID_MODE:-false}
+      # The dashboard's Kid Mode switch writes this file; HermesVoiceLLM's filter reads it per reply.
+      - DOTTY_KID_MODE_STATE=/data/state/kid-mode
+      # Keep the robot's latest photo in memory on GET /mcp/vision/latest (loopback only) instead of the
+      # stock vision-model upload handler; Hermes describes the photo itself.
+      - DOTTY_VISION_SINK=1
+      # The voice take_photo direct tool polls that sink (loopback, same host); without this it fails at once.
+      - DOTTY_VISION_LATEST_URL=http://127.0.0.1:8003/mcp/vision/latest
+      - PERSONA=default
+      # HermesVoiceLLM: the router (voice_intents.py) and the direct tool library are mounted below.
+      - PYTHONPATH=/opt/stackchan/pi_voice:/opt/stackchan/voice:/opt/stackchan/robot:/opt/stackchan/apps
+      - DOTTY_ADMIN_URL=http://127.0.0.1:8003
+      # Which robot firmware the LED/head commands are for: stock | nous-girl (deploy/pi/set-firmware.sh flips it everywhere).
+      - STACKCHAN_FIRMWARE=${STACKCHAN_FIRMWARE:-stock}
+      # Tool-use indicator (Phase 7): the dashboard's active-tool chip file lives in the shared state dir
+      # (mounted rw below); the LED goes out through the robot library's set_led over the admin route.
+      - STACKCHAN_ACTIVE_TOOL_FILE=/data/state/active-tool.json
+      # GET /xiaozhi/apps/focus-timer (the robot's countdown badge) only READS this file. The robot's POST writes it
+      # (below) and, because this container is root while the directory belongs to the host user, hands what it writes back.
+      - STACKCHAN_FOCUS_TIMER_FILE=/data/state/focus-timer.json
+      # The robot's Settings > Focus timer page POSTs to the same route with a per-device key derived from this secret
+      # (install.sh generates it into .env). The POST writes through FocusTimer and hands the files to the state
+      # directory's owner. Unset (or under 32 characters) turns the write path off; the GET and the badge are unaffected.
+      - DOTTY_APPS_SECRET=${DOTTY_APPS_SECRET:-}
+      # The robot's Settings > Flashcards page: GET lists the Anki decks (names are personal, so the same per-device key is
+      # required), POST picks the study deck. The state is shared with the dashboard card and the Anki MCP server on the
+      # host; the POST hands what it writes to the state directory's owner. Unset turns both routes off.
+      - STACKCHAN_ANKI_STUDY_FILE=/data/state/anki-study.json
+      # The direct `remember` path writes the same files Hermes uses (decided: cap 6000 chars).
+      - STACKCHAN_MEMORY_DIR=/data/hermes-memories
+      - STACKCHAN_MEMORY_CHAR_LIMIT=6000
+    healthcheck:
+      # OTA GET answers 200 once the HTTP server is up.
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8003/xiaozhi/ota/', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+    volumes:
+      - ./data/.config.yaml:/opt/xiaozhi-esp32-server/data/.config.yaml:ro
+      - ${MODELS_DIR:?set MODELS_DIR}/sv:/opt/xiaozhi-esp32-server/models/SenseVoiceSmall-onnx:ro
+      - ${MODELS_DIR}/piper:/opt/xiaozhi-esp32-server/models/piper:ro
+      # providers
+      - ../../custom-providers/hermes_voice:/opt/xiaozhi-esp32-server/core/providers/llm/hermes_voice:ro
+      - ../../custom-providers/openai_compat:/opt/xiaozhi-esp32-server/core/providers/llm/openai_compat:ro
+      - ../../custom-providers/pi_voice:/opt/stackchan/pi_voice:ro
+      - ../../hermes-mcp/voice:/opt/stackchan/voice:ro
+      - ../../hermes-mcp/robot:/opt/stackchan/robot:ro      # set_led for the tool-use indicator
+      - ../../hermes-mcp/apps:/opt/stackchan/apps:ro        # FocusTimer, for the robot's focus-timer POST
+      # Hermes memory (MEMORY.md, PEOPLE.md, locks), read-write. The Pi user owns it; the provider
+      # hands root-created files back to that owner. `install.sh` creates the directory.
+      - ${HERMES_MEMORY_DIR:-${HOME}/.hermes/profiles/stackchan/memories}:/data/hermes-memories
+      - ../../custom-providers/piper_local/piper_local.py:/opt/xiaozhi-esp32-server/core/providers/tts/piper_local.py:ro
+      - ../../custom-providers/piper_local/clause_chunker.py:/opt/xiaozhi-esp32-server/core/providers/tts/piper_clause_chunker.py:ro
+      - ../../custom-providers/asr/sensevoice_onnx.py:/opt/xiaozhi-esp32-server/core/providers/asr/sensevoice_onnx.py:ro
+      - ../../custom-providers/textUtils.py:/opt/xiaozhi-esp32-server/core/utils/textUtils.py:ro
+      # Dotty patches (admin routes, device command seam, connection registry, OTA)
+      - ../../receiveAudioHandle.py:/opt/xiaozhi-esp32-server/core/handle/receiveAudioHandle.py:ro
+      - ../../dances.py:/opt/xiaozhi-esp32-server/core/handle/dances.py:ro
+      - ../../custom-providers/xiaozhi-patches/device_command.py:/opt/xiaozhi-esp32-server/core/utils/device_command.py:ro
+      - ../../custom-providers/xiaozhi-patches/portal_bridge.py:/opt/xiaozhi-esp32-server/core/portal_bridge.py:ro
+      - ../../custom-providers/xiaozhi-patches/websocket_server.py:/opt/xiaozhi-esp32-server/core/websocket_server.py:ro
+      - ../../custom-providers/xiaozhi-patches/http_server.py:/opt/xiaozhi-esp32-server/core/http_server.py:ro
+      - ../../custom-providers/xiaozhi-patches/textMessageHandlerRegistry.py:/opt/xiaozhi-esp32-server/core/handle/textMessageHandlerRegistry.py:ro
+      - ../../custom-providers/xiaozhi-patches/ota_handler.py:/opt/xiaozhi-esp32-server/core/api/ota_handler.py:ro
+      - ../../custom-providers/xiaozhi-patches/vision_sink.py:/opt/xiaozhi-esp32-server/core/api/vision_sink.py:ro
+      - ../../custom-providers/xiaozhi-patches/robot_apps.py:/opt/xiaozhi-esp32-server/core/api/robot_apps.py:ro
+      - ./data/state:/data/state
+      - ../../songs:/opt/xiaozhi-esp32-server/config/assets/songs:ro
+
+  # Dashboard (Dotty's bridge.py, Pi profile) on :8081/ui. Not started by a plain `docker compose up -d`:
+  # it needs DASHBOARD_USER / DASHBOARD_PASS in .env (it refuses to start without them, password >= 12
+  # characters). Start it with `docker compose --profile dashboard up -d --build dashboard`.
+  dashboard:
+    profiles: ["dashboard"]
+    build:
+      context: ../..
+      dockerfile: deploy/pi/Dockerfile.dashboard
+    image: stackchan-dashboard-pi:local
+    container_name: stackchan-dashboard
+    restart: unless-stopped
+    init: true
+    network_mode: host            # reaches xiaozhi :8003 and Hermes :8650 on loopback
+    user: "1000:1000"             # the Pi user: Hermes's memory files are 600 and owned by it
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    # no mem_limit: the Pi OS kernel lacks the memory cgroup (see docs/standalone-pi.md); measured with docker stats
+    env_file:
+      - ./data/dashboard.env      # API_SERVER_KEY and a persisted CSRF secret (rendered by render_config.py)
+    environment:
+      - TZ=${TZ:-UTC}
+      - DOTTY_DASHBOARD_PROFILE=pi
+      # Soft defaults on purpose: compose interpolates every service, so a hard `:?` would break
+      # `docker compose up -d` for xiaozhi. The app refuses to start on an empty or short password.
+      - DOTTY_DASHBOARD_USER=${DASHBOARD_USER:-}
+      - DOTTY_DASHBOARD_PASS=${DASHBOARD_PASS:-}
+      - DOTTY_ADMIN_TOKEN=${DOTTY_ADMIN_TOKEN:-}
+      - DOTTY_ADMIN_URL=http://127.0.0.1:8003
+      - STACKCHAN_FIRMWARE=${STACKCHAN_FIRMWARE:-stock}
+      - XIAOZHI_HOST=127.0.0.1
+      - DOTTY_BEHAVIOUR_URL=
+      - DOTTY_BRIDGE_STARTUP_RESYNC=0
+      - DOTTY_KID_MODE=${DOTTY_KID_MODE:-false}
+      - DOTTY_KID_MODE_STATE=/data/state/kid-mode
+      - DOTTY_SMART_MODE_STATE=/tmp/smart-mode
+      - STACKCHAN_MEMORY_DIR=/data/hermes-memories
+      - STACKCHAN_BACKUP_DIR=/data/memory-backups
+      - STACKCHAN_HERMES_LOG_DIR=/data/hermes-logs
+      - STACKCHAN_ACTIVE_TOOL_FILE=/data/state/active-tool.json   # HermesVoiceLLM writes it while a tool runs; the chip shows it
+      - STACKCHAN_HEALTH_DIR=/data/health
+      - STACKCHAN_AVATAR_DIR=/data/avatar
+      # The focus timer's state: Hermes's apps MCP server reads and writes the same file on the host (deploy/pi/data/state).
+      # This process also runs the expiry watcher that has the robot say the timer is done.
+      - STACKCHAN_FOCUS_TIMER_FILE=/data/state/focus-timer.json
+      # The Flashcards card: which Anki deck Jenny studies, and the deck list the Anki MCP server snapshots (same dir).
+      - STACKCHAN_ANKI_STUDY_FILE=/data/state/anki-study.json
+      - DOTTY_VISION_LATEST_URL=http://127.0.0.1:8003/mcp/vision/latest
+      - CONVO_LOG_DIR=/tmp/convo
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8081/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    volumes:
+      - ./data/state:/data/state
+      - ./data/memory-backups:/data/memory-backups
+      - ./data/health:/data/health:ro
+      - ./data/avatar:/data/avatar:ro
+      - ${HERMES_MEMORY_DIR:-${HOME}/.hermes/profiles/stackchan/memories}:/data/hermes-memories
+      - ${HERMES_LOG_DIR:-${HOME}/.hermes/profiles/stackchan/logs}:/data/hermes-logs:ro

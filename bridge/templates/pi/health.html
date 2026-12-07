@@ -1,0 +1,21 @@
+<div class="card-body p-3" data-health="{{ 'warn' if warn else 'ok' }}">
+  <div class="text-xs text-base-content/60 mb-1 px-1">Pi health</div>
+  <dl class="grid grid-cols-2 gap-x-3 gap-y-1 text-sm">
+    <dt class="text-base-content/60">CPU temp</dt>
+    <dd data-field="temp" class="font-mono {% if h.cpu_temp_c is not none and h.cpu_temp_c >= 75 %}text-warning{% endif %}">{% if h.cpu_temp_c is none %}n/a{% else %}{{ '%.1f'|format(h.cpu_temp_c) }} &deg;C{% endif %}</dd>
+    <dt class="text-base-content/60">Fan</dt>
+    <dd data-field="fan" class="font-mono">{% if h.fan_rpm is none %}n/a{% else %}{{ h.fan_rpm }} RPM{% if h.fan_rpm == 0 %} <span class="text-warning">(stopped)</span>{% endif %}{% endif %}</dd>
+    <dt class="text-base-content/60">Throttling</dt>
+    <dd data-field="throttled" class="font-mono">
+      {% if h.throttled is none %}n/a (host helper not running)
+      {% else %}{{ h.throttled.raw }}
+        {% if h.throttled.now %}<span class="text-warning">now: {{ h.throttled.now|join(', ') }}</span>{% else %}<span class="text-success">none now</span>{% endif %}
+        {% if h.throttled.since_boot %}<div class="text-xs text-base-content/60">since boot: {{ h.throttled.since_boot|join(', ') }}</div>{% endif %}
+      {% endif %}
+    </dd>
+    <dt class="text-base-content/60">RAM</dt>
+    <dd data-field="ram" class="font-mono">{% if h.ram is none %}n/a{% else %}{{ h.ram.used_mb }} / {{ h.ram.total_mb }} MB ({{ h.ram.pct }}%){% endif %}</dd>
+    <dt class="text-base-content/60">Swap</dt>
+    <dd data-field="swap" class="font-mono">{% if h.swap is none %}n/a{% elif h.swap.total_mb == 0 %}none configured{% else %}{{ h.swap.used_mb }} / {{ h.swap.total_mb }} MB{% endif %}</dd>
+  </dl>
+</div>

@@ -1,0 +1,774 @@
+diff --git a/main/boards/m5stack/core-s3/hg_anki_logic.h b/main/boards/m5stack/core-s3/hg_anki_logic.h
+new file mode 100644
+index 0000000..a5d166e
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_anki_logic.h
+@@ -0,0 +1,431 @@
++// Flashcard deck picker (Settings > Flashcards), pure logic (no ESP-IDF, no LVGL): the requests she sends, the deck-list
++// parser, the name shortening for her 2" screen (leaf plus a parent hint, ASCII only), the page text, the reply classes
++// and the one-slot queue between the LVGL tap and the overlay task. Host-tested
++// (deploy/robot/nous-girl-build/host-tests/test_hg_anki.cc). Builds on hg_timer_logic.h and hg_timer_menu_logic.h.
++// AI-drafted (Claude Sonnet 5.5); human review pending.
++//
++// The Pi answers GET /xiaozhi/apps/anki-decks (per-device bearer key: deck names are personal) with
++//   {"sel":"Garden::Herbs","age_s":412,"decks":[{"n":"Garden","d":3},{"n":"Garden::Herbs","d":2}, ...]}
++// and POST /xiaozhi/apps/anki-deck {"deck":"<name>"} (or {"deck":null}) with the same object. Everything in the reply is
++// untrusted: bounded in size, count and name length, parsed without recursion, never trusted to be well formed.
++//
++// A deck name is kept TWICE: `raw`, the JSON string body exactly as the Pi wrote it (escapes and all), which goes back into
++// the POST byte for byte so the Pi sees the same name whatever it contains; and `title`/`hint`, the display text.
++#pragma once
++
++#include <algorithm>
++#include <memory>
++#include <vector>
++
++#include "hg_timer_menu_logic.h"
++
++namespace hg_anki {
++
++constexpr size_t kMaxReply = 24576;        // the Pi's biggest possible list is about 22 KB (120 decks of 160 bytes)
++constexpr size_t kMaxDecks = 120;
++constexpr size_t kMaxRawName = 330;        // 160 bytes of name, every one an escaped quote, plus slack
++constexpr size_t kMaxTitle = 26;           // characters on her screen: one line at the Settings font
++constexpr size_t kMaxHint = 30;
++constexpr int kMaxDue = 1000000;
++constexpr int kMaxRequestBytes = 1024;
++constexpr char kDecksPath[] = "/xiaozhi/apps/anki-decks";
++constexpr char kDeckPath[] = "/xiaozhi/apps/anki-deck";
++
++struct Deck {
++    std::string raw;     // JSON string body as sent by the Pi (what the POST sends back); the display text is made from it on demand
++    int due = 0;
++};
++
++struct DeckList {
++    std::string sel_raw;          // the selected deck's raw name, "" for none
++    int selected = -1;            // index into decks, -1 for none
++    int age_s = -1;               // age of the Pi's snapshot, -1 unknown
++    std::vector<Deck> decks;
++};
++
++// ---- JSON strings -------------------------------------------------------------------------------------------------------
++namespace detail {
++
++inline int Hex(char c) {
++    if (c >= '0' && c <= '9') return c - '0';
++    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++    return -1;
++}
++
++inline bool Hex4(const char* p, const char* end, unsigned* out) {
++    if (end - p < 4) return false;
++    unsigned v = 0;
++    for (int i = 0; i < 4; ++i) {
++        const int h = Hex(p[i]);
++        if (h < 0) return false;
++        v = v * 16 + static_cast<unsigned>(h);
++    }
++    *out = v;
++    return true;
++}
++
++inline void PutUtf8(unsigned cp, std::string* out) {
++    if (cp < 0x80) out->push_back(static_cast<char>(cp));
++    else if (cp < 0x800) { out->push_back(static_cast<char>(0xC0 | (cp >> 6))); out->push_back(static_cast<char>(0x80 | (cp & 0x3F))); }
++    else if (cp < 0x10000) {
++        out->push_back(static_cast<char>(0xE0 | (cp >> 12)));
++        out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
++        out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
++    } else {
++        out->push_back(static_cast<char>(0xF0 | (cp >> 18)));
++        out->push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
++        out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
++        out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
++    }
++}
++
++// Is [p, end) the BODY of a JSON string (no quotes): no raw control bytes, no bare quote, every escape well formed?
++inline bool JsonBodyOk(const char* p, const char* end) {
++    while (p < end) {
++        const unsigned char ch = static_cast<unsigned char>(*p++);
++        if (ch < 0x20 || ch == '"') return false;
++        if (ch != '\\') continue;
++        if (p >= end) return false;
++        const char e = *p++;
++        if (e == 'u') {
++            unsigned v;
++            if (!Hex4(p, end, &v)) return false;
++            p += 4;
++        } else if (std::strchr("\"\\/bfnrt", e) == nullptr || e == '\0') {
++            return false;
++        }
++    }
++    return true;
++}
++
++// A JSON string at the cursor -> its body verbatim (escapes kept), at most max_raw bytes. A longer, malformed or
++// unterminated string is false: a deck name is never silently cut (the cut name would not match on the Pi).
++inline bool ScanString(hg_timer::detail::Cursor* c, std::string* raw, size_t max_raw) {
++    if (!c->Eat('"')) return false;
++    const char* start = c->p;
++    while (c->p < c->end && *c->p != '"') {
++        if (*c->p == '\\') ++c->p;   // the escaped character can never end the string
++        if (c->p < c->end) ++c->p;
++        if (static_cast<size_t>(c->p - start) > max_raw + 1) return false;
++    }
++    if (c->p >= c->end) return false;
++    const size_t n = static_cast<size_t>(c->p - start);
++    if (n > max_raw || !JsonBodyOk(start, c->p)) return false;
++    raw->assign(start, n);
++    ++c->p;   // the closing quote
++    return true;
++}
++
++// A value we do not use: a string, number, true, false or null. Nested values are refused.
++inline bool SkipScalar(hg_timer::detail::Cursor* c) {
++    c->Ws();
++    if (c->p >= c->end) return false;
++    if (*c->p == '"') { std::string ignored; return ScanString(c, &ignored, 1024); }
++    if (*c->p == '{' || *c->p == '[') return false;
++    if (*c->p == 't' || *c->p == 'f' || *c->p == 'n') {
++        for (const char* lit : {"true", "false", "null"}) {
++            const size_t len = std::strlen(lit);
++            if (static_cast<size_t>(c->end - c->p) >= len && std::memcmp(c->p, lit, len) == 0) { c->p += len; return true; }
++        }
++        return false;
++    }
++    double v;
++    return hg_timer::detail::ReadNumber(c, &v);
++}
++
++}  // namespace detail
++
++// The JSON string body a POST may carry: what ScanString would have accepted from the Pi.
++inline bool ValidRawName(const std::string& raw) {
++    return !raw.empty() && raw.size() <= kMaxRawName && detail::JsonBodyOk(raw.data(), raw.data() + raw.size());
++}
++
++// A JSON string body -> UTF-8 (surrogate pairs joined, a lone surrogate becomes U+FFFD). false if it is not a valid body.
++inline bool DecodeName(const std::string& raw, std::string* out) {
++    if (!detail::JsonBodyOk(raw.data(), raw.data() + raw.size())) return false;
++    out->clear();
++    const char* p = raw.data();
++    const char* end = p + raw.size();
++    while (p < end) {
++        if (*p != '\\') { out->push_back(*p++); continue; }
++        const char e = p[1];
++        p += 2;
++        switch (e) {
++            case 'b': case 'f': case 'n': case 'r': case 't': out->push_back(' '); break;
++            case 'u': {
++                unsigned v = 0;
++                detail::Hex4(p, end, &v);
++                p += 4;
++                if (v >= 0xD800 && v < 0xDC00) {
++                    unsigned lo = 0;
++                    if (end - p >= 6 && p[0] == '\\' && p[1] == 'u' && detail::Hex4(p + 2, end, &lo) && lo >= 0xDC00 && lo < 0xE000) {
++                        p += 6;
++                        v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
++                    } else {
++                        v = 0xFFFD;
++                    }
++                } else if (v >= 0xDC00 && v < 0xE000) {
++                    v = 0xFFFD;
++                }
++                detail::PutUtf8(v, out);
++                break;
++            }
++            default: out->push_back(e); break;   // " \ /
++        }
++    }
++    return true;
++}
++
++// ---- names for the screen -------------------------------------------------------------------------------------------------
++// Her font (Montserrat) has printable ASCII and the LV_SYMBOLs: no emoji, CJK or accents. So: accented Latin-1 letters
++// are folded to their plain letter, everything else that is not printable ASCII is dropped (a multi-byte character whole),
++// "\:" (how Anki escapes a colon in a name) shows as ":", control characters become spaces, runs of spaces collapse.
++inline std::string AsciiOnly(const std::string& utf8) {
++    static const char kFold[] = "AAAAAAACEEEEIIIIDNOOOOO OUUUUYPsaaaaaaaceeeeiiiidnooooo ouuuuypy";   // U+00C0 .. U+00FF
++    std::string out;
++    const size_t n = utf8.size();
++    for (size_t i = 0; i < n;) {
++        const unsigned char b = static_cast<unsigned char>(utf8[i]);
++        char put = 0;
++        if (b < 0x80) {
++            if (b == '\\' && i + 1 < n && utf8[i + 1] == ':') { ++i; continue; }
++            put = (b >= 0x20 && b < 0x7F) ? static_cast<char>(b) : ' ';
++            ++i;
++        } else {
++            const size_t len = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
++            if (len == 2 && i + 1 < n && (static_cast<unsigned char>(utf8[i + 1]) & 0xC0) == 0x80) {
++                const unsigned cp = ((b & 0x1Fu) << 6) | (static_cast<unsigned char>(utf8[i + 1]) & 0x3Fu);
++                if (cp >= 0xC0 && cp <= 0xFF) put = kFold[cp - 0xC0];
++            }
++            size_t used = 1;   // the lead byte plus the continuation bytes that really follow (a stray lead byte eats only itself)
++            while (used < len && i + used < n && (static_cast<unsigned char>(utf8[i + used]) & 0xC0) == 0x80) ++used;
++            i += used;
++        }
++        if (put == ' ' && (out.empty() || out.back() == ' ')) continue;
++        if (put != 0) out.push_back(put);
++    }
++    while (!out.empty() && out.back() == ' ') out.pop_back();
++    return out;
++}
++
++inline std::string Clip(const std::string& s, size_t max) {
++    return s.size() <= max ? s : s.substr(0, max - 3) + "...";
++}
++
++struct ShortName { std::string title, hint; };
++
++// "Garden::Herbs::Basil" -> title "Basil", hint "Garden/Herbs". Parts are split on "::" BEFORE the ASCII fold, so an emoji
++// part vanishes without taking its neighbours. A name with no displayable part is "Deck <n>" (n counts from 1).
++inline ShortName MakeShortName(const std::string& utf8, size_t index) {
++    std::vector<std::string> parts;
++    for (size_t at = 0; at <= utf8.size();) {
++        size_t cut = utf8.find("::", at);
++        if (cut == std::string::npos) cut = utf8.size();
++        const std::string part = AsciiOnly(utf8.substr(at, cut - at));
++        if (!part.empty()) parts.push_back(part);
++        at = cut + 2;
++    }
++    ShortName s;
++    if (parts.empty()) { s.title = "Deck " + std::to_string(index + 1); return s; }
++    s.title = Clip(parts.back(), kMaxTitle);
++    if (parts.size() == 2) s.hint = parts[0];
++    else if (parts.size() > 2) s.hint = parts.front() + "/" + parts[parts.size() - 2];
++    s.hint = Clip(s.hint, kMaxHint);
++    return s;
++}
++
++inline std::string DueText(int due) { return due > 999 ? "999+" : std::to_string(due < 0 ? 0 : due); }
++
++// The display text of deck `index`, made from its raw name.
++inline ShortName ShortOf(const Deck& d, size_t index) {
++    std::string utf8;
++    DecodeName(d.raw, &utf8);
++    return MakeShortName(utf8, index);
++}
++
++// ---- the reply -----------------------------------------------------------------------------------------------------------------
++namespace detail {
++
++inline bool ParseDecks(hg_timer::detail::Cursor* c, std::vector<Deck>* out) {
++    if (!c->Eat('[')) return false;
++    if (c->Eat(']')) return true;
++    for (;;) {
++        if (out->size() >= kMaxDecks || !c->Eat('{')) return false;
++        Deck d;
++        bool have_name = false;
++        if (!c->Eat('}')) {
++            for (;;) {
++                std::string key;
++                if (!ScanString(c, &key, 16) || !c->Eat(':')) return false;
++                c->Ws();
++                if (key == "n") {
++                    if (!ScanString(c, &d.raw, kMaxRawName) || d.raw.empty()) return false;
++                    have_name = true;
++                } else if (key == "d") {
++                    double v;
++                    if (!hg_timer::detail::ReadNumber(c, &v)) return false;
++                    d.due = hg_timer::detail::Clamp(v, 0, kMaxDue);
++                } else if (!SkipScalar(c)) {
++                    return false;
++                }
++                if (c->Eat(',')) continue;
++                if (c->Eat('}')) break;
++                return false;
++            }
++        }
++        if (!have_name) return false;
++        out->push_back(std::move(d));
++        if (c->Eat(',')) continue;
++        return c->Eat(']');
++    }
++}
++
++}  // namespace detail
++
++// Parse the reply. False (and *out untouched) for anything over kMaxReply, malformed, nested where nothing nests, with more
++// than kMaxDecks decks, or with no "decks" array. Unknown scalar keys are ignored.
++inline bool ParseDeckList(const char* body, size_t n, DeckList* out) {
++    if (body == nullptr || n == 0 || n > kMaxReply) return false;
++    hg_timer::detail::Cursor c{body, body + n};
++    if (!c.Eat('{')) return false;
++    DeckList list;
++    list.decks.reserve(16);
++    bool have_decks = false;
++    if (!c.Eat('}')) {
++        for (;;) {
++            std::string key;
++            if (!detail::ScanString(&c, &key, 32) || !c.Eat(':')) return false;
++            c.Ws();
++            if (key == "sel") {
++                if (!detail::ScanString(&c, &list.sel_raw, kMaxRawName)) return false;
++            } else if (key == "age_s") {
++                double v;
++                if (!hg_timer::detail::ReadNumber(&c, &v)) return false;
++                list.age_s = hg_timer::detail::Clamp(v, -1, 2000000000);
++            } else if (key == "decks") {
++                if (!detail::ParseDecks(&c, &list.decks)) return false;
++                have_decks = true;
++            } else if (!detail::SkipScalar(&c)) {
++                return false;
++            }
++            if (c.Eat(',')) continue;
++            if (c.Eat('}')) break;
++            return false;
++        }
++    }
++    c.Ws();
++    if (c.p != c.end || !have_decks) return false;
++    for (size_t i = 0; i < list.decks.size() && !list.sel_raw.empty(); ++i) {
++        if (list.decks[i].raw == list.sel_raw) { list.selected = static_cast<int>(i); break; }
++    }
++    *out = std::move(list);
++    return true;
++}
++
++// ---- requests --------------------------------------------------------------------------------------------------------------------
++// HTTP/1.0 + Connection: close on a plain socket, like the timer's. Empty when the key, device id or body is unusable, so a
++// malformed command or a missing key never produces a request at all. The key goes only into the request itself.
++inline std::string BuildRequest(const char* method, const std::string& host, int port, const char* path, const std::string& device_id,
++                                const std::string& token, const std::string& body) {
++    if (device_id.empty() || !hg_timer::ValidToken(token)) return "";
++    std::string r = std::string(method) + " " + path + " HTTP/1.0\r\nHost: " + host;
++    if (port != 80) r += ":" + std::to_string(port);
++    r += "\r\nAccept: application/json\r\nConnection: close\r\nDevice-Id: " + device_id + "\r\nAuthorization: Bearer " + token + "\r\n";
++    if (!body.empty()) r += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
++    r += "\r\n" + body;
++    return r.size() <= static_cast<size_t>(kMaxRequestBytes) ? r : "";
++}
++
++inline std::string BuildListRequest(const std::string& host, int port, const std::string& device_id, const std::string& token) {
++    return BuildRequest("GET", host, port, kDecksPath, device_id, token, "");
++}
++
++enum class Kind { kNone, kLoad, kSelect, kClear };
++struct DeckCommand {
++    Kind kind = Kind::kNone;
++    std::string raw;    // kSelect: the deck's raw name, from the list she was shown
++};
++
++// The POST body: {"deck":"<raw>"} or {"deck":null}. Empty for a command that is not sendable (a load, a select with a name
++// the Pi could not have sent).
++inline std::string BuildSelectBody(const DeckCommand& c) {
++    if (c.kind == Kind::kClear) return "{\"deck\":null}";
++    if (c.kind == Kind::kSelect && ValidRawName(c.raw)) return "{\"deck\":\"" + c.raw + "\"}";
++    return "";
++}
++
++// Any command -> the request to send, "" when it cannot be sent.
++inline std::string BuildCommandRequest(const DeckCommand& c, const std::string& host, int port, const std::string& device_id,
++                                       const std::string& token) {
++    if (c.kind == Kind::kLoad) return BuildListRequest(host, port, device_id, token);
++    const std::string body = BuildSelectBody(c);
++    return body.empty() ? "" : BuildRequest("POST", host, port, kDeckPath, device_id, token, body);
++}
++
++// ---- outcomes ----------------------------------------------------------------------------------------------------------------------
++enum class Result { kOk, kNoServer, kNoKey, kBusy, kUnreachable, kBadReply, kNotAuthorised, kTooFast, kRejected, kStale, kServerError };
++
++inline Result ClassifyStatus(int status) {
++    if (status == 200) return Result::kOk;
++    if (status == 401 || status == 403) return Result::kNotAuthorised;
++    if (status == 429) return Result::kTooFast;
++    if (status == 409) return Result::kStale;    // the list changed under her: she reloads and says so
++    if (status == 400 || status == 413) return Result::kRejected;
++    return status >= 500 && status < 600 ? Result::kServerError : Result::kBadReply;
++}
++
++// One line at the Settings font.
++inline const char* ResultText(Result r) {
++    switch (r) {
++        case Result::kOk: return "Done";
++        case Result::kNoServer: return "No server set";
++        case Result::kNoKey: return "No key yet: restart me";
++        case Result::kBusy: return "Busy: try again";
++        case Result::kUnreachable: return "Pi unreachable";
++        case Result::kBadReply: return "Odd reply from the Pi";
++        case Result::kNotAuthorised: return "Not authorised: restart me";
++        case Result::kTooFast: return "Too fast: wait a minute";
++        case Result::kRejected: return "The Pi refused that";
++        case Result::kStale: return "List changed: pick again";
++        case Result::kServerError: return "The Pi had an error";
++    }
++    return "Error";
++}
++
++// ---- the page's text -----------------------------------------------------------------------------------------------------------------
++// known=false: nothing has arrived yet.
++inline std::string StatusLine(const DeckList& l, bool known) {
++    if (!known) return "Loading decks...";
++    if (l.decks.empty()) return "No decks yet. She fetches them after an Anki sync.";
++    if (l.selected >= 0) return "Study deck: " + ShortOf(l.decks[static_cast<size_t>(l.selected)], static_cast<size_t>(l.selected)).title;
++    return "No study deck: she starts the busiest";
++}
++
++// ---- one pending press ------------------------------------------------------------------------------------------------------------------
++// A newer press replaces an older one (only the last tap matters); it expires after kActionWaitMs if she never goes idle.
++// Single-threaded: the caller serializes calls (the overlay guards it with a mutex).
++class DeckSlot {
++public:
++    void Submit(const DeckCommand& c, int64_t now_ms) {
++        if (c.kind == Kind::kNone || (c.kind == Kind::kSelect && !ValidRawName(c.raw))) return;
++        cmd_ = c;
++        deadline_ms_ = now_ms + hg_timer::kActionWaitMs;
++    }
++    bool Pending() const { return cmd_.kind != Kind::kNone; }
++    // The command to send now, if she is idle; clears it. Expired ones are dropped (Take returns kNone, *expired true).
++    DeckCommand Take(int64_t now_ms, bool idle, bool* expired) {
++        *expired = false;
++        if (!Pending()) return DeckCommand();
++        if (now_ms >= deadline_ms_) { cmd_ = DeckCommand(); *expired = true; return DeckCommand(); }
++        if (!idle) return DeckCommand();
++        DeckCommand c = std::move(cmd_);
++        cmd_ = DeckCommand();
++        return c;
++    }
++private:
++    DeckCommand cmd_;
++    int64_t deadline_ms_ = 0;
++};
++
++}  // namespace hg_anki
+diff --git a/main/boards/m5stack/core-s3/hg_settings.cc b/main/boards/m5stack/core-s3/hg_settings.cc
+index 3c8a4cf..b8ffac7 100644
+--- a/main/boards/m5stack/core-s3/hg_settings.cc
++++ b/main/boards/m5stack/core-s3/hg_settings.cc
+@@ -203,7 +203,7 @@ const Tile kTiles[] = {
+     {"dance", LV_SYMBOL_SHUFFLE " Dance"}, {"music", LV_SYMBOL_PLAY " Music"},
+     {"server", LV_SYMBOL_UPLOAD " Server"}, {"voice", LV_SYMBOL_BELL " Voice & AI"},
+     {"camera", LV_SYMBOL_IMAGE " Camera & SD"}, {"lang", LV_SYMBOL_LIST " Language"},
+-    {"timer", LV_SYMBOL_LOOP " Focus timer"},
++    {"timer", LV_SYMBOL_LOOP " Focus timer"}, {"flash", LV_SYMBOL_DIRECTORY " Flashcards"},
+     {"about", LV_SYMBOL_HOME " About"}, {"power", LV_SYMBOL_POWER " Restart"},
+ };
+ 
+@@ -626,6 +626,117 @@ void PageTimer() {
+     On(g_body, LV_EVENT_DELETE, [tp](lv_event_t*) { lv_timer_delete(tp->timer); delete tp; });
+ }
+ 
++// Flashcards: pick the Anki deck Jenny studies when you say "let's review my flashcards" (the phone and voice change the same
++// pick). The list is fetched only while this page is open: opening it, the Refresh button and a pick only hand a command to the
++// overlay task (hg_timer::RequestDecks); this callback never touches the network. The rows follow the overlay's list through an
++// LVGL timer that lives and dies with the page, and one callback on the row container (events bubble up from the rows) turns a tap
++// into a pick, so a long list costs objects, not closures. Names are shortened to the leaf plus a parent hint, ASCII only
++// (her font has no emoji or accents), and the page scrolls: g_body is the scrolling content.
++struct DeckPage {
++    lv_obj_t* status;
++    lv_obj_t* result;
++    lv_obj_t* rows;
++    lv_timer_t* timer;
++    std::shared_ptr<const hg_anki::DeckList> list;
++    uint32_t shown;
++};
++constexpr size_t kMaxDeckRows = 100;   // objects drawn; the Pi's list can hold 120
++
++void BuildDeckRows(DeckPage* p, const hg_timer::DeckView& v) {
++    const int32_t keep_y = lv_obj_get_scroll_y(g_body);
++    lv_obj_clean(p->rows);
++    p->list = v.list;
++    if (!v.list) return;
++    const auto& decks = v.list->decks;
++    for (size_t i = 0; i < decks.size() && i < kMaxDeckRows; ++i) {
++        const hg_anki::ShortName name = hg_anki::ShortOf(decks[i], i);
++        const bool picked = v.list->selected == static_cast<int>(i);
++        lv_obj_t* b = lv_button_create(p->rows);
++        lv_obj_set_size(b, lv_pct(100), name.hint.empty() ? 44 : 56);
++        lv_obj_set_style_bg_color(b, picked ? lv_color_hex(0x2EC27E) : kCard, 0);
++        lv_obj_set_style_radius(b, 12, 0);
++        lv_obj_set_style_shadow_width(b, 0, 0);
++        lv_obj_set_style_pad_hor(b, 10, 0);
++        lv_obj_set_style_pad_ver(b, 4, 0);
++        lv_obj_add_flag(b, LV_OBJ_FLAG_EVENT_BUBBLE);
++        lv_obj_set_user_data(b, reinterpret_cast<void*>(i));
++        lv_obj_t* t = lv_label_create(b);
++        lv_obj_set_style_text_font(t, Mid(), 0);
++        lv_obj_set_style_text_color(t, kText, 0);
++        lv_label_set_text(t, ((picked ? std::string(LV_SYMBOL_OK " ") : std::string()) + name.title).c_str());
++        lv_obj_align(t, name.hint.empty() ? LV_ALIGN_LEFT_MID : LV_ALIGN_TOP_LEFT, 0, 0);
++        if (!name.hint.empty()) {
++            lv_obj_t* h = lv_label_create(b);
++            lv_obj_set_style_text_font(h, &lv_font_montserrat_14, 0);
++            lv_obj_set_style_text_color(h, picked ? kText : kMuted, 0);
++            lv_label_set_text(h, name.hint.c_str());
++            lv_obj_align(h, LV_ALIGN_BOTTOM_LEFT, 0, 0);
++        }
++        lv_obj_t* d = lv_label_create(b);
++        lv_obj_set_style_text_font(d, Mid(), 0);
++        lv_obj_set_style_text_color(d, decks[i].due == 0 ? kMuted : kText, 0);
++        lv_label_set_text(d, hg_anki::DueText(decks[i].due).c_str());
++        lv_obj_align(d, LV_ALIGN_RIGHT_MID, 0, 0);
++    }
++    if (decks.size() > kMaxDeckRows) {
++        Label("+" + std::to_string(decks.size() - kMaxDeckRows) + " more: pick them on the dashboard", true, p->rows);
++    }
++    lv_obj_update_layout(g_body);
++    lv_obj_scroll_to_y(g_body, keep_y, LV_ANIM_OFF);   // a pick redraws the list: stay where she was
++}
++
++void PageAnki() {
++    hg_timer::SetDeckPageOpen(true);
++    auto* dp = new DeckPage{Label(hg_anki::StatusLine(hg_anki::DeckList(), false)), Label("", true), nullptr, nullptr, nullptr, 0};
++    lv_obj_t* r = Row();
++    Button(r, LV_SYMBOL_REFRESH " Refresh", 0x3E7BFA, []() {
++        hg_anki::DeckCommand c;
++        c.kind = hg_anki::Kind::kLoad;
++        hg_timer::RequestDecks(c);
++    }, 140, 44);
++    Button(r, "Clear pick", 0x8E9AAF, []() {
++        hg_anki::DeckCommand c;
++        c.kind = hg_anki::Kind::kClear;
++        hg_timer::RequestDecks(c);
++    }, 140, 44);
++    dp->rows = lv_obj_create(g_body);
++    lv_obj_set_size(dp->rows, lv_pct(100), LV_SIZE_CONTENT);
++    lv_obj_set_style_bg_opa(dp->rows, LV_OPA_TRANSP, 0);
++    lv_obj_set_style_border_width(dp->rows, 0, 0);
++    lv_obj_set_style_pad_all(dp->rows, 0, 0);
++    lv_obj_set_style_pad_gap(dp->rows, 6, 0);
++    lv_obj_set_flex_flow(dp->rows, LV_FLEX_FLOW_COLUMN);
++    lv_obj_remove_flag(dp->rows, LV_OBJ_FLAG_SCROLLABLE);
++    On(dp->rows, LV_EVENT_CLICKED, [dp](lv_event_t* e) {
++        lv_obj_t* row = lv_event_get_target_obj(e);
++        while (row != nullptr && lv_obj_get_parent(row) != dp->rows) row = lv_obj_get_parent(row);   // a label inside the row
++        if (row == nullptr || !dp->list) return;
++        const size_t i = reinterpret_cast<size_t>(lv_obj_get_user_data(row));
++        if (i >= dp->list->decks.size()) return;
++        hg_anki::DeckCommand c;
++        c.kind = hg_anki::Kind::kSelect;
++        c.raw = dp->list->decks[i].raw;
++        hg_timer::RequestDecks(c);
++    });
++    Label("Tap a deck to make it the one Jenny reviews when you say \"let's review my flashcards\". The number is how many cards "
++          "are due. Needs the Pi to have given her a key (it does at boot).", true);
++    hg_anki::DeckCommand load;
++    load.kind = hg_anki::Kind::kLoad;
++    hg_timer::RequestDecks(load);
++    dp->timer = lv_timer_create([](lv_timer_t* t) {
++        auto* p = static_cast<DeckPage*>(lv_timer_get_user_data(t));
++        const hg_timer::DeckView v = hg_timer::DeckSnapshot();
++        FollowText(p->status, hg_anki::StatusLine(v.list ? *v.list : hg_anki::DeckList(), v.list != nullptr));
++        FollowText(p->result, v.result);
++        if (v.version != p->shown) { p->shown = v.version; BuildDeckRows(p, v); }
++    }, 500, dp);
++    On(g_body, LV_EVENT_DELETE, [dp](lv_event_t*) {
++        lv_timer_delete(dp->timer);
++        hg_timer::SetDeckPageOpen(false);   // the list is held only while the page is open
++        delete dp;
++    });
++}
++
+ void PageAbout() {
+     const esp_app_desc_t* d = esp_app_get_description();
+     char b[160];
+@@ -670,7 +781,8 @@ const PageDef kPages[] = {
+     {"sound", "Sound", PageSound}, {"screen", "Screen", PageScreen}, {"head", "Head", PageHead},
+     {"lights", "Lights", PageLights}, {"wake", "Wake words", PageWake},
+     {"dance", "Dance", PageDance}, {"music", "Music", PageMusic},
+-    {"camera", "Camera & SD", PageCamera}, {"timer", "Focus timer", PageTimer}, {"about", "About", PageAbout},
++    {"camera", "Camera & SD", PageCamera}, {"timer", "Focus timer", PageTimer},
++    {"flash", "Flashcards", PageAnki}, {"about", "About", PageAbout},
+     {"power", "Restart", PagePower},
+ };
+ 
+@@ -834,7 +946,7 @@ void RegisterTools() {
+     auto& mcp = McpServer::GetInstance();
+     mcp.AddTool("self.settings.open",
+         "Open (or close) the settings screen on her display. page: home | wifi | wake | sound | "
+-        "screen | head | lights | dance | music | server | voice | camera | lang | timer | about | power "
++        "screen | head | lights | dance | music | server | voice | camera | lang | timer | flash | about | power "
+         "| close.",
+         PropertyList({Property("page", kPropertyTypeString, std::string("home"))}),
+         [](const PropertyList& p) -> ReturnValue {
+diff --git a/main/boards/m5stack/core-s3/hg_timer_overlay.cc b/main/boards/m5stack/core-s3/hg_timer_overlay.cc
+index 385f92c..cc36c7e 100644
+--- a/main/boards/m5stack/core-s3/hg_timer_overlay.cc
++++ b/main/boards/m5stack/core-s3/hg_timer_overlay.cc
+@@ -11,6 +11,7 @@
+ #include "hg_timer_overlay.h"
+ #include "hg_timer_logic.h"
+ #include "hg_timer_menu_logic.h"
++#include "hg_anki_logic.h"
+ #include "hg_settings.h"
+ 
+ #include <esp_log.h>
+@@ -20,6 +21,7 @@
+ #include <lvgl.h>
+ 
+ #include <atomic>
++#include <memory>
+ #include <mutex>
+ #include <string>
+ #include <utility>
+@@ -55,6 +57,12 @@ ActionSlot g_slot;
+ std::string g_status = "Checking...";
+ std::string g_result;
+ void SetResult(const std::string& text) { std::lock_guard<std::mutex> l(g_mu); g_result = text; }
++// Settings > Flashcards: the deck list lives only while that page is open (g_deck_open); the page reads it through DeckSnapshot().
++hg_anki::DeckSlot g_deck_slot;
++std::shared_ptr<const hg_anki::DeckList> g_decks;
++uint32_t g_decks_version = 0;
++std::string g_deck_result;
++std::atomic<bool> g_deck_open{false};
+ 
+ // LVGL objects: created and deleted only under the display lock, by the task.
+ lv_obj_t* g_badge = nullptr;
+@@ -156,8 +164,9 @@ bool ReadBaseUrl(std::string* url) {
+ // One short exchange on a plain lwIP socket, in this task: no helper task, no callbacks, nothing that outlives the call.
+ // (The first build used the ml307 HttpClient, whose receive task can still be running a callback into the client when
+ // the caller destroys it: a use-after-free that crash-looped the robot. See docs/nous-girl-firmware.md section 10.)
+-// Sends `request`, reads until the Pi closes. true and *raw filled only when the whole reply arrived.
+-bool Exchange(const std::string& host, int port, const std::string& request, std::string* raw) {
++// Sends `request`, reads until the Pi closes. true and *raw filled only when the whole reply arrived; a reply longer than
++// max_reply (about) stops the read and is not used. The deck list needs the larger bound; the timer's replies are tiny.
++bool Exchange(const std::string& host, int port, const std::string& request, std::string* raw, size_t max_reply = kMaxBody + 1024) {
+     struct addrinfo hints = {};
+     hints.ai_family = AF_INET;
+     hints.ai_socktype = SOCK_STREAM;
+@@ -185,7 +194,7 @@ bool Exchange(const std::string& host, int port, const std::string& request, std
+         if (send(fd, request.data(), request.size(), 0) != static_cast<int>(request.size())) break;
+         char buf[512];
+         const int64_t deadline = NowMs() + 2 * kIoTimeoutMs;
+-        while (raw->size() <= kMaxBody + 1024 && NowMs() < deadline) {
++        while (raw->size() <= max_reply && NowMs() < deadline) {
+             const int n = recv(fd, buf, sizeof(buf), 0);
+             if (n < 0) break;           // timeout or error: a partial reply is never used
+             if (n == 0) { ok = true; break; }   // the Pi closed: that is the end of the reply
+@@ -235,6 +244,31 @@ Outcome Send(const std::string& url, const Command& cmd, Snapshot* snap) {
+     return ParseSnapshot(body, body_len, snap) ? Outcome::kOk : Outcome::kBadReply;
+ }
+ 
++// One exchange for Settings > Flashcards: the list (GET) or a pick (POST); both answer with the list. The reply buffer is one
++// 25 KB block reserved up front (a block over 1 KB lands in PSRAM here), never grown, and the parse is bounded and
++// non-recursive (hg_anki_logic.h), so a hostile or broken reply cannot allocate without limit.
++hg_anki::Result DeckSend(const std::string& url, const hg_anki::DeckCommand& cmd, std::shared_ptr<const hg_anki::DeckList>* out) {
++    std::string host, path, raw, key;
++    int port = 0;
++    if (!SplitHttpUrl(url, &host, &port, &path)) return hg_anki::Result::kNoServer;
++    if (!ReadKey(&key)) return hg_anki::Result::kNoKey;
++    const std::string req = hg_anki::BuildCommandRequest(cmd, host, port, SystemInfo::GetMacAddress(), key);
++    key.assign(key.size(), '\0');   // not kept around
++    if (req.empty()) return hg_anki::Result::kRejected;
++    raw.reserve(hg_anki::kMaxReply + 1024);
++    if (!Exchange(host, port, req, &raw, hg_anki::kMaxReply + 1024)) return hg_anki::Result::kUnreachable;
++    int status = 0;
++    const char* body = nullptr;
++    size_t body_len = 0;
++    if (!SplitHttpResponse(raw.data(), raw.size(), &status, &body, &body_len) || body_len > hg_anki::kMaxReply) return hg_anki::Result::kBadReply;
++    const hg_anki::Result r = hg_anki::ClassifyStatus(status);
++    if (r != hg_anki::Result::kOk) return r;
++    auto list = std::make_shared<hg_anki::DeckList>();
++    if (!hg_anki::ParseDeckList(body, body_len, list.get())) return hg_anki::Result::kBadReply;
++    *out = std::move(list);
++    return hg_anki::Result::kOk;
++}
++
+ void Chime() {
+     // PlaySound belongs to the main task; and never over a conversation (idle only).
+     Application::GetInstance().Schedule([]() {
+@@ -297,6 +331,32 @@ void Task(void*) {
+             }
+         }
+ 
++        // Settings > Flashcards: same rules as the press above (only here, only while she is idle; a tap made mid-conversation
++        // waits a few seconds). The list is kept only while the page is open.
++        {
++            bool expired = false;
++            hg_anki::DeckCommand dc;
++            {
++                std::lock_guard<std::mutex> l(g_mu);
++                dc = g_deck_slot.Take(NowMs(), Application::GetInstance().GetDeviceState() == kDeviceStateIdle, &expired);
++                if (expired) g_deck_result = hg_anki::ResultText(hg_anki::Result::kBusy);
++            }
++            if (dc.kind != hg_anki::Kind::kNone) {
++                std::shared_ptr<const hg_anki::DeckList> list;
++                hg_anki::Result r = url.empty() ? hg_anki::Result::kNoServer : DeckSend(url, dc, &list);
++                if (r == hg_anki::Result::kStale && !url.empty()) {   // the list changed under her: reload it, and say so
++                    hg_anki::DeckCommand again;
++                    again.kind = hg_anki::Kind::kLoad;
++                    if (DeckSend(url, again, &list) != hg_anki::Result::kOk) list.reset();
++                }
++                ESP_LOGI(TAG, "flashcards %s: %s (stack high water %u bytes free)", dc.kind == hg_anki::Kind::kLoad ? "load" : "pick",
++                         hg_anki::ResultText(r), (unsigned)uxTaskGetStackHighWaterMark(nullptr));
++                std::lock_guard<std::mutex> l(g_mu);
++                if (list && g_deck_open.load()) { g_decks = std::move(list); ++g_decks_version; }
++                g_deck_result = r == hg_anki::Result::kOk ? (dc.kind == hg_anki::Kind::kLoad ? "" : "Done") : hg_anki::ResultText(r);
++            }
++        }
++
+         if (url.empty()) {
+             tracker.Clear();
+             have_snap = false;
+@@ -368,6 +428,32 @@ void Request(const Command& cmd) {
+     xTaskNotifyGive(g_task);
+ }
+ 
++void RequestDecks(const hg_anki::DeckCommand& cmd) {
++    if (!g_ready.load() || g_task == nullptr) { std::lock_guard<std::mutex> l(g_mu); g_deck_result = "Starting up: try again soon"; return; }
++    {
++        std::lock_guard<std::mutex> l(g_mu);
++        g_deck_slot.Submit(cmd, NowMs());
++        g_deck_result = cmd.kind == hg_anki::Kind::kLoad ? "" : "Sending...";
++    }
++    xTaskNotifyGive(g_task);
++}
++
++DeckView DeckSnapshot() {
++    std::lock_guard<std::mutex> l(g_mu);
++    DeckView v;
++    v.list = g_decks;
++    v.version = g_decks_version;
++    v.result = g_deck_result;
++    return v;
++}
++
++void SetDeckPageOpen(bool open) {
++    std::lock_guard<std::mutex> l(g_mu);
++    g_deck_open.store(open);
++    if (!open) { g_decks.reset(); g_deck_result.clear(); }
++    ++g_decks_version;
++}
++
+ std::string StatusText() { std::lock_guard<std::mutex> l(g_mu); return g_status; }
+ std::string ResultText() { std::lock_guard<std::mutex> l(g_mu); return g_result; }
+ void ClearResult() { SetResult(""); }
+diff --git a/main/boards/m5stack/core-s3/hg_timer_overlay.h b/main/boards/m5stack/core-s3/hg_timer_overlay.h
+index 366f118..09b5134 100644
+--- a/main/boards/m5stack/core-s3/hg_timer_overlay.h
++++ b/main/boards/m5stack/core-s3/hg_timer_overlay.h
+@@ -5,8 +5,10 @@
+ #pragma once
+ 
+ #include <functional>
++#include <memory>
+ #include <string>
+ 
++#include "hg_anki_logic.h"
+ #include "hg_timer_menu_logic.h"
+ 
+ class Display;
+@@ -33,6 +35,19 @@ std::string StatusText();
+ std::string ResultText();
+ void ClearResult();
+ 
++// Settings > Flashcards (hg_settings.cc). Same rules as Request(): RequestDecks() only stores the command and wakes the overlay
++// task (safe from the LVGL callback), the task sends it while she is idle, with her per-device key. DeckSnapshot() is the
++// list as last heard (null until it arrives), a version that changes whenever it does, and the last press's outcome.
++// SetDeckPageOpen(false) drops the list: it is held only while the page is open.
++struct DeckView {
++    std::shared_ptr<const hg_anki::DeckList> list;
++    uint32_t version = 0;
++    std::string result;
++};
++void RequestDecks(const hg_anki::DeckCommand& cmd);
++DeckView DeckSnapshot();
++void SetDeckPageOpen(bool open);
++
+ // A tap: hide the alert now (and stop its chimes / LED). Safe from any task; no-op when none is shown.
+ void DismissAlert();
+ 

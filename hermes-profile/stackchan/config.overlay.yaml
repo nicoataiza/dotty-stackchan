@@ -1,0 +1,30 @@
+# StackChan Hermes profile: settings merged into ~/.hermes/profiles/stackchan/config.yaml
+# by hermes-profile/install.sh. Only keys listed here are managed; anything else
+# Hermes writes to the file is left alone.
+model:
+  default: deepseek-flash
+  provider: deepseek
+  base_url: https://api.deepseek.com/v1
+agent:
+  reasoning_overrides:
+    deepseek-flash: medium
+# Allow-list: the ONLY built-in toolsets the voice agent sees. Every extra
+# toolset adds schema tokens to every turn (Phase 1 measured the baseline at
+# 11,107 prompt tokens with the defaults). MCP servers from hermes-profile/mcp/
+# are added on top of this list by install.sh.
+platform_toolsets:
+  api_server:
+    - memory
+# Web search (Phase 7). The `web` toolset itself is added to the allow-list by install.sh ONLY while a
+# search-provider key is in the profile .env (apply_overlay.OPTIONAL_TOOLSETS). These settings are inert
+# without it (or the STACKCHAN_WEB_KEYLESS=1 opt-in, which install.sh turns into keyless_fallback: true). Voice answers must stay short: pages are cut to 4000 characters (Hermes default 15000),
+# and the keyless free-tier ring and the one-shot rescue are off so nothing is sent to a provider the
+# owner did not pick.
+web:
+  extract_char_limit: 4000
+  keyless_fallback: false
+  keyless_rescue: false
+# Owner decision #10: MEMORY.md cap 2200 -> 6000. Hermes reads this key under
+# the `memory:` section (hermes_cli/config_defaults.py), not at top level.
+memory:
+  memory_char_limit: 6000

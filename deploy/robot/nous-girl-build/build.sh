@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# AI-drafted (Claude Sonnet 5.5); human review pending.
+# Prepare a copy of the nous-girl-stackchan v3.6.7-dj7 firmware tree and build it. Never flashes anything.
+#
+# usage: IDF_PATH=<esp-idf v6.1 checkout> build.sh <nous-girl-stackchan checkout> <work dir> [--prepare-only] [--no-patch] [--no-timer-patch] [--no-menu-patch] [--no-anki-patch] [--no-sync-patch] [--no-perf-patch] [--no-mww-patch] [--no-stream-patch] [--diag]
+#
+#   <work dir>/fw   is created as a COPY of <checkout>/firmware-src/v3.6.7-dj7 (the checkout is only read).
+#   The personal-use tribute art is overlaid if, and only if, the checkout has faces/tribute/nous-girl/.
+#   jenny-wake-word.patch, then focus-timer-overlay.patch, then focus-timer-menu.patch, then anki-deck-menu.patch (all next to this script) are applied
+#   unless --no-patch is given; --no-timer-patch applies only the wake-word patch (the build before the focus timer);
+#   --no-menu-patch stops after the overlay (the focus timer without the Settings > Focus timer page, i.e. jenny-timer-run2).
+#   --no-anki-patch leaves out Settings > Flashcards (the build before it, i.e. jenny-timer-run3).
+#   anki-sync.patch (the Sync button on that page) comes right after it; --no-sync-patch leaves it out (the build before it, i.e. jenny-perf-run1).
+#   perf-tune.patch (LVGL refresh period 16 ms, LVGL built -O2) is applied last by default; --no-perf-patch leaves it out (i.e. jenny-anki-run1).
+#   mww-tflm.patch + mww-engine.patch (microWakeWord, the light "Hey Jenny" detector, off until Settings > Wake words turns it on)
+#   come after perf-tune.patch, then mww_model_header.py installs the model named by $MWW_MANIFEST (default
+#   ../mww-training/models/hey_jenny.json); pmic-i2c.patch (the power-key poll no longer reboots her on one I2C timeout) comes with
+#   them. --no-mww-patch leaves all four out (i.e. jenny-camfix-run1). They need perf-tune.patch.
+#   camera-stream.patch (self.camera.stream: the live camera to the Pi dashboard, only with the light wake word) comes
+#   last, after pmic-i2c.patch; --no-stream-patch leaves it out (i.e. jenny-mww-run2). It needs the mww patches.
+#   --diag additionally applies diag-measure.patch (the measurement build: HgDiag log lines every 10 s; needs the overlay patch).
+#   --prepare-only stops before the build, so you can diff the tree.
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+: "${IDF_PATH:?set IDF_PATH to your ESP-IDF v6.1 checkout (the one install.sh esp32s3 was run in)}"
+[[ $# -ge 2 ]] || { sed -n '2,21p' "${BASH_SOURCE[0]}" >&2; exit 2; }
+checkout="$(cd "$1" && pwd)"; work="$(realpath -m "$2")"; shift 2   # absolute: the lock check below runs from inside $fw
+prepare_only=0; patch_it=1; timer_patch=1; menu_patch=1; anki_patch=1; sync_patch=1; perf_patch=1; mww_patch=1; stream_patch=1; diag_patch=0
+for a in "$@"; do
+  case "$a" in
+    --prepare-only) prepare_only=1 ;;
+    --no-patch) patch_it=0 ;;
+    --no-timer-patch) timer_patch=0 ;;
+    --no-menu-patch) menu_patch=0 ;;
+    --no-anki-patch) anki_patch=0 ;;
+    --no-sync-patch) sync_patch=0 ;;
+    --no-perf-patch) perf_patch=0 ;;
+    --no-mww-patch) mww_patch=0 ;;
+    --no-stream-patch) stream_patch=0 ;;
+    --diag) diag_patch=1 ;;
+    *) echo "unknown option $a" >&2; exit 2 ;;
+  esac
+done
+
+src="$checkout/firmware-src/v3.6.7-dj7"
+[[ -d "$src" ]] || { echo "$src not found: is $checkout a nous-girl-stackchan checkout?" >&2; exit 1; }
+fw="$work/fw"
+[[ ! -e "$fw" ]] || { echo "$fw already exists; remove it or pick a new work dir (the build must start from a clean copy)" >&2; exit 1; }
+mkdir -p "$work"
+cp -a "$src" "$fw"
+
+art="$checkout/faces/tribute/nous-girl"
+if [[ -d "$art" ]]; then
+  cp "$art"/gifs/* "$fw/fairy-assets/"
+  cp "$art/hg_mouth_frames.h" "$fw/main/boards/m5stack/core-s3/"
+  echo "overlaid the tribute art from the checkout (personal use only; do not publish the result)"
+fi
+
+if [[ $patch_it -eq 1 ]]; then
+  (cd "$fw" && patch -p1 < "$here/jenny-wake-word.patch")
+  if [[ $timer_patch -eq 1 ]]; then
+    (cd "$fw" && patch -p1 < "$here/focus-timer-overlay.patch")
+    if [[ $menu_patch -eq 1 ]]; then
+      (cd "$fw" && patch -p1 < "$here/focus-timer-menu.patch")
+      if [[ $anki_patch -eq 1 ]]; then
+        (cd "$fw" && patch -p1 < "$here/anki-deck-menu.patch")
+        if [[ $sync_patch -eq 1 ]]; then
+          (cd "$fw" && patch -p1 < "$here/anki-sync.patch")
+        fi
+      fi
+    fi
+  fi
+fi
+if [[ $patch_it -eq 1 ]]; then
+  [[ $perf_patch -eq 0 ]] || (cd "$fw" && patch -p1 < "$here/perf-tune.patch")
+  if [[ $mww_patch -eq 1 ]]; then
+    [[ $timer_patch -eq 1 && $menu_patch -eq 1 && $anki_patch -eq 1 && $sync_patch -eq 1 && $perf_patch -eq 1 ]] || { echo "the mww patches need the full chain up to perf-tune.patch (or pass --no-mww-patch)" >&2; exit 2; }
+    manifest="${MWW_MANIFEST:-$here/../mww-training/models/hey_jenny.json}"
+    [[ -f "$manifest" ]] || { echo "no wake-word model manifest at $manifest (train one: deploy/robot/mww-training, or pass --no-mww-patch)" >&2; exit 2; }
+    (cd "$fw" && patch -p1 < "$here/mww-tflm.patch")
+    (cd "$fw" && patch -p1 < "$here/mww-engine.patch")
+    # pmic-i2c.patch: the power-key poll (every 100 ms, shared I2C bus) skips a failed transfer instead of aborting.
+    (cd "$fw" && patch -p1 < "$here/pmic-i2c.patch")
+    python3 "$here/mww_model_header.py" "$manifest" "$fw"
+    [[ $stream_patch -eq 0 ]] || (cd "$fw" && patch -p1 < "$here/camera-stream.patch")
+  fi
+  if [[ $diag_patch -eq 1 ]]; then
+    [[ $timer_patch -eq 1 ]] || { echo "--diag needs the focus-timer overlay patch (it hooks next to it)" >&2; exit 2; }
+    (cd "$fw" && patch -p1 < "$here/diag-measure.patch")
+  fi
+fi
+[[ $prepare_only -eq 0 ]] || { echo "prepared $fw"; exit 0; }
+
+# keep the checked-in lock files honest: they must not change during the build
+( cd "$fw" && sha256sum sdkconfig dependencies.lock ) > "$work/inputs-before.sha256"
+
+# shellcheck disable=SC1091
+. "$IDF_PATH/export.sh" >/dev/null
+cd "$fw"
+idf.py --version
+idf.py -B build -DIDF_TARGET=esp32s3 '-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.cores3-k151' -DBOARD_NAME=m5stack-core-s3 build
+
+( sha256sum sdkconfig dependencies.lock | diff - "$work/inputs-before.sha256" ) \
+  || echo "WARNING: sdkconfig or dependencies.lock changed during the build" >&2

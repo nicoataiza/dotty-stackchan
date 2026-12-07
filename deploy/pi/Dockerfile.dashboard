@@ -1,0 +1,19 @@
+# Pi dashboard: Dotty's FastAPI + HTMX dashboard (bridge.py) in its Pi profile. Build context is the
+# repo root. Runs as uid 1000 (the Pi user) so it can edit Hermes's memory files. No curl, no tini:
+# the healthcheck uses python, compose sets `init: true`. AI-drafted (Claude Sonnet 5.5); human review pending.
+FROM python:3.12-slim-bookworm
+WORKDIR /app
+COPY bridge/requirements.txt ./bridge/requirements.txt
+RUN pip install --no-cache-dir -r bridge/requirements.txt
+COPY bridge.py ./bridge.py
+COPY bridge ./bridge
+COPY custom-providers/textUtils.py ./custom-providers/textUtils.py
+COPY hermes-mcp/robot ./hermes-mcp/robot
+COPY hermes-mcp/voice ./hermes-mcp/voice
+COPY hermes-mcp/apps ./hermes-mcp/apps
+COPY docs/stock-firmware-tools.json ./docs/stock-firmware-tools.json
+RUN printf 'pi' > /app/.bridge-version && useradd --uid 1000 --no-create-home --shell /usr/sbin/nologin dashboard
+USER 1000:1000
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PORT=8081 DOTTY_DASHBOARD_PROFILE=pi
+EXPOSE 8081
+CMD ["python", "bridge.py"]

@@ -1,0 +1,28 @@
+# stackchan-voice: the seven voice tools (hermes-mcp/voice). Merged into mcp_servers.voice
+# by hermes-profile/install.sh. ${VAR} values come from the profile's .env (mode 600).
+# Memory dir defaults to the profile's memories/ (no env needed).
+# Repo location on the Pi: ~/stackchan-repo (rsynced by the deploy).
+command: uv
+args:
+  - run
+  - --no-project
+  - --quiet
+  - --with
+  - mcp>=1.2,<2
+  - --with
+  - requests
+  - python
+  - ${userHome}/stackchan-repo/hermes-mcp/voice/stackchan_voice/server.py
+env:
+  DOTTY_ADMIN_URL: ${DOTTY_ADMIN_URL}
+  DOTTY_ADMIN_TOKEN: ${DOTTY_ADMIN_TOKEN}
+  DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
+  DOTTY_VISION_LATEST_URL: ${DOTTY_VISION_LATEST_URL}
+  # Must match memory.memory_char_limit in stackchan/config.overlay.yaml (owner decision #10).
+  STACKCHAN_MEMORY_CHAR_LIMIT: "6000"
+connect_timeout: 60
+timeout: 40
+# Only the seven voice tools: no generated resource/prompt utility tools (saves prompt tokens).
+tools:
+  resources: false
+  prompts: false

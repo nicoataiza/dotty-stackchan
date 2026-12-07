@@ -79,3 +79,23 @@ class PreimportTts(unittest.TestCase):
             raise ImportError(name)
         ws._dotty_preimport_tts({"selected_module": {"TTS": "x"}, "TTS": {"x": {}}},
                                 import_module=boom, exists=lambda path: True)
+
+
+class PreloadHook(unittest.TestCase):
+    CONFIG = {"selected_module": {"TTS": "LocalPiper"},
+              "TTS": {"LocalPiper": {"type": "piper_local", "model_path": "m"}}}
+
+    def test_provider_preload_runs_with_its_own_config_section(self):
+        calls = []
+        module = _ns(preload=calls.append)
+        ws._dotty_preimport_tts(self.CONFIG, import_module=lambda name: module, exists=lambda p: True)
+        self.assertEqual(calls, [{"type": "piper_local", "model_path": "m"}])
+
+    def test_provider_without_preload_is_fine(self):
+        ws._dotty_preimport_tts(self.CONFIG, import_module=lambda name: _ns(), exists=lambda p: True)
+
+    def test_a_failing_preload_never_raises(self):
+        def boom(cfg):
+            raise RuntimeError("model unreadable")
+        ws._dotty_preimport_tts(self.CONFIG, import_module=lambda name: _ns(preload=boom),
+                                exists=lambda p: True)

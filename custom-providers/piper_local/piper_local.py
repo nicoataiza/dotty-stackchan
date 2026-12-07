@@ -1,5 +1,6 @@
 import os
 import queue
+import threading
 import traceback
 from math import gcd
 
@@ -10,11 +11,36 @@ from scipy import signal
 from config.logger import setup_logging
 from core.providers.tts.base import TTSProviderBase
 from core.providers.tts.dto.dto import ContentType, InterfaceType, SentenceType
+from core.providers.tts.piper_clause_chunker import next_segment_end
 from core.utils import opus_encoder_utils, textUtils
 from core.utils.tts import MarkdownCleaner
 
 TAG = __name__
 logger = setup_logging()
+
+# One PiperVoice per model for the whole process. PiperVoice.load takes ~1.2 s and holds the GIL
+# for all of it, so loading it per connection froze the event loop (and the server hello) for
+# ~1.2 s every time the robot connected. The ONNX session is safe to share across connections.
+_VOICES: dict = {}
+_VOICES_LOCK = threading.Lock()
+
+
+def load_voice(model_path, config_path):
+    """The shared PiperVoice for this model, loaded on first use."""
+    with _VOICES_LOCK:
+        key = (str(model_path), str(config_path))
+        if key not in _VOICES:
+            _VOICES[key] = PiperVoice.load(model_path, config_path)
+        return _VOICES[key]
+
+
+def preload(config):
+    """Load the configured voice at server start so no connection ever pays for it.
+
+    A missing model or config is left for TTSProvider to report on the connection that needs it."""
+    model_path, config_path = config.get("model_path"), config.get("config_path")
+    if model_path and config_path and os.path.exists(model_path) and os.path.exists(config_path):
+        load_voice(model_path, config_path)
 
 
 class TTSProvider(TTSProviderBase):
@@ -52,7 +78,7 @@ class TTSProvider(TTSProviderBase):
                 f"piper_local: config_path missing or not found: {config_path!r}"
             )
 
-        self.voice_obj = PiperVoice.load(model_path, config_path)
+        self.voice_obj = load_voice(model_path, config_path)
 
         self.opus_encoder = opus_encoder_utils.OpusEncoderUtils(
             sample_rate=24000, channels=1, frame_size_ms=60
@@ -87,6 +113,7 @@ class TTSProvider(TTSProviderBase):
                     self.tts_stop_request = False
                     self.processed_chars = 0
                     self.tts_text_buff = []
+                    self.is_first_sentence = True  # base class resets this; this override did not
                     self.before_stop_play_files.clear()
                 elif ContentType.TEXT == message.content_type:
                     self.tts_text_buff.append(message.content_detail)
@@ -110,6 +137,21 @@ class TTSProvider(TTSProviderBase):
                 logger.bind(tag=TAG).error(
                     f"Piper TTS text thread error: {e}\n{traceback.format_exc()}"
                 )
+
+    def _get_segment_text(self):
+        """Next chunk to synthesise: the first clause of a reply, then sentence by sentence.
+
+        Replaces the base class chooser (see clause_chunker.py for the rules)."""
+        current_text = "".join(self.tts_text_buff)[self.processed_chars :]
+        end = next_segment_end(current_text, self.is_first_sentence)
+        if end:
+            self.processed_chars += end
+            self.is_first_sentence = False
+            return textUtils.get_string_no_punctuation_or_emoji(current_text[:end])
+        if self.tts_stop_request and current_text:
+            self.is_first_sentence = True
+            return current_text
+        return None
 
     def _process_remaining_text_stream(self, is_last=False):
         full_text = "".join(self.tts_text_buff)

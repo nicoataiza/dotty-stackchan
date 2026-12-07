@@ -1,0 +1,772 @@
+[
+  {
+    "name": "self.audio_speaker.set_volume",
+    "description": "Set the volume of the audio speaker. If the current volume is unknown, you must call `self.get_device_status` tool first and then call this tool.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "volume": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "volume"
+      ]
+    }
+  },
+  {
+    "name": "self.camera.follow_faces",
+    "description": "Turn face following on or off. When on, she uses her camera to find a face and turns her head to keep looking at that person, by herself, until it is turned off. Same as Settings > Head > Follow faces, and it stays saved after a restart.\nenabled=true when the user says: follow me, track me, watch me, keep looking at me, look at me while I move.\nenabled=false when the user says: stop following, stop following me, stop tracking, stop looking at me, stop watching me.\nWhile following is on her head moves by itself: do NOT send self.servo.set_angles or other head moves unless the user asks for a specific head move. To look somewhere else, turn following off first.\nReturns JSON: follow_faces (the new state, true/false), camera_enabled, tracker_running and a short note to tell the user.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    }
+  },
+  {
+    "name": "self.camera.stream",
+    "description": "Live camera view for the owner's dashboard. on=true starts it: she sends camera frames to the server for `seconds` (10-600, default 300) and her lights turn red while it runs; end_chat=true also ends the conversation after the current reply. on=false stops it. Refused when the camera is off in Settings, when the light wake word (microWakeWord) is not the active wake engine, or when internal memory is low.\nReturns JSON: ok, streaming, and error when refused.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "end_chat": {
+          "type": "boolean",
+          "default": false
+        },
+        "on": {
+          "type": "boolean"
+        },
+        "seconds": {
+          "type": "integer",
+          "default": 300,
+          "minimum": 10,
+          "maximum": 600
+        }
+      },
+      "required": [
+        "on"
+      ]
+    }
+  },
+  {
+    "name": "self.camera.take_photo",
+    "description": "Always remember you have a camera. If the user asks you to see something, use this tool to take a photo and then explain it.\nArgs:\n  `question`: The question that you want to ask about the photo.\nReturn:\n  A JSON object that provides the photo information.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "question": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "question"
+      ]
+    }
+  },
+  {
+    "name": "self.dance.groove",
+    "description": "Dance to the music that is playing (follows the beat with head and lights) and stop by itself when the song ends. on=false stops. The server calls this when it plays a song.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "on": {
+          "type": "boolean",
+          "default": true
+        },
+        "max_seconds": {
+          "type": "integer",
+          "default": 600,
+          "minimum": 10,
+          "maximum": 1800
+        }
+      }
+    }
+  },
+  {
+    "name": "self.dance.list",
+    "description": "List saved dances on the SD card.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "self.dance.play",
+    "description": "Play a saved head dance from /sd/agent/dances. speed 50-200 (percent), loops 1-10. To dance to music, call this right after starting the song.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "default": "dance1"
+        },
+        "speed": {
+          "type": "integer",
+          "default": 100,
+          "minimum": 50,
+          "maximum": 200
+        },
+        "loops": {
+          "type": "integer",
+          "default": 1,
+          "minimum": 1,
+          "maximum": 10
+        }
+      }
+    }
+  },
+  {
+    "name": "self.dance.preset",
+    "description": "Do a built-in dance with head moves, lights and face. Use for 'dance', 'do a dance', 'show me a dance'. name: wiggle | nod | disco | robot | sway (pick one if the user didn't say). loops 1-10. To learn a new dance from the remote joystick use self.dance.record_start; to replay one the user taught her use self.dance.play.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "default": "disco"
+        },
+        "loops": {
+          "type": "integer",
+          "default": 2,
+          "minimum": 1,
+          "maximum": 10
+        }
+      }
+    }
+  },
+  {
+    "name": "self.dance.record_start",
+    "description": "Start recording a head dance. Move her head with the K151 remote joystick; head angles are sampled every sample_ms until self.dance.record_stop (max max_seconds).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "default": "dance1"
+        },
+        "sample_ms": {
+          "type": "integer",
+          "default": 100,
+          "minimum": 50,
+          "maximum": 500
+        },
+        "max_seconds": {
+          "type": "integer",
+          "default": 60,
+          "minimum": 5,
+          "maximum": 120
+        }
+      }
+    }
+  },
+  {
+    "name": "self.dance.record_stop",
+    "description": "Stop recording and save the dance to /sd/agent/dances/<name>.csv.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "self.dance.stop",
+    "description": "Stop a dance that is playing or being recorded.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "self.dj.mode",
+    "description": "DJ mode: while a Mac (server) song plays she shows the DJ screen (her face over a 13-band equalizer that moves to the music) and grooves to the beat. action: on | off | status | track | rave_on | rave_off. on/off are saved (same as Settings > Music > DJ mode). track: the title of the server song now playing (the server sends it). rave_on / rave_off: rave mode, the whole DJ screen background changes color with the music (smooth, at most 3 pulses a second); for 'rave mode', 'party lights on the screen'. Rave is not saved and is off after a restart; rave_on also turns DJ mode on.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "default": "status"
+        },
+        "track": {
+          "type": "string",
+          "default": ""
+        }
+      }
+    }
+  },
+  {
+    "name": "self.dj.vu",
+    "description": "DJ screen equalizer (13 columns along the bottom, driven by the live audio; runs on its own, colors turn slowly and flash on the beat, her LEDs follow). A color picks where the palette starts; it keeps turning. mode: purple | blue | gold | warm | rainbow | classic (color), on | off, or pulse (a bright pulse for seconds, 1-30).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "default": "on"
+        },
+        "seconds": {
+          "type": "integer",
+          "default": 2,
+          "minimum": 0,
+          "maximum": 30
+        }
+      }
+    }
+  },
+  {
+    "name": "self.face.show",
+    "description": "Show one of the robot's face animations on screen. emotion: neutral, happy, sad, thinking, sleeping, pet, shake, speaking, listening, look_left, look_right, email, scowl (a fierce angry look). Use email while sending an email and happy when it was sent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "emotion": {
+          "type": "string",
+          "default": "neutral"
+        }
+      }
+    }
+  },
+  {
+    "name": "self.face.style",
+    "description": "Change only how her face looks on the screen. style: girl (the headphone-girl drawings, default) or classic (the simple StackChan line face). Same server, same voice, no restart. Leave style empty to just ask which one is on.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "style": {
+          "type": "string",
+          "default": ""
+        }
+      }
+    }
+  },
+  {
+    "name": "self.face_cache.list",
+    "description": "List face_ids that have stored embeddings.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "self.face_cache.load",
+    "description": "Load a stored face embedding by face_id from /sd/agent/faces.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "face_id": {
+          "type": "string",
+          "default": ""
+        }
+      }
+    }
+  },
+  {
+    "name": "self.face_cache.save",
+    "description": "Store a face embedding (numbers only, no photo) for face_id in /sd/agent/faces. embedding_json: {\"model\":\"...\",\"dim\":512,\"vectors\":[[...]]}. Up to 16 KB.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "face_id": {
+          "type": "string",
+          "default": ""
+        },
+        "embedding_json": {
+          "type": "string",
+          "default": "{}"
+        }
+      }
+    }
+  },
+  {
+    "name": "self.get_device_status",
+    "description": "Provides the real-time information of the device, including the current status of the audio speaker, screen, battery, network, etc.\nUse this tool for: \n1. Answering questions about current condition (e.g. what is the current volume of the audio speaker?)\n2. As the first step to control the device (e.g. turn up / down the volume of the audio speaker, etc.)",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "self.led.auto",
+    "description": "让 RGB 灯恢复成【跟随对话状态】的自动模式（待机暗紫呼吸、聆听亮青、说话紫粉）。用户说「让灯恢复正常」时用这个。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "self.led.get_default",
+    "description": "读取某个对话状态下已保存的默认灯色。state 取 idle/connecting/listening/speaking/notifying/error/upgrading。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "state"
+      ]
+    }
+  },
+  {
+    "name": "self.led.get_mode",
+    "description": "读取某个对话状态下已保存的灯光亮法（static=常亮 / breath=呼吸）。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "state"
+      ]
+    }
+  },
+  {
+    "name": "self.led.get_state",
+    "description": "读取 RGB 灯当前状态。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "self.led.light",
+    "description": "Control the robot's 12 RGB lights from a voice request. action: on | off | color | mood | cycle | normal. color: a name (red, orange, yellow, green, lime, teal, cyan, blue, navy, purple, violet, magenta, pink, white, warm white, gold, brown, gray) or hex like #FF8800. mood: happy | calm | party | spooky | sleepy | focus. cycle: rainbow | breathe (uses color). speed: slow | fast. brightness: 0-100. Any custom light stays on (ignores the automatic state colors) until the user says stop, lights back to normal, or go back to normal -> action=normal.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "default": "color"
+        },
+        "color": {
+          "type": "string",
+          "default": ""
+        },
+        "mood": {
+          "type": "string",
+          "default": ""
+        },
+        "cycle": {
+          "type": "string",
+          "default": "rainbow"
+        },
+        "speed": {
+          "type": "string",
+          "default": "slow"
+        },
+        "brightness": {
+          "type": "integer",
+          "default": 80,
+          "minimum": 0,
+          "maximum": 100
+        }
+      }
+    }
+  },
+  {
+    "name": "self.led.off",
+    "description": "关掉机器人身上的所有 RGB 灯（变黑）。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "self.led.set_color",
+    "description": "设置机器人身上 12 颗 RGB 灯的颜色。r/g/b 是 0~255 的分量；bright 是亮度百分比 0~100，默认 100。例如蓝色是 r=0,g=80,b=255。设置后会保持该颜色，不再随对话状态变化。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "r": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 255
+        },
+        "g": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 255
+        },
+        "b": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 255
+        },
+        "bright": {
+          "type": "integer",
+          "default": 100,
+          "minimum": 0,
+          "maximum": 100
+        }
+      }
+    }
+  },
+  {
+    "name": "self.led.set_default",
+    "description": "设置某个对话状态下的默认灯色，并永久保存到设备（重启后仍生效）。state 取 idle(待机)/connecting(连接中)/listening(聆听)/speaking(说话)/notifying(通知)/error(错误)/upgrading(升级)；r/g/b 为 0~255 颜色分量。用户说「把待机灯改成蓝色」时用这个。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "type": "string"
+        },
+        "r": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 255
+        },
+        "g": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 255
+        },
+        "b": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 255
+        }
+      },
+      "required": [
+        "state"
+      ]
+    }
+  },
+  {
+    "name": "self.led.set_mode",
+    "description": "设置某个对话状态下灯光的亮法：常亮(static) 或 呼吸(breath)，并永久保存到设备。state 取 idle(待机)/connecting(连接中)/listening(聆听)/speaking(说话)/notifying(通知)/error(错误)/upgrading(升级)。用户说「把待机灯改成呼吸」时用这个。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "mode"
+      ]
+    }
+  },
+  {
+    "name": "self.motion.get_auto",
+    "description": "查询「待机时自动转头」当前是开还是关。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "self.motion.set_auto",
+    "description": "开启或关闭「待机时自己随机轻微转头」这个动作，并永久保存。enabled 传 true=开启 / false=关闭。用户说「别乱动」「待机别转头」时传 false。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    }
+  },
+  {
+    "name": "self.music.sd",
+    "description": "Music stored on her own microSD card (folder /music, MP3). action: play | stop | list | now. track: part of a file name, or empty for a random song. She dances along if 'Dance to music' is on. Songs on the Mac server use the server's play_music instead.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "default": "play"
+        },
+        "track": {
+          "type": "string",
+          "default": ""
+        }
+      }
+    }
+  },
+  {
+    "name": "self.profile.list",
+    "description": "List saved person profiles on the SD card.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "self.profile.load",
+    "description": "Load a saved person profile by id from /sd/agent/profiles.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "default": ""
+        }
+      }
+    }
+  },
+  {
+    "name": "self.profile.save",
+    "description": "Save a person's profile to /sd/agent/profiles/<id>.json during setup. profile_json must be a JSON object with schema hg.profile.v1: id, name, face_id, personality {style, voice, notes}, created, updated. Up to 4 KB.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "default": ""
+        },
+        "profile_json": {
+          "type": "string",
+          "default": "{}"
+        }
+      }
+    }
+  },
+  {
+    "name": "self.screen.set_brightness",
+    "description": "Set the brightness of the screen.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "brightness": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "brightness"
+      ]
+    }
+  },
+  {
+    "name": "self.screen.set_theme",
+    "description": "Set the theme of the screen. The theme can be `light` or `dark`.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "theme": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "theme"
+      ]
+    }
+  },
+  {
+    "name": "self.sd.list",
+    "description": "List files in a folder under /sd/agent (path is relative, empty = top). Folders: photos, notes, profiles, faces, dances, wakewords, music.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "default": ""
+        }
+      }
+    }
+  },
+  {
+    "name": "self.sd.read_text",
+    "description": "Read a small text note (.txt .json .md .csv, up to 8 KB) under /sd/agent, for example notes/shopping.txt.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "default": ""
+        }
+      }
+    }
+  },
+  {
+    "name": "self.sd.save_photo",
+    "description": "Take a photo with the camera and save it as a JPEG in /sd/agent/photos. name is optional (letters, digits, _ -). Returns the saved path.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "default": ""
+        }
+      }
+    }
+  },
+  {
+    "name": "self.sd.status",
+    "description": "Check whether a microSD card is inserted and readable. Files live under /sd/agent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "self.sd.write_text",
+    "description": "Save a small text note (.txt .json .md .csv, up to 8 KB) under /sd/agent, for example notes/today.txt. append=true adds to the end.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "default": ""
+        },
+        "content": {
+          "type": "string",
+          "default": ""
+        },
+        "append": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    }
+  },
+  {
+    "name": "self.sensor.get_status",
+    "description": "查看 StackChan 传感器状态：触摸（SI12T）与摇晃（BMI270）是否可用，以及最后一次触摸的区域。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "self.server.set_ota_url",
+    "description": "设置机器人要连接的【自建服务器】地址。当用户说「我的服务器是 …」「把服务器改成 …」「连我自己的服务器」「换一个服务器地址」时调用。url 必须是完整的 OTA 地址，形如 http://<你的电脑IP>:<端口>/xiaozhi/ota/ 。设置后设备会重启，约 10 秒后连上新服务器。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "default": ""
+        },
+        "reboot": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    }
+  },
+  {
+    "name": "self.servo.center",
+    "description": "让机器人的脖子回到正前方（回中）。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "self.servo.get_angles",
+    "description": "读取机器人脖子当前的两个舵机角度。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "self.servo.get_default",
+    "description": "读取机器人已保存的开机默认姿势。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "self.servo.look_around",
+    "description": "让机器人左右张望一下（先左后右再回中）。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "self.servo.set_angles",
+    "description": "设置机器人脖子的两个舵机角度（转头/抬头）。yaw 是水平转头角度，单位度，范围 -128~128，0 为正前方；pitch 是俯仰角度，单位度，范围 3~87：3 = level (looking straight ahead, also the lowest, she cannot look below level), higher = look up (about 20 = up a bit, 40 = up a lot)；speed 是转动速度 0~1000，默认 600。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "yaw": {
+          "type": "integer",
+          "minimum": -128,
+          "maximum": 128
+        },
+        "pitch": {
+          "type": "integer",
+          "minimum": 3,
+          "maximum": 87
+        },
+        "speed": {
+          "type": "integer",
+          "default": 600,
+          "minimum": 0,
+          "maximum": 1000
+        }
+      },
+      "required": [
+        "yaw",
+        "pitch"
+      ]
+    }
+  },
+  {
+    "name": "self.servo.set_default",
+    "description": "设置机器人开机时的默认姿势（回中位），永久保存到设备。yaw 是水平角度 -128~128（0=正前）；pitch 是俯仰 3~87（3 = level, straight ahead, default; higher = look up）。用户说「以后开机就抬头」「默认朝左」时用这个。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "yaw": {
+          "type": "integer",
+          "default": 0,
+          "minimum": -128,
+          "maximum": 128
+        },
+        "pitch": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 3,
+          "maximum": 87
+        }
+      }
+    }
+  },
+  {
+    "name": "self.settings.open",
+    "description": "Open (or close) the settings screen on her display. page: home | wifi | wake | sound | screen | head | lights | dance | music | server | voice | camera | lang | about | power | close.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "page": {
+          "type": "string",
+          "default": "home"
+        }
+      }
+    }
+  },
+  {
+    "name": "self.skin.get",
+    "description": "查询机器人当前用的是哪套皮肤。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  }
+]

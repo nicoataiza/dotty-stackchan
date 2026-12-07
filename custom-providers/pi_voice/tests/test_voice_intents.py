@@ -120,6 +120,45 @@ LEFT_TO_THE_MODEL = [
 ]
 
 
+# Live camera stream (plan 2026-12-07; AI-drafted, Claude Opus 5.5). Kept apart from ROUTED: these go to the
+# robot library, not to a voice tool, and the Hermes provider's tests treat ROUTED as voice tools.
+CAMERA_ROUTED = [
+    ("Turn on the camera", "camera_on"),
+    ("Dotty, switch on your camera stream.", "camera_on"),
+    ("Can you please turn the camera on?", "camera_on"),
+    ("Start the live view", "camera_on"),
+    ("start streaming the camera", "camera_on"),
+    ("Stream your camera", "camera_on"),
+    ("Stop the camera", "camera_off"),
+    ("stop the camera.", "camera_off"),
+    ("Turn off the camera feed", "camera_off"),
+    ("Please switch the camera off!", "camera_off"),
+    ("End the live stream", "camera_off"),
+    ("Camera off", "camera_off"),
+]
+CAMERA_LEFT_TO_THE_MODEL = [
+    "Don't turn on the camera",
+    "Stop the camera from moving",
+    "Why did you turn on the camera?",
+    "Is the camera on?",
+    "Turn on the lights",
+    "I want to start a stream on YouTube tomorrow",
+    "My camera is broken",
+]
+
+
+class CameraPhrases(unittest.TestCase):
+    def test_camera_on_and_off(self):
+        for text, tool in CAMERA_ROUTED:
+            with self.subTest(text=text):
+                self.assertEqual(match_voice_intent(text), VoiceIntent(tool))
+
+    def test_near_misses_fall_through(self):
+        for text in CAMERA_LEFT_TO_THE_MODEL:
+            with self.subTest(text=text):
+                self.assertIsNone(match_voice_intent(text))
+
+
 class RoutedPhrases(unittest.TestCase):
     def test_explicit_requests_name_their_tool(self):
         for text, expected in ROUTED:

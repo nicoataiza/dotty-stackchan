@@ -1,0 +1,22 @@
+# stackchan-apps: the focus timer's voice tools (hermes-mcp/apps): focus_timer_start, focus_timer_stop,
+# focus_timer_status, focus_timer_extend. Merged into mcp_servers.apps by hermes-profile/install.sh.
+# No network and no secret: the server reads and writes one state file that the dashboard container
+# shares through deploy/pi/data/state, under a file lock (see hermes-mcp/apps/README.md).
+# Repo location on the Pi: ~/stackchan-repo (rsynced by the deploy).
+command: uv
+args:
+  - run
+  - --no-project
+  - --quiet
+  - --with
+  - mcp>=1.2,<2
+  - python
+  - ${userHome}/stackchan-repo/hermes-mcp/apps/stackchan_apps/server.py
+env:
+  STACKCHAN_FOCUS_TIMER_FILE: ${userHome}/stackchan-repo/deploy/pi/data/state/focus-timer.json
+connect_timeout: 60
+timeout: 20
+# Only the timer tools: no generated resource/prompt utility tools (saves prompt tokens).
+tools:
+  resources: false
+  prompts: false

@@ -1,4 +1,5 @@
 import json
+import math
 import time
 import base64
 import hashlib
@@ -10,11 +11,13 @@ from typing import Dict, List, Tuple
 from urllib.parse import urlparse
 from aiohttp import web
 
+from config.logger import setup_logging
 from core.auth import AuthManager
 from core.utils.util import get_local_ip
 from core.api.base_handler import BaseHandler
 
 TAG = __name__
+logger = setup_logging()
 
 
 def _download_host(config: dict, fallback: str) -> str:
@@ -25,6 +28,26 @@ def _download_host(config: dict, fallback: str) -> str:
         if hostname:
             return hostname
     return fallback
+
+
+def _timezone_offset_minutes(server_config: dict) -> int:
+    """OTA `server_time.timezone_offset` is an integer number of MINUTES. The config value is hours
+    (upstream default 8). A string such as "+10" (a templating artefact) used to be multiplied as a
+    string and produced "+10+10+10..."; parse it (fractions such as 5.5 or "+10.5" are valid), and fall
+    back to the default with a warning on non-numeric input. The value "auto" means the offset of the
+    process's local timezone (TZ env), evaluated per request so DST is followed."""
+    raw = server_config.get("timezone_offset", 8)
+    if isinstance(raw, str) and raw.strip().lower() == "auto":
+        # Follow the process's own TZ at request time, so a DST change needs no re-render.
+        return int(round(time.localtime().tm_gmtoff / 60))
+    try:
+        hours = float(str(raw).strip())
+        if not math.isfinite(hours):
+            raise ValueError(raw)
+    except (TypeError, ValueError):
+        logger.bind(tag=TAG).warning(f"invalid server.timezone_offset {raw!r}; using 8 hours")
+        hours = 8
+    return int(round(hours * 60))
 
 
 def _safe_basename(filename: str) -> str:
@@ -243,7 +266,7 @@ class OTAHandler(BaseHandler):
             return_json = {
                 "server_time": {
                     "timestamp": int(round(time.time() * 1000)),
-                    "timezone_offset": server_config.get("timezone_offset", 8) * 60,
+                    "timezone_offset": _timezone_offset_minutes(server_config),
                 },
                 "firmware": {
                     "version": device_version,
@@ -316,6 +339,18 @@ class OTAHandler(BaseHandler):
                 self.logger.bind(tag=TAG).info(
                     f"未配置MQTT网关，为设备 {device_id} 下发WebSocket配置"
                 )
+
+            # DOTTY-PATCH: hand this device its focus-timer write key (robot_apps.py). Additive: an older robot ignores
+            # the "apps" object, and a failure here must never cost the robot its OTA reply (boot depends on it).
+            try:
+                from core.api.robot_apps import apps_section
+
+                apps = apps_section(os.environ, request.headers, request.remote, server_config.get("auth"))
+                if isinstance(apps, dict):
+                    return_json["apps"] = apps
+                    self.logger.bind(tag=TAG).info(f"为设备 {device_id} 下发应用写入密钥 (apps key issued)")
+            except Exception as e:
+                self.logger.bind(tag=TAG).error(f"apps key not issued: {type(e).__name__}")
 
             # Now check firmware files for updates
             try:

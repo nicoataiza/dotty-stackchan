@@ -1,0 +1,87 @@
+{# The Flashcards panel (bridge/pi_apps.py): which Anki deck Jenny studies when none is named, and the decks to pick from.
+   Swapped whole (outerHTML) when the stored revision changes. The search box carries hx-preserve so a swap never
+   clears what is being typed; the script in dashboard_pi.html re-applies the filter after a swap and keeps the
+   "updated N min ago" text moving. Deck names are the owner's own words: autoescape only, no raw-markup filter. #}
+{% macro ago(s) -%}
+{%- if s < 60 %}just now{% elif s < 3600 %}{{ s // 60 }} min ago{% elif s < 86400 %}{{ s // 3600 }} h ago{% else %}{{ s // 86400 }} days ago{% endif -%}
+{%- endmacro %}
+{% macro pick(n) -%}
+<button type="button" class="fc-pick" hx-post="/ui/pi/apps/flashcards/select" hx-vals='{{ {"deck": n.name}|tojson }}'
+        hx-target="#flashcards" hx-swap="outerHTML" hx-sync="#flashcards:replace" hx-disabled-elt="this"
+        aria-pressed="{{ 'true' if n.selected else 'false' }}">
+  <span class="fc-name">{{ n.label }}</span>
+  {%- if n.selected %}<svg class="ico fc-tick" aria-hidden="true"><use href="#i-check"/></svg><span class="sr-only">Selected</span>{% endif %}
+  <span class="fc-due{% if not n.due %} fc-due-0{% endif %}">{{ n.due }}<span class="sr-only"> due</span></span>
+</button>
+{%- endmacro %}
+{% macro branch(nodes) -%}
+<ul class="fc-kids">
+  {%- for n in nodes %}
+  <li class="fc-node" data-key="{{ n.key }}">
+    {%- if n.children %}
+    <details class="fc-group"{% if n.open %} open{% endif %}>
+      <summary class="fc-row{% if n.selected %} fc-on{% endif %}"><span class="fc-chev" aria-hidden="true"><svg class="ico"><use href="#i-chevron"/></svg></span>
+        {%- if n.name is not none %}{{ pick(n) }}{% else %}<span class="fc-name fc-plain">{{ n.label }}</span>{% endif %}</summary>
+      {{ branch(n.children) }}
+    </details>
+    {%- else %}
+    <div class="fc-row{% if n.selected %} fc-on{% endif %}"><span class="fc-chev" aria-hidden="true"></span>{{ pick(n) }}</div>
+    {%- endif %}
+  </li>
+  {%- endfor %}
+</ul>
+{%- endmacro %}
+<div id="flashcards" class="fc" data-rev="{{ v.rev }}"
+     hx-get="/ui/pi/apps/flashcards?rev={{ v.rev }}&at={{ v.decks_updated_at|int }}" hx-trigger="every {{ 1 if v.sync_state == 'pending' else 5 }}s [!document.hidden], dotty-refresh from:window"
+     hx-swap="outerHTML" hx-sync="this:drop">
+
+  <div class="ft-head">
+    <h3 class="ft-title">Flashcards</h3>
+    <span class="badge ft-badge {% if v.selected_deck %}badge-primary{% else %}badge-ghost{% endif %}" data-field="state">{% if v.selected_deck %}Study deck set{% else %}No study deck{% endif %}</span>
+  </div>
+
+  {% if v.selected_deck %}
+  <div class="fc-current" data-field="selected">
+    <p class="fc-leaf">{{ leaf }}</p>
+    {% if parents %}<p class="fc-parents">{{ parents }}</p>{% endif %}
+    <p class="ft-meta fc-meta">
+      {%- if v.selected_exists %}{{ v.selected_due }} due
+        {%- if v.selected_by == 'voice' %} &middot; picked by voice{% elif v.selected_by == 'phone' %} &middot; picked from the phone{% elif v.selected_by == 'robot' %} &middot; picked on the robot{% endif %}
+      {%- else %}Not in your Anki any more. Jenny will use the deck with the most cards due until you pick another.{% endif -%}
+    </p>
+    <form hx-post="/ui/pi/apps/flashcards/clear" hx-target="#flashcards" hx-swap="outerHTML" hx-sync="#flashcards:replace" hx-disabled-elt="find button">
+      <button type="submit" class="btn btn-outline ft-btn w-full">Clear</button>
+    </form>
+  </div>
+  {% else %}
+  <p class="ft-meta fc-meta" data-field="selected">No study deck picked. Jenny starts the deck with the most cards due.</p>
+  {% endif %}
+
+  <div class="fc-sync" data-field="sync" data-kind="{{ sync.kind }}">
+    <form hx-post="/ui/pi/apps/flashcards/sync" hx-target="#flashcards" hx-swap="outerHTML" hx-sync="#flashcards:replace" hx-disabled-elt="find button">
+      <button type="submit" class="btn btn-outline ft-btn fc-sync-btn"{% if v.sync_state in ('pending', 'waiting') %} disabled{% endif %}>
+        <svg class="ico" aria-hidden="true"><use href="#i-sync"/></svg>Sync now</button>
+    </form>
+    <p class="fc-sync-line" role="status"{% if sync.age_s is not none %} data-age-s="{{ sync.age_s }}"{% endif %}>
+      {%- if sync.kind == 'error' %}<svg class="ico fc-warn" aria-hidden="true"><use href="#i-alert"/></svg>{% endif -%}
+      <span>{{ sync.before }}{% if sync.age_s is not none %}<span data-age>{{ ago(sync.age_s) }}</span>{% endif %}{{ sync.after }}</span></p>
+  </div>
+
+  <p class="ft-meta fc-say">Say &ldquo;Hey Jenny, let&rsquo;s review my flashcards&rdquo; to start, or &ldquo;sync my flashcards&rdquo; to sync.</p>
+
+  {% if error %}<div class="alert alert-warning dotty-alert" role="alert" data-field="error">{{ error }}</div>{% endif %}
+
+  {% if tree %}
+  <div class="fc-tools">
+    <label class="ft-field fc-find"><span>Pick the deck to study</span>
+      <input type="search" id="fc-search" hx-preserve="true" autocomplete="off" enterkeyhint="search" placeholder="Find a deck" class="input input-bordered ft-input"></label>
+  </div>
+  <div class="fc-tree" id="fc-tree">{{ branch(tree) }}</div>
+  <p id="fc-none" class="ft-meta" hidden>No deck matches.</p>
+  {%- set age = v.age_s if v.age_s is not none else 999999999 %}
+  <p class="fc-age" data-age-s="{{ age }}">{{ v.decks|length }} decks, due counts from <span data-age>{% if v.age_s is none %}an unknown time ago{% else %}{{ ago(age) }}{% endif %}</span>
+    {%- if age > stale_s %}. That is old: Jenny refreshes it every 30 minutes while her Anki sync works.{% endif %}</p>
+  {% else %}
+  <p class="ft-meta" data-field="empty">No deck list yet. Jenny fetches your decks about a minute after she starts, then every 30 minutes. Anki must be set up first (see the Anki section of the Pi guide).</p>
+  {% endif %}
+</div>

@@ -3,6 +3,12 @@ from aiohttp import web
 from config.logger import setup_logging
 from core.api.ota_handler import OTAHandler
 from core.api.vision_handler import VisionHandler
+# DOTTY-PATCH: presence of the idle robot (it polls the focus-timer route while it holds no WebSocket).
+from core.api.robot_apps import AnkiDeckApi as _AnkiDeckApi
+from core.api.robot_apps import FocusWriter as _FocusWriter
+from core.api.robot_apps import SeenRegistry as _SeenRegistry
+from core.api.robot_apps import device_ok as _dotty_focus_timer_device_ok
+from core.api.robot_apps import presence as _presence
 # DOTTY-PATCH: shared registry populated by the patched WebSocketServer
 # and consumed by the /xiaozhi/admin/inject-text route below. Lets the
 # Dotty admin dashboard fire `startToChat` against an active device WS.
@@ -112,7 +118,7 @@ async def _wait_for_turn_end(conn) -> bool:
 # take-photo, play-asset, say all fire with no auth). Gate it behind a shared
 # secret: when DOTTY_ADMIN_TOKEN is set, every /xiaozhi/admin/* request must
 # carry a matching X-Admin-Token header (401 otherwise). When the env var is
-# UNSET, enforcement is off so this stays backward-compatible with deployments
+# UNSET (or exactly empty) and DOTTY_ADMIN_AUTH_REQUIRED is off, enforcement is off so this stays backward-compatible with deployments
 # that haven't provisioned a token yet — turn it on by setting the same secret
 # here AND in every caller (bridge, dotty-behaviour, dotty-pi-ext). OTA / WS /
 # vision paths are never gated (device-facing / separately authed).
@@ -123,7 +129,15 @@ _ADMIN_PREFIX = "/xiaozhi/admin/"
 
 @web.middleware
 async def _dotty_admin_auth_middleware(request, handler):
-    token = _os_mod.environ.get("DOTTY_ADMIN_TOKEN", "").strip()
+    raw_token = _os_mod.environ.get("DOTTY_ADMIN_TOKEN")
+    token = (raw_token or "").strip()
+    if request.path.startswith(_ADMIN_PREFIX) and not token:
+        # Fail closed on a misconfigured secret: a whitespace-only value (set, but strips to empty) or any
+        # empty value when DOTTY_ADMIN_AUTH_REQUIRED is on (the Pi deploy sets it). A completely unset or
+        # exactly-empty token without that flag stays the documented legacy "permissive" mode.
+        required = _os_mod.environ.get("DOTTY_ADMIN_AUTH_REQUIRED", "").strip().lower() in ("1", "true", "yes")
+        if required or raw_token not in (None, ""):
+            return web.json_response({"error": "admin auth misconfigured"}, status=503)
     if token and request.path.startswith(_ADMIN_PREFIX):
         provided = request.headers.get("X-Admin-Token", "").strip()
         # Compare on bytes: compare_digest raises TypeError on a non-ASCII str,
@@ -152,8 +166,114 @@ def _dotty_resolve_conn(device_id: str):
     return conn, None
 
 
+def _dotty_not_advertised(conn, tool: str):
+    """409 when the connected device's tool list is known and lacks `tool`, else None. Without this the
+    fire-and-forget routes answer ok:true for a command the firmware only answers with "Unknown tool"
+    (stock robot told to use a Nous-Girl tool, or the reverse)."""
+    if _dotty_device_command.is_advertised(conn, tool):
+        return None
+    return web.json_response({"error": "tool not advertised by the device", "tool": tool}, status=409)
+
+
 def _dotty_conn_device_id(conn, fallback: str = "") -> str:
     return (getattr(conn, "headers", {}) or {}).get("device-id", "") or fallback
+
+
+# DOTTY-PATCH: GET /xiaozhi/apps/focus-timer. The robot (idle, no WebSocket) polls this to draw the focus timer on
+# her screen and to alert when it ends. READ-ONLY on purpose: it never takes the timer's lock and never writes. This
+# process runs as root while the file belongs to the host user (the dashboard and Hermes replace it atomically), so
+# any write here would hand them a root-owned file they cannot replace. It reads the file once and settles an
+# expired timer in memory only. The record rules mirror hermes-mcp/apps/stackchan_apps/focus_timer.py (_coerce/view);
+# tests/test_focus_timer_endpoint.py pins the two together.
+import json as _json
+import math as _math
+import stat as _stat
+import time as _time
+import unicodedata as _unicodedata
+
+_FOCUS_STATES = ("idle", "running", "stopped", "finished")
+_FOCUS_MAX_S = 180 * 60
+_FOCUS_LABEL_MAX = 40
+_FOCUS_MAX_BYTES = 8192          # a real record is under 400 bytes
+_dotty_seen = _SeenRegistry()   # device id -> last focus-timer poll, in memory only (never a file)
+_FOCUS_IDLE = {"state": "idle", "remaining_s": 0, "duration_s": 0, "rev": 0, "id": 0, "label": "", "finished_ago_s": 0}
+
+
+def _focus_num(raw: dict, key: str) -> float:
+    value = raw.get(key, 0.0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not _math.isfinite(value) or value < 0:
+        raise ValueError(key)
+    return float(value)
+
+
+def _focus_label(value) -> str:
+    if not isinstance(value, str):
+        raise ValueError("label")
+    kept = "".join(" " if ch.isspace() else ch for ch in value
+                   if ch.isspace() or _unicodedata.category(ch)[0] != "C")
+    text = " ".join(kept.split())
+    if len(text) > _FOCUS_LABEL_MAX:
+        raise ValueError("label")
+    return text
+
+
+def _focus_read(path: str) -> bytes:
+    """The file's bytes, only if it is a regular file of sane size. O_NONBLOCK so a FIFO planted at the path cannot
+    block the open (and with it the event loop), O_NOFOLLOW so a symlink is refused; fstat on the opened fd (no
+    check-then-open race) must say regular file, so a FIFO, directory or device node is refused. OSError/ValueError
+    for anything else; the caller answers idle."""
+    fd = _os_mod.open(path, _os_mod.O_RDONLY | _os_mod.O_NONBLOCK | _os_mod.O_NOFOLLOW | _os_mod.O_CLOEXEC)
+    try:
+        if not _stat.S_ISREG(_os_mod.fstat(fd).st_mode):
+            raise ValueError("not a regular file")
+        raw = _os_mod.read(fd, _FOCUS_MAX_BYTES + 1)
+    finally:
+        _os_mod.close(fd)
+    if len(raw) > _FOCUS_MAX_BYTES:
+        raise ValueError("size")
+    return raw
+
+
+def _dotty_focus_timer_view(path: str, now: float) -> dict:
+    """The robot-facing picture of the focus-timer file. Missing, unreadable, oversized or odd content is idle
+    (never an error: the robot just shows nothing). Only these keys leave the process, whatever else the file holds."""
+    try:
+        rec = _json.loads(_focus_read(path))
+    except (OSError, ValueError):
+        return dict(_FOCUS_IDLE)
+    try:
+        if not isinstance(rec, dict) or rec.get("state") not in _FOCUS_STATES:
+            raise ValueError("state")
+        state = rec["state"]
+        ends_at, finished_at = _focus_num(rec, "ends_at"), _focus_num(rec, "finished_at")
+        started_at = _focus_num(rec, "started_at")
+        duration, stored_left = int(_focus_num(rec, "duration_s")), _focus_num(rec, "remaining_s")
+        rev = int(_focus_num(rec, "rev"))
+        label = _focus_label(rec.get("label", ""))
+        if state != "idle" and not 0 < duration <= _FOCUS_MAX_S:
+            raise ValueError("duration_s")
+        if state == "running" and ends_at <= 0:
+            raise ValueError("ends_at")
+    except (ValueError, OverflowError):
+        return dict(_FOCUS_IDLE)
+    left, ago = 0.0, 0.0
+    if state == "running" and now >= ends_at:        # over, not yet marked by the watcher: settle in memory
+        state, finished_at = "finished", ends_at
+    if state == "running":
+        left = ends_at - now
+    elif state == "stopped":
+        left = stored_left
+    elif state == "finished":
+        ago = max(0.0, now - finished_at)
+    return {"state": state, "remaining_s": _math.ceil(min(left, _FOCUS_MAX_S)),
+            "duration_s": duration if state != "idle" else 0,
+            # rev changes on EVERY save (a finished timer is saved 2-3 more times as the watcher claims and records it),
+            # so it cannot say "same timer". id can: the start time in epoch seconds, fixed until the next start. The
+            # robot keys its alert-once on it. 0 = none (idle, or a record with no start time: the robot ignores it).
+            "rev": rev, "id": int(started_at) % 2147483647, "label": label, "finished_ago_s": int(min(ago, 86400))}
+
+
+# END DOTTY-PATCH
 
 
 # States whose admin transition also ends the listening session by default.
@@ -182,12 +302,28 @@ async def _dotty_set_state_then_maybe_end(conn, state: str, end_session: bool) -
         )
 
 
+def _dotty_make_vision_handler(config: dict):
+    """DOTTY-PATCH: the Pi keeps the robot's latest photo in memory (vision_sink.py) instead of
+    running upstream's VLM handler. Opt-in via DOTTY_VISION_SINK so other deploys are unchanged."""
+    if _os_mod.environ.get("DOTTY_VISION_SINK", "").strip().lower() in ("1", "true", "yes"):
+        from core.api.vision_sink import VisionSinkHandler
+        return VisionSinkHandler(config)
+    return VisionHandler(config)
+
+
+# DOTTY-PATCH: the robot's focus-timer write path (bearer key, rate limits, FocusTimer; see robot_apps.py).
+_dotty_focus_writer = _FocusWriter()
+# DOTTY-PATCH: the robot's flashcard deck picker (Settings > Flashcards): list the decks, select one. Personal data, so
+# all three routes need the per-device bearer key (see robot_apps.py AnkiDeckApi).
+_dotty_anki_api = _AnkiDeckApi()
+
+
 class SimpleHttpServer:
     def __init__(self, config: dict):
         self.config = config
         self.logger = setup_logging()
         self.ota_handler = OTAHandler(config)
-        self.vision_handler = VisionHandler(config)
+        self.vision_handler = _dotty_make_vision_handler(config)
 
     # DOTTY-PATCH ------------------------------------------------------------
     async def _dotty_inject_text(self, request: "web.Request") -> "web.Response":
@@ -220,8 +356,10 @@ class SimpleHttpServer:
         })
 
     async def _dotty_list_devices(self, request: "web.Request") -> "web.Response":
-        """GET /xiaozhi/admin/devices — list connected device-ids."""
-        return web.json_response({"devices": list(_dotty_active_connections)})
+        """GET /xiaozhi/admin/devices — list connected device-ids (live WebSocket), plus ``presence``: every device id
+        seen either way with ``last_seen_s`` (seconds since its last focus-timer poll, null if never) and ``ws``."""
+        ws_ids = list(_dotty_active_connections)
+        return web.json_response({"devices": ws_ids, "presence": _presence(_dotty_seen.ages(), ws_ids)})
 
     async def _dotty_abort(self, request: "web.Request") -> "web.Response":
         """POST /xiaozhi/admin/abort  Body: {"device_id": "<optional>"}
@@ -265,6 +403,9 @@ class SimpleHttpServer:
         except (TypeError, ValueError):
             return web.json_response({"error": "yaw/pitch/speed must be ints"}, status=400)
         conn, err = _dotty_resolve_conn(device_id)
+        if err is not None:
+            return err
+        err = _dotty_not_advertised(conn, "self.robot.set_head_angles")
         if err is not None:
             return err
         _spawn(
@@ -463,6 +604,9 @@ class SimpleHttpServer:
             return web.json_response({"error": problem}, status=400)
         device_id = (data.get("device_id") or "").strip()
         conn, err = _dotty_resolve_conn(device_id)
+        if err is not None:
+            return err
+        err = _dotty_not_advertised(conn, tool)
         if err is not None:
             return err
         request_id = await _dotty_device_command.call_tool(conn, tool, arguments)
@@ -773,6 +917,56 @@ class SimpleHttpServer:
         return web.json_response({
             "ok": True, "device_id": resolved_id, "sentence_id": sentence_id,
         })
+    async def _dotty_focus_timer(self, request: "web.Request") -> "web.Response":
+        """GET /xiaozhi/apps/focus-timer -- see _dotty_focus_timer_view. Read-only, cheap, never an error for a
+        bad or missing file (idle). Needs a well-formed Device-Id header (and the allowlist if configured)."""
+        status, why = _dotty_focus_timer_device_ok(
+            request.headers, (self.config.get("server") or {}).get("auth"))
+        if status != 200:
+            return web.json_response({"error": why}, status=status, headers={"Cache-Control": "no-store"})
+        _dotty_seen.note(request.headers["Device-Id"].strip())
+        path = _os_mod.environ.get("STACKCHAN_FOCUS_TIMER_FILE", "").strip()
+        # off the event loop: a slow or odd filesystem must never stall the voice server
+        body = await asyncio.to_thread(_dotty_focus_timer_view, path, _time.time()) if path else dict(_FOCUS_IDLE)
+        return web.json_response(body, headers={"Cache-Control": "no-store"})
+
+    async def _dotty_focus_timer_write(self, request: "web.Request") -> "web.Response":
+        """POST /xiaozhi/apps/focus-timer -- the robot's Settings page starts / stops the shared focus timer. Device-Id
+        plus ``Authorization: Bearer <key>`` (robot_apps.py); the reply is the same picture as the GET."""
+        status, why = _dotty_focus_timer_device_ok(
+            request.headers, (self.config.get("server") or {}).get("auth"))
+        if status != 200:
+            return web.json_response({"error": why}, status=status, headers={"Cache-Control": "no-store"})
+        path = _os_mod.environ.get("STACKCHAN_FOCUS_TIMER_FILE", "").strip()
+        return await _dotty_focus_writer.handle(request, request.headers["Device-Id"].strip(), path, _dotty_focus_timer_view)
+
+    async def _dotty_anki_decks(self, request: "web.Request") -> "web.Response":
+        """GET /xiaozhi/apps/anki-decks -- the deck snapshot and the selected deck for the robot's Settings page."""
+        status, why = _dotty_focus_timer_device_ok(
+            request.headers, (self.config.get("server") or {}).get("auth"))
+        if status != 200:
+            return web.json_response({"error": why}, status=status, headers={"Cache-Control": "no-store"})
+        path = _os_mod.environ.get("STACKCHAN_ANKI_STUDY_FILE", "").strip()
+        return await _dotty_anki_api.handle_list(request, request.headers["Device-Id"].strip(), path)
+
+    async def _dotty_anki_deck(self, request: "web.Request") -> "web.Response":
+        """POST /xiaozhi/apps/anki-deck -- the robot picks the deck Jenny studies (or clears the pick)."""
+        status, why = _dotty_focus_timer_device_ok(
+            request.headers, (self.config.get("server") or {}).get("auth"))
+        if status != 200:
+            return web.json_response({"error": why}, status=status, headers={"Cache-Control": "no-store"})
+        path = _os_mod.environ.get("STACKCHAN_ANKI_STUDY_FILE", "").strip()
+        return await _dotty_anki_api.handle_select(request, request.headers["Device-Id"].strip(), path)
+
+    async def _dotty_anki_sync(self, request: "web.Request") -> "web.Response":
+        """POST /xiaozhi/apps/anki-sync -- the robot's Sync button asks the Anki server (through the state file) to sync."""
+        status, why = _dotty_focus_timer_device_ok(
+            request.headers, (self.config.get("server") or {}).get("auth"))
+        if status != 200:
+            return web.json_response({"error": why}, status=status, headers={"Cache-Control": "no-store"})
+        path = _os_mod.environ.get("STACKCHAN_ANKI_STUDY_FILE", "").strip()
+        return await _dotty_anki_api.handle_sync(request, request.headers["Device-Id"].strip(), path)
+
     # END DOTTY-PATCH --------------------------------------------------------
 
     async def start(self):
@@ -865,8 +1059,44 @@ class SimpleHttpServer:
                             "/xiaozhi/admin/say",
                             self._dotty_say,
                         ),
+                        # DOTTY-PATCH: robot-facing, read-only (Device-Id header, no admin token).
+                        web.get(
+                            "/xiaozhi/apps/focus-timer",
+                            self._dotty_focus_timer,
+                        ),
+                        # DOTTY-PATCH: robot-facing write (Device-Id + per-device bearer key; no admin token).
+                        web.post(
+                            "/xiaozhi/apps/focus-timer",
+                            self._dotty_focus_timer_write,
+                        ),
+                        # DOTTY-PATCH: the flashcard deck picker (Device-Id + per-device bearer key on both).
+                        web.get(
+                            "/xiaozhi/apps/anki-decks",
+                            self._dotty_anki_decks,
+                        ),
+                        web.post(
+                            "/xiaozhi/apps/anki-deck",
+                            self._dotty_anki_deck,
+                        ),
+                        web.post(
+                            "/xiaozhi/apps/anki-sync",
+                            self._dotty_anki_sync,
+                        ),
                     ]
                 )
+
+                if hasattr(self.vision_handler, "handle_latest"):
+                    # DOTTY-PATCH: loopback-only read side of the photo sink (see vision_sink.py).
+                    app.add_routes([web.get("/mcp/vision/latest", self.vision_handler.handle_latest)])
+                if hasattr(self.vision_handler, "handle_stream_post"):
+                    # DOTTY-PATCH: the robot's live camera stream (upload: device token; reads: loopback only).
+                    vh = self.vision_handler
+                    app.add_routes([
+                        web.post("/mcp/vision/stream", vh.handle_stream_post),
+                        web.get("/mcp/vision/stream/latest", vh.handle_stream_latest),
+                        web.get("/mcp/vision/stream/status", vh.handle_stream_status),
+                        web.post("/mcp/vision/stream/stop", vh.handle_stream_stop),
+                    ])
 
                 runner = web.AppRunner(app)
                 await runner.setup()

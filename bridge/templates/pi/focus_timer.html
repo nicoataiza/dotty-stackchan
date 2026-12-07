@@ -1,0 +1,78 @@
+{# The focus-timer panel (bridge/pi_apps.py). Swapped whole (outerHTML) when the stored revision changes;
+   the countdown ticks in the browser from data-remaining-ms (see the script in dashboard_pi.html).
+   `v` is None only when the state file cannot be read. #}
+{% macro clock(s) -%}
+{%- set h = s // 3600 -%}{%- set m = (s % 3600) // 60 -%}{%- set sec = s % 60 -%}
+{%- if h %}{{ h }}:{{ '%02d'|format(m) }}:{{ '%02d'|format(sec) }}{% else %}{{ '%02d'|format(m) }}:{{ '%02d'|format(sec) }}{% endif -%}
+{%- endmacro %}
+{% set state = v.state if v else 'unknown' %}
+<div id="focus-timer" class="ft" data-state="{{ state }}"
+     {% if v %}data-rev="{{ v.rev }}" data-finished-at="{{ v.finished_at }}"{% if fresh %} data-fresh{% endif %}
+     hx-get="/ui/pi/apps/focus-timer?rev={{ v.rev }}"
+     hx-trigger="every 1s [!document.hidden], dotty-refresh from:window"{% else %}
+     hx-get="/ui/pi/apps/focus-timer" hx-trigger="every 3s"{% endif %}
+     hx-swap="outerHTML" hx-sync="this:drop">
+
+  <div class="ft-head">
+    <h3 class="ft-title">Focus timer</h3>
+    <span class="badge ft-badge {% if state == 'running' %}badge-primary{% elif state == 'finished' %}badge-warning{% else %}badge-ghost{% endif %}" data-field="state">
+      {% if state == 'running' %}Running{% elif state == 'finished' %}Time's up{% elif state == 'stopped' %}Stopped{% elif state == 'idle' %}Ready{% else %}Unavailable{% endif %}
+    </span>
+  </div>
+
+  {% if v %}
+  <div class="ft-clock {% if state in ('idle', 'unknown') %}ft-clock-idle{% endif %}" role="timer" aria-label="Time left" data-field="clock"
+       {% if state == 'running' %}data-remaining-ms="{{ v.remaining_s * 1000 }}" data-total-ms="{{ v.duration_s * 1000 }}"{% endif %}>{{ clock(v.remaining_s) }}</div>
+  {% if state in ('running', 'stopped') %}
+  <div class="ft-bar" aria-hidden="true"><span {% if state == 'stopped' %}style="transform:scaleX({{ 1 - v.remaining_s / v.duration_s }})"{% endif %}></span></div>
+  {% endif %}
+
+  <p class="ft-meta" data-field="meta">
+    {% if state == 'idle' %}Pick a length, or tell the robot: &ldquo;start a 25 minute focus timer&rdquo;.
+    {% else %}{% if v.label %}<strong>{{ v.label }}</strong> &middot; {% endif %}{{ v.duration_s // 60 }} min
+      {%- if v.source == 'voice' %} &middot; set by voice{% elif v.source == 'phone' %} &middot; set from the phone{% endif %}
+      {%- if state == 'finished' and announce_text %}<br><span data-field="announce">{{ announce_text }}</span>{% endif %}
+    {% endif %}
+  </p>
+  {% endif %}
+
+  {% if error %}<div class="alert alert-warning dotty-alert" role="alert" data-field="error">{{ error }}</div>{% endif %}
+
+  {% if state == 'running' %}
+  <div class="ft-actions">
+    <form hx-post="/ui/pi/apps/focus-timer/stop" hx-target="#focus-timer" hx-swap="outerHTML" hx-sync="#focus-timer:replace" hx-disabled-elt="find button" class="ft-grow">
+      <button type="submit" class="btn btn-primary ft-btn-lg w-full">Stop</button>
+    </form>
+    <form hx-post="/ui/pi/apps/focus-timer/extend" hx-target="#focus-timer" hx-swap="outerHTML" hx-sync="#focus-timer:replace" hx-disabled-elt="find button">
+      <input type="hidden" name="minutes" value="{{ extend }}">
+      <button type="submit" class="btn btn-outline ft-btn-lg">+{{ extend }} min</button>
+    </form>
+  </div>
+  {% elif state != 'unknown' %}
+  <div class="ft-start">
+    <label class="ft-field"><span>Working on (optional)</span>
+      <input type="text" id="ft-label" name="label" maxlength="{{ label_max }}" autocomplete="off" enterkeyhint="done" placeholder="Essay, inbox, tax return" class="input input-bordered ft-input"></label>
+    {% if state in ('stopped', 'finished') %}
+    <form hx-post="/ui/pi/apps/focus-timer/start" hx-target="#focus-timer" hx-swap="outerHTML" hx-sync="#focus-timer:replace" hx-include="#ft-label" hx-disabled-elt="find button">
+      <input type="hidden" name="minutes" value="{{ repeat_minutes }}">
+      <button type="submit" class="btn btn-primary ft-btn-lg w-full">Start again, {{ repeat_minutes }} min</button>
+    </form>
+    {% endif %}
+    <form hx-post="/ui/pi/apps/focus-timer/start" hx-target="#focus-timer" hx-swap="outerHTML" hx-sync="#focus-timer:replace" hx-include="#ft-label" hx-disabled-elt="find button"
+          class="ft-presets" role="group" aria-label="Start with a preset length">
+      {% for p in presets %}<button type="submit" name="minutes" value="{{ p }}" class="btn btn-outline ft-btn">{{ p }} min</button>{% endfor %}
+    </form>
+    <form hx-post="/ui/pi/apps/focus-timer/start" hx-target="#focus-timer" hx-swap="outerHTML" hx-sync="#focus-timer:replace" hx-include="#ft-label" hx-disabled-elt="find button" class="ft-custom">
+      <label class="ft-field"><span>Custom length</span>
+        <input type="number" name="minutes" min="1" max="{{ max_minutes }}" step="1" inputmode="numeric" placeholder="1 to {{ max_minutes }}" required class="input input-bordered ft-input"></label>
+      <button type="submit" class="btn btn-primary ft-btn">Start</button>
+    </form>
+  </div>
+  {% endif %}
+</div>
+
+{# The header chip: remaining time (or "Done") wherever you are in the dashboard. #}
+<span id="timer-chip" hx-swap-oob="true" class="inline-flex items-center">
+  {%- if v and state == 'running' %}<a href="#apps" class="ft-chip" data-chip="running" data-remaining-ms="{{ v.remaining_s * 1000 }}" aria-label="Focus timer running, open the Apps tab"><svg class="ico" aria-hidden="true"><use href="#i-timer"/></svg><span data-chip-clock>{{ clock(v.remaining_s) }}</span></a>
+  {%- elif v and state == 'finished' %}<a href="#apps" class="ft-chip ft-chip-done" data-chip="finished" aria-label="Focus timer finished, open the Apps tab"><svg class="ico" aria-hidden="true"><use href="#i-timer"/></svg><span>Done</span></a>{% endif -%}
+</span>

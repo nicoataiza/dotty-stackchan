@@ -1,0 +1,637 @@
+diff --git a/main/audio/engines/afe_audio_engine.cc b/main/audio/engines/afe_audio_engine.cc
+index e749906..463b2bf 100644
+--- a/main/audio/engines/afe_audio_engine.cc
++++ b/main/audio/engines/afe_audio_engine.cc
+@@ -31,8 +31,9 @@ static int HgWw(const char* key, int def) {
+ }
+ static bool HgWakeModelEnabled(const char* name) {
+     if (HgWw("ww_on", 1) == 0) return false;
+-    if (strstr(name, "jarvis") != nullptr) return HgWw("ww_jarvis", 1) != 0;
+-    return false;   // only Jarvis is a supported WakeNet in this build
++    // perf-tune.patch: no WakeNet model is used or built any more; "Hey Jenny" runs on MultiNet alone
++    (void)name;
++    return false;
+ }
+ 
+ // Enabled WakeNet models (at most Jarvis).
+@@ -109,7 +110,7 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
+     if (models_ != nullptr && models_->num > 0) {
+         auto wn = HgOrderedWakeModels(models_);
+         wakenet_model_name = wn.empty() ? nullptr : wn[0];
+-        if (HgWw("ww_on", 1) != 0 && (HgWw("ww_nous", 1) != 0 || HgWw("ww_yub", 0) != 0)) {
++        if (HgWw("ww_on", 1) != 0 && true) {
+             multinet_model_name = esp_srmodel_filter(models_, ESP_MN_PREFIX, nullptr);
+         }
+         for (int i = 0; i < models_->num; ++i) {
+diff --git a/main/audio/wake_words/custom_wake_word.cc b/main/audio/wake_words/custom_wake_word.cc
+index 5f4a322..d199de5 100644
+--- a/main/audio/wake_words/custom_wake_word.cc
++++ b/main/audio/wake_words/custom_wake_word.cc
+@@ -113,13 +113,10 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list)
+         threshold_ = (sens == 0) ? 0.30f : (sens == 2) ? 0.12f : 0.20f;
+         language_ = "en";
+         commands_.clear();
+-        if (hs.GetInt("ww_nous", 1) != 0) {
+-            commands_.push_back({"hey jenny", "Hey Jenny", "wake"});
+-            commands_.push_back({"hey jeannie", "Hey Jenny", "wake"});
+-        }
+-        if (hs.GetInt("ww_yub", 0) != 0) {
+-            commands_.push_back({"hey yub", "Hey YuB", "wake"});
+-        }
++        // perf-tune.patch: always both spellings (the saved ww_nous / ww_yub values are ignored: with Jarvis gone, a switch that
++        // could turn the last wake word off would leave her deaf). The master switch ww_on still works.
++        commands_.push_back({"hey jenny", "Hey Jenny", "wake"});
++        commands_.push_back({"hey jeannie", "Hey Jenny", "wake"});
+         if (commands_.empty()) {
+             ESP_LOGW(TAG, "no custom wake phrases enabled");
+             return false;
+diff --git a/main/boards/common/esp_video.cc b/main/boards/common/esp_video.cc
+index 5229028..95ebb36 100644
+--- a/main/boards/common/esp_video.cc
++++ b/main/boards/common/esp_video.cc
+@@ -392,9 +392,44 @@ EspVideo::EspVideo(const esp_video_init_config_t& config) {
+ #else
+     ESP_LOGI(TAG, "Camera init success");
+     streaming_on_ = true;
++    hw_stream_ = true;   // perf-tune.patch (camera fix): the stream stays on from init, as before this patch
+ #endif  // CONFIG_ESP_VIDEO_ENABLE_ISP_VIDEO_DEVICE
+ }
+ 
++// perf-tune.patch: start or stop the V4L2 stream. STREAMOFF drops every queued buffer, so all are queued again before STREAMON.
++bool EspVideo::StreamLocked(bool on) {
++    if (!streaming_on_ || video_fd_ < 0) return false;
++    if (hw_stream_ == on) return true;
++    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++    if (!on) {
++        ioctl(video_fd_, VIDIOC_STREAMOFF, &type);
++        hw_stream_ = false;
++        ESP_LOGI(TAG, "camera stream off");
++        return true;
++    }
++    for (size_t i = 0; i < mmap_buffers_.size(); ++i) {
++        struct v4l2_buffer buf = {};
++        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++        buf.memory = V4L2_MEMORY_MMAP;
++        buf.index = i;
++        ioctl(video_fd_, VIDIOC_QBUF, &buf);   // an error here only means it is already queued
++    }
++    if (ioctl(video_fd_, VIDIOC_STREAMON, &type) != 0) {
++        ESP_LOGE(TAG, "VIDIOC_STREAMON failed");
++        return false;
++    }
++    hw_stream_ = true;
++    ESP_LOGI(TAG, "camera stream on");
++    return true;
++}
++
++void EspVideo::SetStreaming(bool on) {
++    // Camera fix (2026-12-06): stopping and restarting the stream left the GC0308 sending flat frames (every photo
++    // "blank 3 times", follow faces never saw a face; robot serial log). The stream now stays on: this is a no-op.
++    (void)on;
++    return;
++}
++
+ EspVideo::~EspVideo() {
+     if (streaming_on_ && video_fd_ >= 0) {
+         int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+@@ -444,6 +480,24 @@ bool EspVideo::Capture() {
+     }
+     const int64_t t_lock = esp_timer_get_time();
+     std::lock_guard<std::mutex> cam_lock(cam_mutex_);   // v3.5: face follow shares the stream
++    // perf-tune.patch: a photo wakes the stream if it is off, lets the sensor's exposure settle on fresh frames (about 0.6 s),
++    // and puts it back to sleep afterwards unless follow faces wants it.
++    struct StreamGuard {
++        EspVideo* v;
++        ~StreamGuard() { if (!v->stream_wanted_.load()) v->StreamLocked(false); }
++    } stream_guard{this};
++    if (!hw_stream_ && streaming_on_ && video_fd_ >= 0) {
++        if (StreamLocked(true)) {
++            const int64_t settle_end = esp_timer_get_time() + 600 * 1000;
++            while (esp_timer_get_time() < settle_end) {
++                struct v4l2_buffer b = {};
++                b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++                b.memory = V4L2_MEMORY_MMAP;
++                if (ioctl(video_fd_, VIDIOC_DQBUF, &b) != 0) break;
++                ioctl(video_fd_, VIDIOC_QBUF, &b);
++            }
++        }
++    }
+     ESP_LOGI(TAG, "photo: capture start (gate %d ms, camera lock %d ms, streaming=%d fd=%d)",
+              (int)((t_lock - t0) / 1000), (int)((esp_timer_get_time() - t_lock) / 1000),
+              (int)streaming_on_, video_fd_);
+@@ -1287,7 +1341,7 @@ bool EspVideo::GrabFrame(uint8_t* dst, size_t cap, int* w, int* h, int* kind) {
+     if (dst == nullptr || !HgCameraEnabled().load()) return false;
+     std::unique_lock<std::mutex> lock(cam_mutex_, std::try_to_lock);
+     if (!lock.owns_lock()) return false;
+-    if (!streaming_on_ || video_fd_ < 0) return false;
++    if (!streaming_on_ || !hw_stream_ || video_fd_ < 0) return false;
+     int k;
+     switch (sensor_format_) {
+         case V4L2_PIX_FMT_YUYV:
+diff --git a/main/boards/common/esp_video.h b/main/boards/common/esp_video.h
+index 2466534..c2d7f6d 100644
+--- a/main/boards/common/esp_video.h
++++ b/main/boards/common/esp_video.h
+@@ -3,6 +3,7 @@
+ 
+ #include <lvgl.h>
+ #include <memory>
++#include <atomic>
+ #include <mutex>
+ #include <thread>
+ #include <vector>
+@@ -35,6 +36,9 @@ private:
+ #endif  // CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE
+     int video_fd_ = -1;
+     bool streaming_on_ = false;
++    bool hw_stream_ = false;                 // perf-tune.patch: the V4L2 stream is running (it is only on while follow faces or a photo needs it)
++    std::atomic<bool> stream_wanted_{true};   // camera fix: true, so nothing stops the stream (see SetStreaming)
++    bool StreamLocked(bool on);              // cam_mutex_ held
+     struct MmapBuffer {
+         void* start = nullptr;
+         size_t length = 0;
+@@ -60,6 +64,9 @@ public:
+     // headphone-girl v3.6 (follow faces): copy the newest raw frame (no screen preview). kind: 0 YUYV,
+     // 1 UYVY, 2 RGB565 LE, 3 RGB565 BE. False if off, busy or unsupported.
+     bool GrabFrame(uint8_t* dst, size_t cap, int* w, int* h, int* kind);
++    // perf-tune.patch: the camera stream (and the driver task behind it, about 5% of a core) runs only while follow faces is on
++    // or a photo is being taken. true = keep it on for follow faces; false = stop it now, or after the photo in progress.
++    void SetStreaming(bool on);
+     // v3.6.2: helpers for photos
+     bool ShowPreview();
+     bool EncodeFrameJpeg(int quality, uint8_t** out, size_t* out_len);
+diff --git a/main/boards/m5stack/core-s3/hg_gaze.h b/main/boards/m5stack/core-s3/hg_gaze.h
+index 3bfce06..bcd9ad9 100644
+--- a/main/boards/m5stack/core-s3/hg_gaze.h
++++ b/main/boards/m5stack/core-s3/hg_gaze.h
+@@ -146,3 +146,5 @@ struct SignLearner {
+ };
+ 
+ }  // namespace hg_gaze
++
++#include "display/hg_perf_logic.h"   // perf-tune.patch: slower face check while nobody is there
+diff --git a/main/boards/m5stack/core-s3/hg_settings.cc b/main/boards/m5stack/core-s3/hg_settings.cc
+index b8ffac7..2f1bfd9 100644
+--- a/main/boards/m5stack/core-s3/hg_settings.cc
++++ b/main/boards/m5stack/core-s3/hg_settings.cc
+@@ -412,7 +412,7 @@ void PageHead() {
+         SwitchRow("Look around when idle", g_hooks.get_idle_motion(),
+                   [](bool on) { if (g_hooks.set_idle_motion) g_hooks.set_idle_motion(on); });
+     if (g_hooks.get_follow)
+-        SwitchRow("Follow faces (camera)", g_hooks.get_follow(),
++        SwitchRow("Eye tracking (camera, off = faster)", g_hooks.get_follow(),
+                   [](bool on) { if (g_hooks.set_follow) g_hooks.set_follow(on); });
+     if (g_hooks.get_follow_debug)
+         SwitchRow("Follow faces debug (log once a second)", g_hooks.get_follow_debug(),
+@@ -461,12 +461,9 @@ void PageWake() {
+     Settings s("hg", false);
+     bool all = s.GetInt("ww_on", 1) != 0;
+     SwitchRow("Wake words on", all, [](bool on) { Settings w("hg", true); w.SetInt("ww_on", on); });
+-    SwitchRow("\"Hey Jenny\"", s.GetInt("ww_nous", 1) != 0,
+-              [](bool on) { Settings w("hg", true); w.SetInt("ww_nous", on); });
+-    SwitchRow("\"Hey Jarvis\"", s.GetInt("ww_jarvis", 1) != 0,
+-              [](bool on) { Settings w("hg", true); w.SetInt("ww_jarvis", on); });
+-    SwitchRow("\"Hey YuB\" (try it)", s.GetInt("ww_yub", 0) != 0,
+-              [](bool on) { Settings w("hg", true); w.SetInt("ww_yub", on); });
++    // perf-tune.patch: "Hey Jenny" is the only wake word in this build (Jarvis and YuB are gone), so it has no switch of its own:
++    // the master switch above is the only way to turn it off.
++    Label("The wake word is \"Hey Jenny\".", true);
+     // v3.6.5: barge-in with "Hey Nous-Girl" (off by default, applies right away).
+     if (hg_barge::kBuildAllowsBarge) {
+         SwitchRow("Interrupt with wake word", hg_barge::Enabled(), [](bool on) {
+diff --git a/main/boards/m5stack/core-s3/m5stack_core_s3.cc b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
+index 1c98ee4..e4091bf 100644
+--- a/main/boards/m5stack/core-s3/m5stack_core_s3.cc
++++ b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
+@@ -1444,7 +1444,9 @@ public:
+     // ★ 视线跟踪开关的 NVS 读写（namespace "fairy_gaze"，与灯光/舵机隔离）
+     void LoadGazeFollowFromNvs() {
+         Settings settings("fairy_gaze", false);
+-        int32_t v = settings.GetInt("follow", -1);
++        // perf-tune.patch: key "eye" (was "follow"): the old saved value is ignored, so eye tracking is off after this update until
++        // the owner turns it on (Settings > Head > Eye tracking)
++        int32_t v = settings.GetInt("eye", -1);
+         if (v >= 0) {
+             gaze_follow_.store(v != 0);
+         }
+@@ -1465,7 +1467,7 @@ public:
+ 
+     void SaveGazeFollowToNvs(bool on) {
+         Settings settings("fairy_gaze", true);
+-        settings.SetInt("follow", on ? 1 : 0);
++        settings.SetInt("eye", on ? 1 : 0);
+     }
+ 
+     void SaveAutoMotionToNvs(bool on) {
+@@ -1564,6 +1566,7 @@ public:
+     void SetFollowFaces(bool on) {
+         gaze_follow_.store(on);
+         SaveGazeFollowToNvs(on);
++        if (camera_ != nullptr) camera_->SetStreaming(on);   // perf-tune.patch: no camera stream while eye tracking is off
+         if (on) StartGazeTask();
+     }
+ 
+@@ -1692,6 +1695,7 @@ public:
+     void StartGazeTask() {
+         if (gaze_task_ != nullptr || camera_ == nullptr || servo_ == nullptr) return;
+         if (!gaze_follow_.load()) return;
++        camera_->SetStreaming(true);   // perf-tune.patch
+         // v3.6.2: a photo may free the face model once follow has paused
+         hg_cam_gate::SetFreeHook([]() { return hg_face_dl::Release(); });
+         if (gaze_frame_ == nullptr) {
+@@ -1808,12 +1812,15 @@ public:
+             dbg_face = hg_gaze::Face{};
+         };
+         while (true) {
+-            vTaskDelay(pdMS_TO_TICKS(hg_gaze::kLoopMs));
++            // perf-tune.patch: with nobody seen for 20 s, check every 800 ms instead of every 100 ms (the detector is the
++            // biggest user of the second core while idle). The first sighting can take up to 0.8 s longer.
++            vTaskDelay(pdMS_TO_TICKS(hg_perf::GazeLoopDelayMs(hg_gaze::kLoopMs, last_seen, now_ms())));
+             int64_t now = now_ms();
+             const char* why = nullptr;
+             if (!GazeMayMove(&why) || hg_face_dl::Failed()) {
+                 // follow switched off for 20 s: give the detector memory back
+                 if (!gaze_follow_.load()) {
++                    camera_->SetStreaming(false);   // perf-tune.patch: no-op when already off
+                     if (off_since == 0) off_since = now;
+                     if (now - off_since > 20000 && hg_face_dl::Loaded() &&
+                         hg_cam_gate::Get().TryEnterFollow()) {
+@@ -2136,7 +2143,9 @@ public:
+     //   射频待在默认信道 1，遥控器保持出厂 1 就能用。
+     virtual void StartNetwork() override {
+         WifiBoard::StartNetwork();     // 内部 esp_wifi_init + 开始连接 / 进配网
+-        InitializeEspNowRemote();      // ★ 现在才安全
++        // perf-tune.patch: the ESP-NOW remote receiver is off unless NVS hg/remote is 1 (there is no remote here); every use of
++        // espnow_ already tests for nullptr
++        if (Settings("hg", false).GetInt("remote", 0) != 0) InitializeEspNowRemote();   // ★ 现在才安全
+     }
+ 
+     void InitializeServo() {
+@@ -2255,7 +2264,9 @@ public:
+         if (level != PowerSaveLevel::LOW_POWER) {
+             power_save_timer_->WakeUp();
+         }
+-        WifiBoard::SetPowerSaveLevel(level);
++        // perf-tune.patch: always on USB power, so Wi-Fi power save is off for good (the idle modem sleep cost up to 400 ms on a push)
++        (void)level;
++        WifiBoard::SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+     }
+ 
+     virtual Backlight *GetBacklight() override {
+diff --git a/main/display/hg_perf_logic.h b/main/display/hg_perf_logic.h
+new file mode 100644
+index 0000000..4eea818
+--- /dev/null
++++ b/main/display/hg_perf_logic.h
+@@ -0,0 +1,55 @@
++// perf-tune.patch: pure logic (host-tested, no ESP-IDF includes): the idle throttle of "follow faces", and the GIF frame helpers.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++namespace hg_perf {
++
++constexpr int kIdleAfterMs = 20000;   // nobody seen for this long: check less often
++constexpr int kIdleLoopMs = 800;      // pause between face checks while nobody is there
++
++// Pause before the next face check. `last_seen_ms` is when a face was last found (0 = not since the head went home or since
++// boot); `fast_ms` is the normal pause while someone is in view.
++inline int GazeLoopDelayMs(int fast_ms, int64_t last_seen_ms, int64_t now_ms) {
++    const bool someone_recent = last_seen_ms > 0 && now_ms - last_seen_ms < kIdleAfterMs;
++    return someone_recent ? fast_ms : (kIdleLoopMs > fast_ms ? kIdleLoopMs : fast_ms);
++}
++
++// B, G, R, A bytes per pixel (the GIF canvas) to RGB565, drawn over the background colour (br, bg, bb) the way LVGL would blend it.
++// The GIF decoder clears its canvas to alpha 0, so the face's background pixels are transparent, not black.
++inline void BgraToRgb565(const uint8_t* bgra, size_t px, uint16_t* out, uint8_t br, uint8_t bg, uint8_t bb) {
++    for (size_t i = 0; i < px; ++i, bgra += 4) {
++        unsigned r = bgra[2], g = bgra[1], b = bgra[0];
++        const unsigned a = bgra[3];
++        if (a != 0xFF) {
++            r = (r * a + br * (255 - a)) / 255;
++            g = (g * a + bg * (255 - a)) / 255;
++            b = (b * a + bb * (255 - a)) / 255;
++        }
++        out[i] = static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
++    }
++}
++
++struct Box { int x1, y1, x2, y2; };   // inclusive; empty when x2 < x1
++
++// The bounding box of the pixels that differ between two w x h RGB565 frames (empty when they are the same).
++inline Box DiffBox(const uint16_t* a, const uint16_t* b, int w, int h) {
++    int y1 = -1, y2 = -1, x1 = w, x2 = -1;
++    for (int y = 0; y < h; ++y) {
++        const uint16_t* ra = a + static_cast<size_t>(y) * w;
++        const uint16_t* rb = b + static_cast<size_t>(y) * w;
++        if (std::memcmp(ra, rb, static_cast<size_t>(w) * 2) == 0) continue;
++        if (y1 < 0) y1 = y;
++        y2 = y;
++        for (int x = 0; x < w; ++x)
++            if (ra[x] != rb[x]) { if (x < x1) x1 = x; break; }
++        for (int x = w - 1; x >= 0; --x)
++            if (ra[x] != rb[x]) { if (x > x2) x2 = x; break; }
++    }
++    if (y1 < 0) return Box{0, 0, -1, -1};
++    return Box{x1, y1, x2, y2};
++}
++
++}  // namespace hg_perf
+diff --git a/main/display/lcd_display.cc b/main/display/lcd_display.cc
+index 4331012..864a07f 100644
+--- a/main/display/lcd_display.cc
++++ b/main/display/lcd_display.cc
+@@ -195,7 +195,7 @@ SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_h
+         .panel_handle = panel_,
+         .control_handle = nullptr,
+         .buffer_size = static_cast<uint32_t>(width_ * 20),
+-        .double_buffer = false,
++        .double_buffer = true,   // perf-tune.patch: render the next strip while the SPI DMA sends the last (12.8 KB more internal SRAM)
+         .trans_size = 0,
+         .hres = static_cast<uint32_t>(width_),
+         .vres = static_cast<uint32_t>(height_),
+@@ -1291,7 +1291,20 @@ void LcdDisplay::SetEmotion(const char* emotion) {
+         if (gif_controller_->IsLoaded()) {
+             // Set up frame update callback
+             gif_controller_->SetFrameCallback(
+-                [this]() { lv_image_set_src(emoji_image_, gif_controller_->image_dsc()); });
++                [this]() {
++                    // perf-tune.patch: a cached frame redraws only the box that changed (the eyes, usually), not the whole screen
++                    lv_area_t a, c;
++                    if (gif_controller_->TakeChangedArea(&a)) {
++                        if (a.x2 < a.x1) return;   // the same picture: nothing to draw
++                        lv_obj_get_coords(emoji_image_, &c);
++                        if (lv_area_get_width(&c) == gif_controller_->width() && lv_area_get_height(&c) == gif_controller_->height()) {
++                            lv_area_move(&a, c.x1, c.y1);
++                            lv_obj_invalidate_area(emoji_image_, &a);
++                            return;
++                        }
++                    }
++                    lv_image_set_src(emoji_image_, gif_controller_->image_dsc());
++                });
+ 
+             // Set initial frame and start animation
+             lv_image_set_src(emoji_image_, gif_controller_->image_dsc());
+diff --git a/main/display/lvgl_display/gif/lvgl_gif.cc b/main/display/lvgl_display/gif/lvgl_gif.cc
+index de00257..b987636 100644
+--- a/main/display/lvgl_display/gif/lvgl_gif.cc
++++ b/main/display/lvgl_display/gif/lvgl_gif.cc
+@@ -1,6 +1,10 @@
+ #include "lvgl_gif.h"
+ #include <esp_log.h>
+ #include <cstring>
++#include <esp_heap_caps.h>
++#include "display/hg_perf_logic.h"
++#include "src/misc/cache/instance/lv_image_cache.h"
++#include "src/misc/cache/instance/lv_image_header_cache.h"
+ 
+ #define TAG "LvglGif"
+ 
+@@ -188,18 +192,36 @@ void LvglGif::NextFrame() {
+ 
+     // Check if enough time has passed for the next frame
+     uint32_t elapsed = lv_tick_elaps(last_call_);
+-    if (elapsed < gif_->gce.delay * 10) {
++    const uint32_t delay_ms = (cache_complete_ ? cache_delay_cs_[cache_idx_] : gif_->gce.delay) * 10;
++    if (elapsed < delay_ms) {
+         return;
+     }
+ 
+     last_call_ = lv_tick_get();
+ 
++    // perf-tune.patch: the loop is cached, so there is nothing to decode: show the next stored frame
++    if (cache_complete_) {
++        cache_idx_ = (cache_idx_ + 1) % cache_.size();
++        if (cache_idx_ == 0 && loop_delay_ms_ > 0) {   // same rule as the decoded path: hold the last frame for the loop delay
++            loop_waiting_ = true;
++            loop_wait_start_ = lv_tick_get();
++            skip_diff_ = true;   // frame 0 is skipped: the next frame follows the last one, not frame 0
++            return;
++        }
++        ShowCached(cache_idx_);
++        if (frame_callback_) frame_callback_();
++        return;
++    }
++
++
+     // Save file position before getting next frame to detect loop
+     uint32_t pos_before = gif_->f_rw_p;
+ 
+     // Get next frame
++    LV_PROFILER_TIMER_BEGIN_TAG("gif_decode");   // no-op unless the measurement build turns the profiler on
+     int has_next = gd_get_frame(gif_);
+     if (has_next == 0) {
++        LV_PROFILER_TIMER_END_TAG("gif_decode");
+         // Animation truly finished (non-infinite loop)
+         playing_ = false;
+         if (timer_) {
+@@ -209,6 +231,13 @@ void LvglGif::NextFrame() {
+         return;
+     }
+ 
++    // perf-tune.patch: the file position jumped back = the loop is complete and the frame just decoded is frame 0, already cached
++    if (cache_on_ && !cache_complete_ && gif_->f_rw_p < pos_before && !cache_.empty()) {
++        cache_complete_ = true;
++        cache_idx_ = 0;
++        cache_box_[0] = DiffBox(cache_.back(), cache_[0], gif_->width, gif_->height);   // wrap: last frame to frame 0
++        ESP_LOGI(TAG, "GIF cached: %u frames as RGB565", (unsigned)cache_.size());
++    }
+     // Detect loop by checking if file position jumped back (rewound to start)
+     // This works for looping GIFs regardless of when loop_count is set
+     if (loop_delay_ms_ > 0 && gif_->f_rw_p < pos_before) {
+@@ -216,13 +245,23 @@ void LvglGif::NextFrame() {
+         // Start waiting before rendering this frame
+         loop_waiting_ = true;
+         loop_wait_start_ = lv_tick_get();
++        skip_diff_ = true;   // frame 0 is not shown before the wait; the next cached frame follows the last one
++        LV_PROFILER_TIMER_END_TAG("gif_decode");
+         ESP_LOGD(TAG, "GIF completed one cycle, waiting %lu ms before next loop", loop_delay_ms_);
+         return;
+     }
+ 
+     // Render current frame
++    if (cache_complete_) {   // wrapped to frame 0 without a loop delay
++        LV_PROFILER_TIMER_END_TAG("gif_decode");
++        ShowCached(0);
++        if (frame_callback_) frame_callback_();
++        return;
++    }
+     if (gif_->canvas) {
+         gd_render_frame(gif_, gif_->canvas);
++        LV_PROFILER_TIMER_END_TAG("gif_decode");
++        CacheFrame();
+         
+         // Call frame callback if set
+         if (frame_callback_) {
+@@ -238,6 +277,8 @@ void LvglGif::Cleanup() {
+         timer_ = nullptr;
+     }
+ 
++    DropCache();
++
+     // Close GIF decoder
+     if (gif_) {
+         gd_close_gif(gif_);
+@@ -250,3 +291,87 @@ void LvglGif::Cleanup() {
+     // Clear image descriptor
+     memset(&img_dsc_, 0, sizeof(img_dsc_));
+ }
++
++// perf-tune.patch: the GIF canvas is ARGB8888 (307 KB) and every redraw of it blends 76800 pixels with alpha; decoding a frame costs
++// about 100 ms. The faces are opaque, so each decoded frame is kept once as RGB565 (150 KB, a plain copy when drawn) for up to
++// kMaxCachedFrames frames. The canvas starts transparent, so its pixels are blended over the screen colour once, here. A GIF with
++// more frames, or too little free PSRAM, keeps the old decoded path.
++static constexpr size_t kMaxCachedFrames = 6;
++static constexpr size_t kMinFreePsramAfter = 1200 * 1024;   // largest PSRAM block that must remain after a cached frame
++
++void LvglGif::CacheFrame() {
++    if (!cache_on_ || cache_complete_ || !gif_ || !gif_->canvas) return;
++    const size_t px = static_cast<size_t>(gif_->width) * gif_->height;
++    if (cache_.size() >= kMaxCachedFrames ||
++        heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) < px * 2 + kMinFreePsramAfter) {
++        ESP_LOGI(TAG, "GIF not cached (%u frames so far, or PSRAM low); decoding as before", (unsigned)cache_.size());
++        DropCache();
++        cache_on_ = false;
++        return;
++    }
++    auto* out = static_cast<uint16_t*>(heap_caps_malloc(px * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
++    if (!out) {
++        ESP_LOGI(TAG, "GIF not cached (no PSRAM); decoding as before");
++        DropCache();
++        cache_on_ = false;
++        return;
++    }
++    const lv_color_t bg = lv_obj_get_style_bg_color(lv_screen_active(), LV_PART_MAIN);   // what the transparent pixels sit on
++    hg_perf::BgraToRgb565(gif_->canvas, px, out, bg.red, bg.green, bg.blue);
++    cache_box_.push_back(cache_.empty() ? lv_area_t{0, 0, -1, -1} : DiffBox(cache_.back(), out, gif_->width, gif_->height));
++    const bool follows = !cache_.empty();
++    cache_.push_back(out);
++    cache_delay_cs_.push_back(gif_->gce.delay);
++    ShowCached(cache_.size() - 1);
++    if (follows) {   // this frame follows the previous one on screen; frame 0 is shown by the first set_src
++        area_ = cache_box_.back();
++        area_valid_ = true;
++    }
++}
++
++void LvglGif::ShowCached(size_t index) {
++    const bool flip = img_dsc_.header.cf != LV_COLOR_FORMAT_RGB565;
++    area_valid_ = cache_complete_ && !skip_diff_;
++    skip_diff_ = false;
++    if (area_valid_) area_ = cache_box_[index];
++    img_dsc_.header.cf = LV_COLOR_FORMAT_RGB565;
++    img_dsc_.header.flags = 0;
++    img_dsc_.header.stride = gif_->width * 2;
++    img_dsc_.data = reinterpret_cast<const uint8_t*>(cache_[index]);
++    img_dsc_.data_size = gif_->width * gif_->height * 2;
++    if (flip) {   // the header (format, stride) changed under the same pointer
++        lv_image_header_cache_drop(&img_dsc_);
++        lv_image_cache_drop(&img_dsc_);
++    }
++}
++
++void LvglGif::DropCache() {
++    if (gif_ && gif_->canvas && img_dsc_.data != gif_->canvas && img_dsc_.data != nullptr) {   // back to the decoded canvas first
++        img_dsc_.header.cf = LV_COLOR_FORMAT_ARGB8888;
++        img_dsc_.header.flags = LV_IMAGE_FLAGS_MODIFIABLE;
++        img_dsc_.header.stride = gif_->width * 4;
++        img_dsc_.data = gif_->canvas;
++        img_dsc_.data_size = gif_->width * gif_->height * 4;
++        lv_image_header_cache_drop(&img_dsc_);   // the header (format, stride) changed under the same pointer
++        lv_image_cache_drop(&img_dsc_);
++    }
++    for (uint16_t* f : cache_) heap_caps_free(f);
++    cache_.clear();
++    cache_box_.clear();
++    area_valid_ = false;
++    cache_delay_cs_.clear();
++    cache_complete_ = false;
++    cache_idx_ = 0;
++}
++
++lv_area_t LvglGif::DiffBox(const uint16_t* a, const uint16_t* b, int w, int h) {
++    const hg_perf::Box d = hg_perf::DiffBox(a, b, w, h);
++    return lv_area_t{d.x1, d.y1, d.x2, d.y2};   // empty (x2 < x1) when the frames are the same
++}
++
++bool LvglGif::TakeChangedArea(lv_area_t* out) {
++    const bool ok = area_valid_;
++    if (ok) *out = area_;
++    area_valid_ = false;
++    return ok;
++}
+diff --git a/main/display/lvgl_display/gif/lvgl_gif.h b/main/display/lvgl_display/gif/lvgl_gif.h
+index 17b9afd..0584cfb 100644
+--- a/main/display/lvgl_display/gif/lvgl_gif.h
++++ b/main/display/lvgl_display/gif/lvgl_gif.h
+@@ -5,6 +5,7 @@
+ #include <lvgl.h>
+ #include <memory>
+ #include <functional>
++#include <vector>
+ 
+ /**
+  * C++ implementation of LVGL GIF widget
+@@ -80,6 +81,12 @@ public:
+      */
+     void SetFrameCallback(std::function<void()> callback);
+ 
++    /**
++     * perf-tune.patch: the part of the image that differs from the frame shown before (image coordinates). True with an empty area
++     * (x2 < x1) = nothing changed; false = unknown, redraw it all. Valid from the frame callback; reads and clears it.
++     */
++    bool TakeChangedArea(lv_area_t* out);
++
+ private:
+     // GIF decoder instance
+     gd_GIF* gif_;
+@@ -104,6 +111,21 @@ private:
+     
+     // Frame update callback
+     std::function<void()> frame_callback_;
++
++    // perf-tune.patch: decoded frames kept as RGB565 in PSRAM, so a looping GIF is decoded once and then only shown
++    void CacheFrame();                 // convert the canvas (the frame just decoded) into a cached RGB565 frame
++    void ShowCached(size_t index);     // point the image descriptor at a cached frame
++    void DropCache();
++    std::vector<uint16_t*> cache_;
++    std::vector<uint16_t> cache_delay_cs_;
++    bool cache_on_ = true;             // false once a frame could not be cached (no memory, transparency)
++    bool cache_complete_ = false;      // every frame of the loop is cached
++    size_t cache_idx_ = 0;
++    std::vector<lv_area_t> cache_box_;   // per cached frame: what differs from the frame before it in the loop
++    bool area_valid_ = false;
++    lv_area_t area_ = {};
++    bool skip_diff_ = false;             // the next frame does not follow the one on screen (loop delay)
++    static lv_area_t DiffBox(const uint16_t* a, const uint16_t* b, int w, int h);
+     
+     /**
+      * Update to next frame
+diff --git a/sdkconfig b/sdkconfig
+index e86edb3..4755dc9 100644
+--- a/sdkconfig
++++ b/sdkconfig
+@@ -1254,7 +1254,7 @@ CONFIG_SR_VADN_WEBRTC=y
+ # CONFIG_SR_WN_WN9L_NIHAOXIAOZHI_TTS3 is not set
+ # default:
+ # CONFIG_SR_WN_WN9_ALEXA is not set
+-CONFIG_SR_WN_WN9_JARVIS_TTS=y
++# CONFIG_SR_WN_WN9_JARVIS_TTS is not set
+ # default:
+ # CONFIG_SR_WN_WN9_COMPUTER_TTS is not set
+ # default:
+diff --git a/sdkconfig.defaults.cores3-k151 b/sdkconfig.defaults.cores3-k151
+index d233878..87e888c 100644
+--- a/sdkconfig.defaults.cores3-k151
++++ b/sdkconfig.defaults.cores3-k151
+@@ -13,7 +13,7 @@ CONFIG_LANGUAGE_EN_US=y
+ # headphone-girl v3 wake words:
+ #   "Hey Nous-Girl" (primary) and optional "Hey YuB" = MultiNet7 English custom phrases
+ #   "Jarvis" (say "Hey Jarvis") = prebuilt WakeNet9, runs alongside (hybrid)
+-CONFIG_SR_WN_WN9_JARVIS_TTS=y
++# CONFIG_SR_WN_WN9_JARVIS_TTS is not set
+ # CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS is not set
+ # CONFIG_SR_WN_WN9_HIFAIRY_TTS2 is not set
+ # CONFIG_SR_MN_EN_NONE is not set

@@ -1,0 +1,752 @@
+diff --git a/main/boards/m5stack/core-s3/hg_timer_logic.h b/main/boards/m5stack/core-s3/hg_timer_logic.h
+new file mode 100644
+index 0000000..c1398cf
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_timer_logic.h
+@@ -0,0 +1,376 @@
++// Focus-timer overlay, pure logic (no ESP-IDF, no LVGL): the URL she polls, the reply parser, the clock text,
++// and the Tracker that decides what to show and when to alert. Host-tested (deploy/robot/nous-girl-build/host-tests).
++// AI-drafted (Claude Sonnet 5.5); human review pending.
++//
++// The Pi answers GET /xiaozhi/apps/focus-timer with a flat JSON object:
++//   {"state":"running","remaining_s":1477,"duration_s":1500,"rev":7,"id":1796000000,"label":"report","finished_ago_s":0}
++// Every number and string in it is untrusted input: bounded, clamped, never trusted to be well formed.
++#pragma once
++
++#include <cctype>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++
++namespace hg_timer {
++
++constexpr size_t kMaxBody = 2048;         // a real reply is ~150 bytes
++constexpr int kMaxSeconds = 180 * 60;     // the server's ceiling
++constexpr int kMaxLabel = 40;
++constexpr int kPollIdleMs = 5000;         // about 5 s, idle or counting (the countdown runs locally between polls)
++constexpr int kPollNearEndMs = 1000;      // the last seconds: catch a stop / finish quickly
++constexpr int kNearEndS = 10;
++constexpr int kBackoffMaxMs = 60000;
++constexpr int kLateAlertMaxS = 120;       // a timer that ended longer ago than this is never alerted (reboot, long outage)
++constexpr int kAlertShowMs = 20000;
++
++enum class State { kIdle, kRunning, kStopped, kFinished };
++
++struct Snapshot {
++    State state = State::kIdle;
++    int remaining_s = 0;
++    int duration_s = 0;
++    uint32_t rev = 0;         // changes on every save; NOT an identity (a finished timer is saved 2-3 more times)
++    uint32_t id = 0;          // identity of one timer: its start time in epoch seconds (stable until the next start)
++    int finished_ago_s = 0;
++    std::string label;        // printable ASCII, at most kMaxLabel
++};
++
++// "http://host[:port]/xiaozhi/ota/" -> "http://host[:port]". Only plain http to a bare host or IPv4 (the Pi on the
++// LAN): an https cloud URL (the stock default), an empty URL, userinfo ("a@b"), or anything odd gives false, so she
++// never sends a request to a server the owner did not point her at.
++inline bool BaseFromOtaUrl(const std::string& ota, std::string* base) {
++    static const char kScheme[] = "http://";
++    const size_t n = sizeof(kScheme) - 1;
++    if (ota.size() <= n || ota.size() > 300 || ota.compare(0, n, kScheme) != 0) return false;
++    size_t end = ota.find_first_of("/?#", n);
++    if (end == std::string::npos) end = ota.size();
++    const std::string auth = ota.substr(n, end - n);
++    if (auth.empty() || auth.size() > 100) return false;
++    size_t colon = auth.find(':');
++    const std::string host = auth.substr(0, colon);
++    if (host.empty() || host.front() == '.' || host.front() == '-') return false;
++    for (unsigned char c : host) {
++        if (!(std::isalnum(c) || c == '.' || c == '-')) return false;
++    }
++    if (colon != std::string::npos) {
++        const std::string port = auth.substr(colon + 1);
++        if (port.empty() || port.size() > 5) return false;
++        for (unsigned char c : port) if (c < '0' || c > '9') return false;
++        const long p = std::strtol(port.c_str(), nullptr, 10);
++        if (p < 1 || p > 65535) return false;
++    }
++    *base = ota.substr(0, end);
++    return true;
++}
++
++inline std::string FocusUrl(const std::string& base) { return base + "/xiaozhi/apps/focus-timer"; }
++
++// Boot settle: the overlay does nothing (no poll, no LVGL object, no NVS, no chime) until the robot has been up this
++// long AND is idle. Activation, the AFE / wake-word init and the codec bring-up all finish in the first ~10 s; the
++// first build of this overlay ran during them and crashed (docs/nous-girl-firmware.md section 10).
++constexpr int64_t kBootSettleMs = 30000;
++inline bool BootSettled(int64_t uptime_ms, bool idle) { return idle && uptime_ms >= kBootSettleMs; }
++
++// "http://host[:port]/path" (already vetted by BaseFromOtaUrl) -> host, port, path. false for anything else.
++inline bool SplitHttpUrl(const std::string& url, std::string* host, int* port, std::string* path) {
++    static const char kScheme[] = "http://";
++    const size_t n = sizeof(kScheme) - 1;
++    if (url.size() <= n || url.compare(0, n, kScheme) != 0) return false;
++    size_t slash = url.find('/', n);
++    if (slash == std::string::npos) slash = url.size();
++    const std::string auth = url.substr(n, slash - n);
++    const size_t colon = auth.find(':');
++    *host = auth.substr(0, colon);
++    *port = 80;
++    if (colon != std::string::npos) {
++        const long p = std::strtol(auth.c_str() + colon + 1, nullptr, 10);
++        if (p < 1 || p > 65535) return false;
++        *port = static_cast<int>(p);
++    }
++    *path = slash < url.size() ? url.substr(slash) : "/";
++    return !host->empty();
++}
++
++// The request she sends on a plain socket. HTTP/1.0 + Connection: close: the Pi answers with a Content-Length body
++// (never chunked) and closes, so "read until EOF" is the whole protocol.
++inline std::string BuildRequest(const std::string& host, int port, const std::string& path, const std::string& device_id) {
++    std::string r = "GET " + path + " HTTP/1.0\r\nHost: " + host;
++    if (port != 80) r += ":" + std::to_string(port);
++    r += "\r\nAccept: application/json\r\nConnection: close\r\n";
++    if (!device_id.empty()) r += "Device-Id: " + device_id + "\r\n";
++    return r + "\r\n";
++}
++
++// A raw HTTP/1.x reply (status line, headers, body) -> the body, only for a 200 whose body is complete.
++inline bool SplitHttpReply(const char* raw, size_t n, const char** body, size_t* body_len) {
++    if (n < 13 || std::memcmp(raw, "HTTP/", 5) != 0 || std::memcmp(raw + 8, " 200", 4) != 0 ||
++        (raw[12] != ' ' && raw[12] != '\r')) return false;
++    size_t end = 0;
++    for (size_t i = 0; i + 3 < n && i < 1024; ++i) {
++        if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n') { end = i + 4; break; }
++    }
++    if (end == 0) return false;
++    std::string lower;
++    for (size_t i = 0; i < end; ++i) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(raw[i])));
++    if (lower.find("transfer-encoding") != std::string::npos) return false;   // we asked for 1.0; never decode chunks
++    const size_t cl = lower.find("\r\ncontent-length:");
++    if (cl != std::string::npos) {
++        const long want = std::strtol(lower.c_str() + cl + 17, nullptr, 10);
++        if (want < 0 || static_cast<size_t>(want) != n - end) return false;   // truncated (or trailing junk)
++    }
++    *body = raw + end;
++    *body_len = n - end;
++    return true;
++}
++
++namespace detail {
++
++struct Cursor {
++    const char* p;
++    const char* end;
++    void Ws() { while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p; }
++    bool Eat(char c) { Ws(); if (p < end && *p == c) { ++p; return true; } return false; }
++};
++
++// A JSON string into printable ASCII (anything else, including \uXXXX, becomes '?'); capped at max_out chars
++// but fully consumed. false on a malformed or unterminated string.
++inline bool ReadString(Cursor* c, std::string* out, size_t max_out) {
++    if (!c->Eat('"')) return false;
++    out->clear();
++    auto put = [&](char ch) {
++        if (out->size() < max_out) out->push_back((ch >= 0x20 && ch < 0x7f) ? ch : '?');
++    };
++    while (c->p < c->end) {
++        unsigned char ch = static_cast<unsigned char>(*c->p++);
++        if (ch == '"') return true;
++        if (ch < 0x20) return false;
++        if (ch != '\\') { put(static_cast<char>(ch)); continue; }
++        if (c->p >= c->end) return false;
++        char e = *c->p++;
++        switch (e) {
++            case '"': case '\\': case '/': put(e); break;
++            case 'n': case 't': case 'r': case 'b': case 'f': put(' '); break;
++            case 'u':
++                for (int i = 0; i < 4; ++i) {
++                    if (c->p >= c->end || !std::isxdigit(static_cast<unsigned char>(*c->p))) return false;
++                    ++c->p;
++                }
++                put('?');
++                break;
++            default: return false;
++        }
++    }
++    return false;
++}
++
++inline bool ReadNumber(Cursor* c, double* out) {
++    c->Ws();
++    const char* s = c->p;
++    if (c->p < c->end && *c->p == '-') ++c->p;
++    const char* digits = c->p;
++    while (c->p < c->end && (std::isdigit(static_cast<unsigned char>(*c->p)) || *c->p == '.' || *c->p == 'e' ||
++                             *c->p == 'E' || *c->p == '+' || *c->p == '-')) ++c->p;
++    if (c->p == digits || c->p - s > 32) return false;
++    std::string text(s, c->p);
++    char* tail = nullptr;
++    double v = std::strtod(text.c_str(), &tail);
++    if (tail == nullptr || *tail != '\0' || !std::isfinite(v)) return false;
++    *out = v;
++    return true;
++}
++
++inline int Clamp(double v, int lo, int hi) {
++    if (v < lo) return lo;
++    if (v > hi) return hi;
++    return static_cast<int>(v);
++}
++
++}  // namespace detail
++
++// Parse the reply. False (and *out untouched) for anything that is not a flat JSON object with a known "state";
++// unknown keys are ignored, nested values are refused.
++inline bool ParseSnapshot(const char* body, size_t n, Snapshot* out) {
++    if (body == nullptr || n == 0 || n > kMaxBody) return false;
++    detail::Cursor c{body, body + n};
++    if (!c.Eat('{')) return false;
++    Snapshot s;
++    bool have_state = false;
++    if (!c.Eat('}')) {
++        for (;;) {
++            std::string key;
++            if (!detail::ReadString(&c, &key, 32) || !c.Eat(':')) return false;
++            c.Ws();
++            if (c.p >= c.end) return false;
++            if (*c.p == '"') {
++                std::string v;
++                if (!detail::ReadString(&c, &v, key == "label" ? kMaxLabel : 16)) return false;
++                if (key == "state") {
++                    if (v == "idle") s.state = State::kIdle;
++                    else if (v == "running") s.state = State::kRunning;
++                    else if (v == "stopped") s.state = State::kStopped;
++                    else if (v == "finished") s.state = State::kFinished;
++                    else return false;
++                    have_state = true;
++                } else if (key == "label") {
++                    s.label = v;
++                }
++            } else if (*c.p == '{' || *c.p == '[') {
++                return false;
++            } else if (*c.p == 't' || *c.p == 'f' || *c.p == 'n') {
++                const char* lits[] = {"true", "false", "null"};
++                bool ok = false;
++                for (const char* l : lits) {
++                    size_t len = std::strlen(l);
++                    if (static_cast<size_t>(c.end - c.p) >= len && std::memcmp(c.p, l, len) == 0) { c.p += len; ok = true; break; }
++                }
++                if (!ok) return false;
++            } else {
++                double v = 0;
++                if (!detail::ReadNumber(&c, &v)) return false;
++                if (key == "remaining_s") s.remaining_s = detail::Clamp(v, 0, kMaxSeconds);
++                else if (key == "duration_s") s.duration_s = detail::Clamp(v, 0, kMaxSeconds);
++                else if (key == "finished_ago_s") s.finished_ago_s = detail::Clamp(v, 0, 86400);
++                else if (key == "rev") s.rev = static_cast<uint32_t>(detail::Clamp(v, 0, 2147483647));
++                else if (key == "id") s.id = static_cast<uint32_t>(detail::Clamp(v, 0, 2147483647));
++            }
++            if (c.Eat(',')) continue;
++            if (c.Eat('}')) break;
++            return false;
++        }
++    }
++    c.Ws();
++    if (c.p != c.end || !have_state) return false;
++    *out = s;
++    return true;
++}
++
++// "24:37", "5:09", "1:05:09". Negative counts as 0; over the ceiling is clamped. buf needs 12 bytes.
++inline void FormatClock(int seconds, char* buf, size_t n) {
++    if (seconds < 0) seconds = 0;
++    if (seconds > kMaxSeconds) seconds = kMaxSeconds;
++    const int h = seconds / 3600, m = (seconds / 60) % 60, s = seconds % 60;
++    if (h > 0) std::snprintf(buf, n, "%d:%02d:%02d", h, m, s);
++    else std::snprintf(buf, n, "%d:%02d", m, s);
++}
++
++// Share of the time that is LEFT, 0..100, for the progress bar.
++inline int PercentLeft(int remaining_s, int duration_s) {
++    if (duration_s <= 0 || remaining_s <= 0) return 0;
++    if (remaining_s >= duration_s) return 100;
++    return static_cast<int>((static_cast<int64_t>(remaining_s) * 100 + duration_s / 2) / duration_s);
++}
++
++enum class View { kHidden, kRunning, kAlert };
++
++struct Frame {
++    View view = View::kHidden;
++    int remaining_s = 0;
++    int duration_s = 0;
++    std::string label;
++    bool alert_now = false;      // true exactly once per timer, on the tick that starts the alert
++    uint32_t alert_id = 0;       // with alert_now: the timer id to remember across a reboot
++};
++
++// What to show and when to alert, from snapshots (every few seconds) and the clock (every second).
++// Single-threaded: the caller serializes calls. Time is a monotonic millisecond clock.
++class Tracker {
++public:
++    // The id of the last timer that alerted, restored from flash at boot (0 = none).
++    void SetAlertedId(uint32_t id) { alerted_id_ = id; }
++    uint32_t alerted_id() const { return alerted_id_; }
++
++    void OnSnapshot(const Snapshot& s, int64_t now_ms) {
++        errors_ = 0;
++        switch (s.state) {
++            case State::kRunning:
++                if (s.id == 0 || s.id == alerted_id_) return;   // no identity, or already alerted (our clock ran a little fast)
++                mode_ = View::kRunning;
++                id_ = s.id;
++                duration_s_ = s.duration_s;
++                label_ = s.label;
++                deadline_ms_ = now_ms + static_cast<int64_t>(s.remaining_s) * 1000;
++                pending_ = false;
++                break;
++            case State::kFinished:
++                if (s.id == 0) return;                          // no identity: it could never be alerted once
++                if (s.id == alerted_id_) {
++                    if (mode_ == View::kRunning) mode_ = View::kHidden;
++                } else if (s.finished_ago_s <= kLateAlertMaxS) {
++                    id_ = s.id;
++                    duration_s_ = s.duration_s;
++                    label_ = s.label;
++                    pending_ = true;
++                } else if (mode_ == View::kRunning) {
++                    mode_ = View::kHidden;
++                }
++                break;
++            case State::kIdle:
++            case State::kStopped:
++                if (mode_ == View::kRunning) mode_ = View::kHidden;
++                pending_ = false;
++                break;
++        }
++    }
++
++    void OnPollFailed() { if (errors_ < 20) ++errors_; }   // the countdown keeps running on the local clock
++
++    // The server is not set (or not usable): nothing is shown, no countdown is kept.
++    void Clear() { if (mode_ == View::kRunning) mode_ = View::kHidden; pending_ = false; errors_ = 0; }
++
++    void DismissAlert() { if (mode_ == View::kAlert) mode_ = View::kHidden; }
++
++    Frame Tick(int64_t now_ms) {
++        Frame f;
++        if (mode_ == View::kRunning && now_ms >= deadline_ms_) pending_ = true;
++        if (pending_) {
++            pending_ = false;
++            if (id_ != alerted_id_) {
++                alerted_id_ = id_;
++                mode_ = View::kAlert;
++                alert_until_ms_ = now_ms + kAlertShowMs;
++                f.alert_now = true;
++                f.alert_id = id_;
++            } else if (mode_ == View::kRunning) {
++                mode_ = View::kHidden;
++            }
++        }
++        if (mode_ == View::kAlert && now_ms >= alert_until_ms_ && !f.alert_now) mode_ = View::kHidden;
++        f.view = mode_;
++        f.duration_s = duration_s_;
++        f.label = label_;
++        if (mode_ == View::kRunning) {
++            const int64_t left = deadline_ms_ - now_ms;
++            f.remaining_s = left > 0 ? static_cast<int>((left + 999) / 1000) : 0;
++        }
++        return f;
++    }
++
++    // Milliseconds until the next poll: ~5 s; every second in the last seconds of a countdown; backing off
++    // (10, 20, 40, 60 s) while the Pi does not answer.
++    int NextPollDelayMs(int64_t now_ms) const {
++        if (errors_ > 0) {
++            const int64_t d = static_cast<int64_t>(kPollIdleMs) << (errors_ < 4 ? errors_ : 4);
++            return static_cast<int>(d < kBackoffMaxMs ? d : kBackoffMaxMs);
++        }
++        if (mode_ == View::kRunning && deadline_ms_ - now_ms <= static_cast<int64_t>(kNearEndS) * 1000) return kPollNearEndMs;
++        return kPollIdleMs;
++    }
++
++private:
++    View mode_ = View::kHidden;
++    uint32_t id_ = 0;
++    uint32_t alerted_id_ = 0;
++    int duration_s_ = 0;
++    std::string label_;
++    int64_t deadline_ms_ = 0;
++    int64_t alert_until_ms_ = 0;
++    bool pending_ = false;
++    int errors_ = 0;
++};
++
++}  // namespace hg_timer
+diff --git a/main/boards/m5stack/core-s3/hg_timer_overlay.cc b/main/boards/m5stack/core-s3/hg_timer_overlay.cc
+new file mode 100644
+index 0000000..ed2bae7
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_timer_overlay.cc
+@@ -0,0 +1,290 @@
++// Focus-timer overlay (see hg_timer_overlay.h). One low-priority task does everything once a second:
++//   * about every 5 s (every 1 s in the last 10 s of a countdown, backing off while the Pi is silent) one short
++//     plain-HTTP GET, only while she is idle, so it never competes with a conversation or the wake word;
++//   * the countdown runs on the local clock between polls, so it keeps ticking if the Pi is briefly unreachable;
++//   * the badge / alert objects live on lv_layer_top() (above the Fairy face and the classic face), in the top-left
++//     corner, which is empty in both faces; "Time's up" is centred and hides on a tap or after 20 s.
++// Alert-once is the Tracker's job (keyed on the timer's id, remembered in NVS so a reboot never repeats it).
++#include "hg_timer_overlay.h"
++#include "hg_timer_logic.h"
++#include "hg_settings.h"
++
++#include <esp_log.h>
++#include <esp_timer.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++#include <lvgl.h>
++
++#include <atomic>
++#include <string>
++#include <utility>
++
++#include <errno.h>
++#include <fcntl.h>
++#include <netdb.h>
++#include <sys/select.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include "application.h"
++#include "assets/lang_config.h"
++#include "display/display.h"
++#include "settings.h"
++#include "system_info.h"
++
++#define TAG "HgTimer"
++
++namespace hg_timer {
++namespace {
++
++Display* g_display = nullptr;
++Hooks g_hooks;
++TaskHandle_t g_task = nullptr;
++std::atomic<bool> g_alert_shown{false};
++std::atomic<bool> g_dismiss{false};
++
++// LVGL objects: created and deleted only under the display lock, by the task.
++lv_obj_t* g_badge = nullptr;
++lv_obj_t* g_badge_text = nullptr;
++lv_obj_t* g_badge_bar = nullptr;
++lv_obj_t* g_alert = nullptr;
++lv_obj_t* g_alert_sub = nullptr;
++
++constexpr int kIoTimeoutMs = 2500;
++
++int64_t NowMs() { return esp_timer_get_time() / 1000; }
++
++void MakeBadge() {
++    g_badge = lv_obj_create(lv_layer_top());
++    lv_obj_remove_style_all(g_badge);
++    lv_obj_set_size(g_badge, 82, 32);
++    lv_obj_set_pos(g_badge, 4, 4);
++    lv_obj_set_style_bg_color(g_badge, lv_color_hex(0x1B1F3B), 0);
++    lv_obj_set_style_bg_opa(g_badge, LV_OPA_80, 0);
++    lv_obj_set_style_radius(g_badge, 8, 0);
++    lv_obj_remove_flag(g_badge, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_remove_flag(g_badge, LV_OBJ_FLAG_CLICKABLE);   // taps belong to the board's touch poll
++    g_badge_text = lv_label_create(g_badge);
++    lv_obj_set_style_text_font(g_badge_text, &lv_font_montserrat_16, 0);
++    lv_obj_set_style_text_color(g_badge_text, lv_color_white(), 0);
++    lv_obj_align(g_badge_text, LV_ALIGN_TOP_MID, 0, 3);
++    g_badge_bar = lv_bar_create(g_badge);
++    lv_obj_set_size(g_badge_bar, 70, 4);
++    lv_obj_align(g_badge_bar, LV_ALIGN_BOTTOM_MID, 0, -3);
++    lv_bar_set_range(g_badge_bar, 0, 100);
++    lv_obj_set_style_bg_color(g_badge_bar, lv_color_hex(0x4A5080), LV_PART_MAIN);
++    lv_obj_set_style_bg_color(g_badge_bar, lv_color_hex(0xF5A623), LV_PART_INDICATOR);
++}
++
++void MakeAlert() {
++    g_alert = lv_obj_create(lv_layer_top());
++    lv_obj_remove_style_all(g_alert);
++    lv_obj_set_size(g_alert, 250, 84);
++    lv_obj_align(g_alert, LV_ALIGN_CENTER, 0, 0);
++    lv_obj_set_style_bg_color(g_alert, lv_color_hex(0xF5A623), 0);
++    lv_obj_set_style_bg_opa(g_alert, LV_OPA_COVER, 0);
++    lv_obj_set_style_radius(g_alert, 16, 0);
++    lv_obj_remove_flag(g_alert, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_remove_flag(g_alert, LV_OBJ_FLAG_CLICKABLE);
++    lv_obj_t* title = lv_label_create(g_alert);
++    lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
++    lv_obj_set_style_text_color(title, lv_color_hex(0x1B1F3B), 0);
++    lv_label_set_text(title, "Time's up");
++    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 12);
++    g_alert_sub = lv_label_create(g_alert);
++    lv_obj_set_style_text_font(g_alert_sub, &lv_font_montserrat_16, 0);
++    lv_obj_set_style_text_color(g_alert_sub, lv_color_hex(0x1B1F3B), 0);
++    lv_label_set_long_mode(g_alert_sub, LV_LABEL_LONG_DOT);
++    lv_obj_set_width(g_alert_sub, 230);
++    lv_obj_set_style_text_align(g_alert_sub, LV_TEXT_ALIGN_CENTER, 0);
++    lv_obj_align(g_alert_sub, LV_ALIGN_BOTTOM_MID, 0, -10);
++}
++
++void DeleteAll() {
++    if (g_badge) { lv_obj_delete(g_badge); g_badge = g_badge_text = g_badge_bar = nullptr; }
++    if (g_alert) { lv_obj_delete(g_alert); g_alert = g_alert_sub = nullptr; }
++}
++
++// Draw one frame. Under the display lock. Settings covers the screen, so the badge steps aside while it is open.
++void Render(const Frame& f) {
++    if (f.view == View::kHidden && !g_badge && !g_alert) return;   // the usual case: nothing to draw, no lock
++    DisplayLockGuard lock(g_display);
++    const bool settings = hg_settings::IsOpen();
++    if (f.view == View::kRunning && !settings) {
++        if (g_alert) { lv_obj_delete(g_alert); g_alert = g_alert_sub = nullptr; }
++        if (!g_badge) {   // created once; later frames touch only the label and the bar (the small badge area)
++            MakeBadge();
++            lv_obj_move_foreground(g_badge);
++        }
++        char text[16];
++        FormatClock(f.remaining_s, text, sizeof(text));
++        if (std::string(lv_label_get_text(g_badge_text)) != text) lv_label_set_text(g_badge_text, text);
++        lv_bar_set_value(g_badge_bar, PercentLeft(f.remaining_s, f.duration_s), LV_ANIM_OFF);
++    } else if (f.view == View::kAlert && !settings) {
++        if (g_badge) { lv_obj_delete(g_badge); g_badge = g_badge_text = g_badge_bar = nullptr; }
++        if (!g_alert) {
++            MakeAlert();
++            lv_label_set_text(g_alert_sub, f.label.empty() ? "Your focus timer is done" : f.label.c_str());
++            lv_obj_move_foreground(g_alert);
++        }
++    } else {
++        DeleteAll();
++    }
++}
++
++bool ReadBaseUrl(std::string* url) {
++    Settings s("wifi", false);
++    std::string base;
++    if (!BaseFromOtaUrl(s.GetString("ota_url"), &base)) return false;
++    *url = FocusUrl(base);
++    return true;
++}
++
++// One short GET on a plain lwIP socket, in this task: no helper task, no callbacks, nothing that outlives the call.
++// (The first build used the ml307 HttpClient, whose receive task can still be running a callback into the client when
++// the caller destroys it: a use-after-free that crash-looped the robot. See docs/nous-girl-firmware.md section 10.)
++// true and *snap filled on a good answer.
++bool Poll(const std::string& url, Snapshot* snap) {
++    std::string host, path;
++    int port = 0;
++    if (!SplitHttpUrl(url, &host, &port, &path)) return false;
++    struct addrinfo hints = {};
++    hints.ai_family = AF_INET;
++    hints.ai_socktype = SOCK_STREAM;
++    struct addrinfo* res = nullptr;
++    if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0 || res == nullptr) return false;
++    const int fd = socket(res->ai_family, res->ai_socktype, 0);
++    if (fd < 0) { freeaddrinfo(res); return false; }
++    bool ok = false;
++    std::string raw;
++    do {
++        struct timeval tv = {kIoTimeoutMs / 1000, (kIoTimeoutMs % 1000) * 1000};
++        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++        // connect with a bound: non-blocking connect, then wait for writable
++        const int fl = fcntl(fd, F_GETFL, 0);
++        fcntl(fd, F_SETFL, fl | O_NONBLOCK);
++        if (connect(fd, res->ai_addr, res->ai_addrlen) != 0 && errno != EINPROGRESS) break;
++        fd_set wset;
++        FD_ZERO(&wset);
++        FD_SET(fd, &wset);
++        if (select(fd + 1, nullptr, &wset, nullptr, &tv) <= 0) break;
++        int err = 0;
++        socklen_t el = sizeof(err);
++        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) != 0 || err != 0) break;
++        fcntl(fd, F_SETFL, fl);
++        const std::string req = BuildRequest(host, port, path, SystemInfo::GetMacAddress());
++        if (send(fd, req.data(), req.size(), 0) != static_cast<int>(req.size())) break;
++        char buf[512];
++        const int64_t deadline = NowMs() + 2 * kIoTimeoutMs;
++        while (raw.size() <= kMaxBody + 1024 && NowMs() < deadline) {
++            const int n = recv(fd, buf, sizeof(buf), 0);
++            if (n < 0) break;           // timeout or error: a partial reply is never used
++            if (n == 0) { ok = true; break; }   // the Pi closed: that is the end of the reply
++            raw.append(buf, static_cast<size_t>(n));
++        }
++    } while (false);
++    close(fd);
++    freeaddrinfo(res);
++    const char* body = nullptr;
++    size_t body_len = 0;
++    return ok && SplitHttpReply(raw.data(), raw.size(), &body, &body_len) && body_len <= kMaxBody &&
++           ParseSnapshot(body, body_len, snap);
++}
++
++void Chime() {
++    // PlaySound belongs to the main task; and never over a conversation (idle only).
++    Application::GetInstance().Schedule([]() {
++        if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle)
++            Application::GetInstance().PlaySound(Lang::Sounds::OGG_SUCCESS);
++    });
++}
++
++void Task(void*) {
++    // Boot settle: touch nothing (network, NVS, LVGL, audio) until activation, the AFE / wake-word init and the codec
++    // bring-up are long done and she is idle. From then on a conversation only pauses the polling, never the guard.
++    // (Uptime first, so Application::GetInstance() is not even touched while the board is still being constructed.)
++    while (NowMs() < kBootSettleMs ||
++           !BootSettled(NowMs(), Application::GetInstance().GetDeviceState() == kDeviceStateIdle))
++        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
++    ESP_LOGI(TAG, "boot settled, overlay running (stack high water %u bytes free)",
++             (unsigned)uxTaskGetStackHighWaterMark(nullptr));
++    Tracker tracker;
++    {
++        Settings hg("hg", false);
++        tracker.SetAlertedId(static_cast<uint32_t>(hg.GetInt("tm_alert", 0)));
++    }
++    std::string url;
++    int64_t next_url_ms = 0, next_poll_ms = 0, next_chime_ms = 0;
++    int chimes_left = 0;
++    bool led_on = false;
++    for (;;) {
++        const int64_t now = NowMs();
++        if (g_dismiss.exchange(false)) tracker.DismissAlert();
++
++        if (now >= next_url_ms) {            // re-read the saved server every 30 s (set in Settings, no reboot)
++            if (!ReadBaseUrl(&url)) url.clear();
++            next_url_ms = now + 30000;
++        }
++        if (url.empty()) {
++            tracker.Clear();
++        } else if (now >= next_poll_ms) {
++            if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
++                Snapshot snap;
++                if (Poll(url, &snap)) tracker.OnSnapshot(snap, NowMs());
++                else tracker.OnPollFailed();
++            }
++            next_poll_ms = NowMs() + tracker.NextPollDelayMs(NowMs());
++        }
++
++        const Frame f = tracker.Tick(NowMs());
++        if (f.alert_now) {
++            ESP_LOGI(TAG, "timer %u is up", (unsigned)f.alert_id);
++            {
++                Settings hg("hg", true);
++                hg.SetInt("tm_alert", static_cast<int32_t>(f.alert_id));
++            }
++            chimes_left = 3;
++            next_chime_ms = 0;
++        }
++        const bool alerting = f.view == View::kAlert;
++        g_alert_shown.store(alerting);
++        if (alerting && chimes_left > 0 && NowMs() >= next_chime_ms) {
++            --chimes_left;
++            next_chime_ms = NowMs() + 4000;
++            Chime();
++        }
++        if (!alerting) chimes_left = 0;
++        if (alerting != led_on) {
++            led_on = alerting;
++            if (g_hooks.led_alert) g_hooks.led_alert(alerting);
++        }
++        if (g_display != nullptr) Render(f);
++
++        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));   // a tap wakes it early
++    }
++}
++
++}  // namespace
++
++bool AlertShown() { return g_alert_shown.load(); }
++
++void DismissAlert() {
++    if (!g_alert_shown.load()) return;
++    g_dismiss.store(true);
++    if (g_task != nullptr) xTaskNotifyGive(g_task);
++}
++
++void Start(Display* display, Hooks hooks) {
++    if (g_task != nullptr) return;
++    g_display = display;
++    g_hooks = std::move(hooks);
++    // Lowest app priority. The stack must be internal RAM: the task reads/writes NVS, and a flash operation disables the
++    // cache, which makes a PSRAM stack unreachable. The HTTP client and its 4 KB receive task are gone, which is the real saving.
++    if (xTaskCreate(Task, "hg_timer", 6144, nullptr, 1, &g_task) != pdPASS) {
++        ESP_LOGE(TAG, "could not start the timer task");
++        g_task = nullptr;
++    }
++}
++
++}  // namespace hg_timer
+diff --git a/main/boards/m5stack/core-s3/hg_timer_overlay.h b/main/boards/m5stack/core-s3/hg_timer_overlay.h
+new file mode 100644
+index 0000000..22df57f
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_timer_overlay.h
+@@ -0,0 +1,27 @@
++// Focus-timer overlay: a countdown badge over her face while the Pi's focus timer runs, and a local alert
++// (chime, "Time's up", LED pulse) when it ends. Polls GET <Pi>/xiaozhi/apps/focus-timer over plain HTTP (a plain lwIP socket in the overlay task).
++// The decisions live in hg_timer_logic.h (host-tested); this file is the ESP-IDF / LVGL glue.
++// AI-drafted (Claude Sonnet 5.5); human review pending.
++#pragma once
++
++#include <functional>
++
++class Display;
++
++namespace hg_timer {
++
++struct Hooks {
++    std::function<void(bool on)> led_alert;   // pulse her LEDs (on) / give them back to the state colours (off)
++};
++
++// Create the low-priority poll task. Call once after the display exists. The task idles (no network, NVS, LVGL or
++// audio) until the robot has been up kBootSettleMs and is idle, so it can never run during boot or audio init. Shows nothing until a plain-http
++// server URL is saved (the stock https cloud default is never polled).
++void Start(Display* display, Hooks hooks);
++
++// True while "Time's up" is on screen.
++bool AlertShown();
++// A tap: hide the alert now (and stop its chimes / LED). Safe from any task; no-op when none is shown.
++void DismissAlert();
++
++}  // namespace hg_timer
+diff --git a/main/boards/m5stack/core-s3/m5stack_core_s3.cc b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
+index 837e369..1c98ee4 100644
+--- a/main/boards/m5stack/core-s3/m5stack_core_s3.cc
++++ b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
+@@ -37,6 +37,7 @@
+ #include "hg_follow_tool.h"   // v3.6.3 voice switch for follow faces
+ #include "hg_dj_logic.h"   // v3.6.7-dj tap vs swipe, DJ buttons
+ #include "hg_meme_overlay.h"   // v3.6.7-dj6 full-screen meme (self.screen.show_image)
++#include "hg_timer_overlay.h"  // focus-timer badge + alert (polls the Pi)
+ #include <cJSON.h>
+ #include <esp_heap_caps.h>
+ #include <esp_random.h>
+@@ -796,6 +797,11 @@ private:
+             hg_meme::Dismiss("tap");
+             what = "hide meme";
+         }
++        // focus timer: while "Time's up" shows, a tap only dismisses it (chime and LED stop with it).
++        else if (hg_timer::AlertShown() && g.kind != hg_gesture::kNone) {
++            hg_timer::DismissAlert();
++            what = "dismiss timer alert";
++        }
+         else if (hg_settings::IsOpen()) what = "settings open (LVGL)";
+         else if (menu_open_.load()) what = "menu open (LVGL)";
+         else switch (g.kind) {
+@@ -1082,6 +1088,16 @@ public:
+             hg_settings::Init(GetDisplay(), std::move(h));
+             hg_settings::RegisterTools();
+         }
++        // Focus timer: countdown badge over her face + local alert at zero (polls the Pi's /xiaozhi/apps/focus-timer).
++        {
++            hg_timer::Hooks th;
++            th.led_alert = [this](bool on) {
++                if (fairy_led_ == nullptr) return;
++                if (on) fairy_led_->ApplyLight("cycle", "#FF8800", "", "breathe", true, 100);
++                else fairy_led_->ApplyLight("normal", "", "", "", false, 100);   // back to the state colours
++            };
++            hg_timer::Start(GetDisplay(), std::move(th));
++        }
+         // headphone-girl v3.5: vowel lip sync, talking lights, party face
+         hg_lip::Start();
+         hg_eq_task::Start();   // v3.6.7-dj2: idle until the DJ screen shows

@@ -1,0 +1,89 @@
+<div class="card-body p-3" data-memory-card>
+  <div class="text-xs text-base-content/60 mb-1 px-1">Hermes memory <span class="text-base-content/40">(what the robot remembers; Hermes sees MEMORY and USER in every conversation)</span></div>
+
+  {% if error %}<div class="alert alert-warning dotty-alert mb-2" data-memory-error>{{ error }}</div>{% endif %}
+  {% if notice %}<div class="alert alert-success dotty-alert mb-2" data-memory-notice>{{ notice }}</div>{% endif %}
+
+  {% if compressed %}
+  <div class="alert dotty-alert mb-2 flex-col items-start" data-memory-compressed>
+    <div class="font-semibold">
+      {% if compressed.grew %}Compress made it bigger. Nothing was removed, in case something new was saved meanwhile; restore the backup below to undo.{% else %}Compressed{% endif %}
+      {{ compressed.used_before }} &rarr; {{ compressed.used_after }} of {{ compressed.cap }} characters
+      ({{ compressed.before|length }} &rarr; {{ compressed.after|length }} entries). Backup: <span class="font-mono text-xs">{{ compressed.backup }}</span>
+    </div>
+    <pre class="text-xs whitespace-pre-wrap break-words w-full max-h-64 overflow-y-auto">{% if compressed.diff %}{{ compressed.diff }}{% else %}No change.{% endif %}</pre>
+  </div>
+  {% endif %}
+
+  {% for name, item in views.items() %}
+  <details class="mb-2 border border-base-300 rounded-box" data-memory-target="{{ name }}" {% if open_target == name or (not open_target and loop.first) %}open{% endif %}>
+    <summary class="cursor-pointer px-3 py-2 flex flex-wrap items-center gap-x-3 gap-y-1">
+      <span class="font-semibold text-sm">{{ name }}</span>
+      {% if item.view %}
+      <progress class="progress {% if item.view.used > item.view.cap %}progress-error{% elif item.view.used * 10 >= item.view.cap * 9 %}progress-warning{% else %}progress-primary{% endif %} flex-1 min-w-[5rem] max-w-[10rem]"
+                value="{{ item.view.used }}" max="{{ item.view.cap }}"></progress>
+      <span class="text-xs font-mono whitespace-nowrap" data-usage>{{ item.view.used }} / {{ item.view.cap }}</span>
+      <span class="text-xs text-base-content/50 whitespace-nowrap">{{ item.view.entries|length }} entr{{ 'y' if item.view.entries|length == 1 else 'ies' }}</span>
+      {% endif %}
+    </summary>
+    <div class="px-3 pb-3">
+      {% if item.error %}
+      <div class="alert alert-warning dotty-alert">{{ item.error }}</div>
+      {% else %}
+      {% if not item.view.entries %}<div class="text-xs text-base-content/50 py-2">Nothing stored{% if not item.view.exists %} (no {{ name }}.md yet){% endif %}.</div>{% endif %}
+      <ul class="divide-y divide-base-300">
+        {% for entry in item.view.entries %}
+        <li class="py-2" data-entry="{{ loop.index0 }}">
+          <form hx-post="/ui/pi/actions/memory/edit" hx-target="#pi-memory-card" hx-swap="innerHTML" hx-disabled-elt="find button"
+                class="flex flex-col gap-1">
+            <input type="hidden" name="target" value="{{ name }}">
+            <input type="hidden" name="index" value="{{ loop.index0 }}">
+            <input type="hidden" name="expected_hash" value="{{ item.view.hash }}">
+            <textarea name="text" rows="{{ [2, [8, entry.count('\n') + entry|length // 26 + 1]|min]|max }}" class="textarea textarea-bordered text-sm w-full" required>{{ entry }}</textarea>
+            <div class="flex gap-2">
+              <button type="submit" class="btn btn-primary btn-xs">Save</button>
+              <button type="button" class="btn btn-ghost btn-xs text-error"
+                      hx-post="/ui/pi/actions/memory/delete" hx-target="#pi-memory-card" hx-swap="innerHTML"
+                      hx-confirm="Delete this entry from {{ name }}?">Delete</button>
+            </div>
+          </form>
+        </li>
+        {% endfor %}
+      </ul>
+      {% if name in ("MEMORY", "USER") %}
+      <form hx-post="/ui/pi/actions/memory/compress" hx-target="#pi-memory-card" hx-swap="innerHTML"
+            hx-disabled-elt="find button" hx-indicator="#compress-wait-{{ name }}"
+            hx-confirm="Ask Hermes to consolidate {{ name }}? A backup is made first. This can take a minute." class="mt-2">
+        <input type="hidden" name="target" value="{{ name }}">
+        <button type="submit" class="btn btn-outline btn-xs">Compress with Hermes</button>
+        <span id="compress-wait-{{ name }}" class="htmx-indicator text-xs text-base-content/60">asking Hermes...</span>
+      </form>
+      {% endif %}
+      {% endif %}
+    </div>
+  </details>
+  {% endfor %}
+
+  <details class="border border-base-300 rounded-box" data-memory-backups>
+    <summary class="cursor-pointer px-3 py-2 text-sm font-semibold">Backups <span class="text-xs font-normal text-base-content/50">({{ backups|length }}, newest 20 kept)</span></summary>
+    <div class="px-3 pb-3">
+      {% if backups %}
+      <ul class="divide-y divide-base-300">
+        {% for b in backups %}
+        <li class="py-1.5 flex items-center gap-2" data-backup="{{ b.id }}">
+          <span class="font-mono text-xs break-all flex-1">{{ b.id }}</span>
+          <span class="text-xs text-base-content/50">{{ b.size }} B</span>
+          <form hx-post="/ui/pi/actions/memory/restore" hx-target="#pi-memory-card" hx-swap="innerHTML"
+                hx-confirm="Restore {{ b.target }} from this backup? The current file is backed up first.">
+            <input type="hidden" name="backup_id" value="{{ b.id }}">
+            <button type="submit" class="btn btn-ghost btn-xs">Restore</button>
+          </form>
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <div class="text-xs text-base-content/50 py-1">No backups yet. Compress makes one.</div>
+      {% endif %}
+    </div>
+  </details>
+</div>

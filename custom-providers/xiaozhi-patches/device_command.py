@@ -104,12 +104,30 @@ MCP_CALL_TOOLS = {
     "self.robot.set_led_multi": {"index": int, "red": int, "green": int, "blue": int},
     "self.robot.create_reminder": {"duration_seconds": int, "message": str, "repeat": bool},
     "self.robot.stop_reminder": {"id": int},
+    # Nous-Girl firmware (docs/nous-girl-firmware-tools.json): lights and neck. Not advertised by the
+    # stock robot; the routes refuse them with 409 there (see is_advertised).
+    "self.led.set_color": {"r": int, "g": int, "b": int, "bright": int},
+    "self.led.off": {},
+    "self.led.auto": {},
+    "self.servo.set_angles": {"yaw": int, "pitch": int},
+    # Jenny firmware camera-stream.patch: arm/stop the live camera stream (frames go to /mcp/vision/stream).
+    "self.camera.stream": {"on": bool, "seconds": int, "end_chat": bool},
 }
 _MCP_CALL_REQUIRED = {
     "self.audio_speaker.set_volume": ("volume",),
     "self.screen.set_brightness": ("brightness",),
     "self.screen.set_theme": ("theme",),
     "self.robot.stop_reminder": ("id",),
+    "self.led.set_color": ("r", "g", "b"),
+    "self.servo.set_angles": ("yaw", "pitch"),
+    "self.camera.stream": ("on",),
+}
+# Inclusive (low, high) per argument, from the firmware's own input schema. Only the Nous-Girl tools are
+# enforced here; the stock tools keep passing out-of-range values through so the device's rejection shows.
+_MCP_CALL_RANGES = {
+    "self.led.set_color": {"r": (0, 255), "g": (0, 255), "b": (0, 255), "bright": (0, 100)},
+    "self.servo.set_angles": {"yaw": (-128, 128), "pitch": (3, 87)},
+    "self.camera.stream": {"seconds": (10, 600)},
 }
 MIN_REMINDER_SECONDS = 60
 MAX_REMINDER_MESSAGE = 80
@@ -136,6 +154,9 @@ def validate_mcp_call(tool, arguments):
     for key in _MCP_CALL_REQUIRED.get(tool, ()):
         if key not in arguments:
             return f"argument {key!r} required for {tool}"
+    for key, (low, high) in _MCP_CALL_RANGES.get(tool, {}).items():
+        if key in arguments and not low <= arguments[key] <= high:
+            return f"argument {key!r} must be {low}..{high} for {tool}"
     if tool == "self.robot.create_reminder":
         if arguments.get("duration_seconds", 60) < MIN_REMINDER_SECONDS:
             return f"reminder must be at least {MIN_REMINDER_SECONDS} s"
@@ -144,6 +165,23 @@ def validate_mcp_call(tool, arguments):
         if len(arguments.get("message", "")) > MAX_REMINDER_MESSAGE:
             return "reminder message too long"
     return None
+
+
+def advertised_tools(conn):
+    """Original names of the tools the device listed in its MCP tools/list, or None while unknown (no MCP
+    client on the connection, or the list has not arrived yet)."""
+    mapping = getattr(getattr(conn, "mcp_client", None), "name_mapping", None)
+    if not isinstance(mapping, dict) or not mapping:
+        return None
+    return set(mapping.values()) | set(mapping)
+
+
+def is_advertised(conn, tool: str) -> bool:
+    """False only when the device's tool list is known and lacks `tool`. The admin routes use it to answer 409
+    instead of "ok" for a command the firmware would only answer with "Unknown tool". While the list is
+    unknown the call goes through as before."""
+    names = advertised_tools(conn)
+    return names is None or tool in names
 
 
 async def call_tool(conn, tool: str, arguments: dict) -> int:

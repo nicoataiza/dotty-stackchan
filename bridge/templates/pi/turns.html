@@ -1,0 +1,18 @@
+<div class="card-body p-3" data-turns="{{ turns|length }}">
+  <div class="text-xs text-base-content/60 mb-1 px-1">Recent voice turns <span class="text-base-content/40">(from the Hermes log: what was heard)</span></div>
+  {% if turns %}
+  <ul class="divide-y divide-base-300 max-h-64 overflow-y-auto">
+    {% for t in turns %}
+    <li class="py-1.5">
+      <div class="text-xs text-base-content/50 font-mono">{{ t.ts }}
+        {% if t.seconds is not none %}&middot; {{ t.seconds }}s{% endif %}
+        {% if t.tools %}&middot; {{ t.tools }} tool call{{ 's' if t.tools != 1 }}{% endif %}
+        {% if t.reply_chars is not none %}&middot; {{ t.reply_chars }} chars back{% endif %}</div>
+      <div class="text-sm break-words">&#128488; {{ t.heard }}</div>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <div class="text-xs text-base-content/50 px-1 py-2">No robot turns in the Hermes log yet.</div>
+  {% endif %}
+</div>
