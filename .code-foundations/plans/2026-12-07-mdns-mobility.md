@@ -2,7 +2,7 @@
 **Created:** 2026-12-07
 **Status:** in-progress
 **Started:** 2026-12-07 20:05
-**Current Phase:** 2
+**Current Phase:** 3 (DW-3.4 fix)
 **Complexity:** complex
 **Review cadence:** 2
 **Check-ins:** checkpoints
@@ -326,3 +326,11 @@ Summary: `deploy/pi/wifi-helper.sh` (user unit `stackchan-pi-wifi`, created by i
 - [x] Committed
 Commit: (this commit)
 Summary: `/ui/pi/wifi` card validates once (shared vectors + helper's extra rules), writes the 0600 spool request for the Pi helper and calls `self.wifi.add_network` on the robot through `/xiaozhi/admin/mcp-call` with new `wait: true` (upstream reply futures, 5 s), waking an idle robot via the camera wake path once; shows one result row per device; nothing deployed to the Pi yet (Phase 6).
+
+### Phase 2: Robot address over USB (Gate: Minimal, security-sensitive)
+- [x] BUILD: ops run by the orchestrator with the existing `deploy/robot/set_ota_url.py` (owner's go 2026-12-08)
+- [x] REVIEW: see review file (blocking)
+- [x] Committed
+Commit: (this commit)
+Evidence: backup `~/stackchan-robot-backup/20261208-004715` (dir 700, files 600; holds WiFi passwords, stays local). `--plan` diff: exactly one key changed (`wifi.ota_url` 'http://<old IP>:8003/xiaozhi/ota/' → 'http://stackchan-pi.local:8003/xiaozhi/ota/'), `hg.stream_ca` and every other key unchanged. `--write`: "NVS written and verified byte-for-byte" (00:47:43). Server log 00:48:36: OTA request from her device id, WebSocket config + apps key issued → she resolved `stackchan-pi.local` herself. Owner home test: voice PASS; Camera app starts and streams PASS, but streams broke off after 7-14 s (3.3-3.9 fps) vs 4.6-4.9 fps steady with the IP; LAN capture: she re-queries mDNS every ~12 s → fix tracked as DW-3.4 (Phase 3 follow-up, image jenny-wifi-run2). Undo: `set_ota_url.py --restore ~/stackchan-robot-backup/20261208-004715`.
+Summary: robot `ota_url` is `http://stackchan-pi.local:8003/xiaozhi/ota/` and she connects by name (voice verified); camera stream stability depends on DW-3.4's resolver cache.
