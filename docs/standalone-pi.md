@@ -105,7 +105,7 @@ The robot runs stock **V1.6.2** and is not flashed. Source check (m5stack/StackC
 
 Prerequisites: the Pi deploy is running (`verify.py` passes), the Pi has a DHCP reservation, and the robot is connected by
 USB-C (it appears as `/dev/ttyACM*`; if you are not in the `uucp` group, run with `sudo -E` or fix the udev rule).
-`<PI_IP>` is the Pi's LAN address. All commands run from the repo root on the workstation.
+The Pi is named `stackchan-pi`, so it answers to `stackchan-pi.local` on any network that passes mDNS (an IP address still works, but then the robot only finds the Pi on that one network; see [travelling.md](./travelling.md)). All commands run from the repo root on the workstation.
 
 ```bash
 TOOL="uv run --with esptool --with esp-idf-nvs-partition-gen deploy/robot/set_ota_url.py"
@@ -117,10 +117,10 @@ $TOOL                       # backup lands in ~/stackchan-robot-backup/<timestam
 #    Write it down (or keep nvs.json from the backup; it also holds Wi-Fi passwords, so keep it private).
 
 # 3. Dry run: shows which keys change (values hidden except ota_url).
-$TOOL --plan http://<PI_IP>:8003/xiaozhi/ota/
+$TOOL --plan http://stackchan-pi.local:8003/xiaozhi/ota/
 
 # 4. Write (only the NVS partition; refuses unless the backup's sha256 verifies; reads back byte-for-byte; resets the robot).
-$TOOL --write http://<PI_IP>:8003/xiaozhi/ota/ --confirm-backup ~/stackchan-robot-backup/<timestamp>/full-flash.bin
+$TOOL --write http://stackchan-pi.local:8003/xiaozhi/ota/ --confirm-backup ~/stackchan-robot-backup/<timestamp>/full-flash.bin
 ```
 
 Then on the Pi: `docker logs -f xiaozhi-esp32-server` (expect the robot's OTA POST, then a WebSocket connect), speak to the robot, and
@@ -172,7 +172,7 @@ Owner steps:
 1. Add two lines to `~/stackchan-repo/deploy/pi/.env` (you choose both; do not paste the password anywhere else):
    `DASHBOARD_USER=<name>` and `DASHBOARD_PASS=<12+ characters>`.
 2. `cd ~/stackchan-repo/deploy/pi && ./install.sh` (or only `docker compose --profile dashboard up -d --build dashboard`).
-3. Open `http://<PI_IP>:8081/ui` and sign in.
+3. Open `https://<tailnet-name>.ts.net/ui` (see the Tailscale steps above) and sign in. With the LAN fallback (`DASHBOARD_BIND=0.0.0.0`) it is `http://stackchan-pi.local:8081/ui`.
 4. Optional avatar: `./install-avatar.sh /path/to/picture.gif` (copied to the gitignored `data/avatar/`; never commit it). Without
    one the page shows Dotty's icon.
 
@@ -182,6 +182,7 @@ Owner steps:
 | Photo sink | xiaozhi keeps the robot's latest photo in memory (never on disk) and serves `GET /mcp/vision/latest[?since=]` on loopback only: 204 until a newer photo exists, then the image. `hermes-profile/install.sh` puts `DOTTY_VISION_LATEST_URL` in the profile `.env` for Hermes's robot tool. A xiaozhi restart forgets the photo. |
 | Kid Mode | The dashboard switch writes `deploy/pi/data/state/kid-mode`, mounted into both containers; HermesVoiceLLM's reply filter reads it. On the Pi the switch changes the reply filter and denies the camera; it does not push to the robot. |
 | Health card | CPU temperature, fan RPM, RAM and swap are read from `/sys` and `/proc`. Throttle flags come from `pi-health.sh`, a user unit (`stackchan-pi-health`, created by `install.sh`) that writes `vcgencmd get_throttled` to `data/health/throttled` every 10 s; no file or one older than 2 minutes shows `n/a`. |
+| Add WiFi card | `/ui/pi/wifi` (Robot panel): network name, password and an optional "phone hotspot" box. The dashboard writes `data/wifi/request.json`; `wifi-helper.sh`, run by the user unit `stackchan-pi-wifi` (created by `install.sh`), adds or updates the NetworkManager profile (refuses the network the Pi is on now; the hotspot box saves it at autoconnect priority -10, so it is used only when no other saved network is in range). Needs the polkit rule, installed once by the owner: `sudo install -m 644 deploy/pi/wifi-polkit.rules /etc/polkit-1/rules.d/50-stackchan-wifi.rules` (without it requests answer `nmcli_failed`). The same form then sends `self.wifi.add_network` to the robot (firmware `jenny-wifi-run2`, [nous-girl-firmware.md](./nous-girl-firmware.md) 17g) and shows one row per device. Walkthrough: [travelling.md](./travelling.md). |
 | Voice turns | Parsed from the tail of Hermes's `logs/agent.log` (mounted read-only): what was heard, tool count, time. Hermes does not log replies. |
 | Active tool chip | Shown while `data/state/active-tool.json` (`{"tool": "...", "ts": <epoch>}`, fresh within 30 s) exists. HermesVoiceLLM writes it when a tool starts and removes it when the reply starts (see the tool-use indicator below). |
 

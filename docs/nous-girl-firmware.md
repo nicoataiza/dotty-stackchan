@@ -865,3 +865,20 @@ Older firmware cannot stream to this Pi, because the plain upload is refused.
 ### 17f. The `.local` server is resolved once (`mdns-cache.patch`, `jenny-wifi-run2`)
 
 Her NVS `wifi.ota_url` points at `stackchan-pi.local` so she survives a change of Wi-Fi. lwIP does not cache an mDNS answer, so every focus-timer/apps poll (5-12 s) asked the Wi-Fi again, and camera streams broke off after 7-14 s at 3.3-3.9 fps (with an IP: steady 4.6-4.9 fps). `mdns-cache.patch` (applied last by `build.sh`; `--no-mdns-cache-patch` leaves it out, i.e. `jenny-wifi-run1`; it needs the whole chain through `camera-stream.patch`) adds `hg_host_cache`: a `.local` name is resolved once (IPv4 only) and the address reused for 10 minutes, or until a connect to it fails, when the next attempt resolves again. Used by the plain-HTTP exchange of the timer overlay (the poll, the timer POST, Settings > Flashcards) and by the camera stream's TLS connect (pinned certificate, so the IP is fine). IPv4 literals and ordinary DNS names pass through untouched. One INFO log line (`server <name> is at <ip>`) when the address changes, nothing per poll. Not cached: the boot OTA check and the per-conversation WebSocket (upstream code, one lookup each).
+
+### 17g. Adding a Wi-Fi network from the dashboard (`wifi-add.patch`) and the image `jenny-wifi-run2`
+
+`wifi-add.patch` adds the MCP tool `self.wifi.add_network {ssid, password}`, returning `{"ok", "saved", "error"?}` with `error` one of `current_network`, `list_full`, `invalid_ssid`, `invalid_password`. It is add-only: it refuses the network she is on (so a typo cannot cut her off) and, with her 10-network list full, refuses rather than dropping the oldest. The dashboard's Add WiFi card calls it ([travelling.md](./travelling.md)). Tool count: 52 (section 3).
+
+Image `jenny-wifi-run2` = everything up to `jenny-stream-run7` + `wifi-add.patch` + `mdns-cache.patch` (17f). In `~/stackchan-fw-build/out/jenny-wifi-run2/`: `SHA256SUMS` sha256 `5ec7c200ad42728cf7c8bfc39532e758b8b5c0b0855af8a7ec0d96a7922c032b`, `xiaozhi.bin` sha256 `c0106e9e94bab5364e66bc8d37047f60420d1b7df169f220169ea48da4e38620`, app partition 4.80% free.
+
+```bash
+# read-only plan
+uv run --with esptool deploy/robot/flash_firmware.py --plan --images ~/stackchan-fw-build/out/jenny-wifi-run2
+# backup, then app-only update (no erase: her Wi-Fi and settings are kept)
+uv run --with esptool deploy/robot/flash_firmware.py --update --backup-now \
+  --images ~/stackchan-fw-build/out/jenny-wifi-run2 \
+  --expect-sums-sha256 5ec7c200ad42728cf7c8bfc39532e758b8b5c0b0855af8a7ec0d96a7922c032b
+# rollback: restore the backup that run took (previous image: jenny-stream-run4)
+uv run --with esptool deploy/robot/flash_firmware.py --restore ~/stackchan-robot-backup/<timestamp>
+```
