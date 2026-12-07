@@ -175,6 +175,22 @@ _PHOTO_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Live camera stream (Jenny firmware camera-stream.patch; plan 2026-12-07). Whole-utterance matches only, so
+# "stop the camera from moving" or "don't turn on the camera" fall through. Checked before _PHOTO_RE, which
+# would otherwise take "use the camera"-like phrasings as a photo.
+_CAMERA_NOUN = r"(?:the |your |my )?(?:live )?(?:camera(?: stream| feed| view)?|(?:live )?(?:stream|video|view))"
+_CAMERA_END = r"[\s,.!?]*$"
+_CAMERA_ON_RE = re.compile(
+    rf"^{_ASK}(?:(?:turn|switch|put) on {_CAMERA_NOUN}|(?:turn|switch) {_CAMERA_NOUN} on"
+    rf"|start {_CAMERA_NOUN}|(?:start )?stream(?:ing)? (?:the |your )?camera){_CAMERA_END}",
+    re.IGNORECASE,
+)
+_CAMERA_OFF_RE = re.compile(
+    rf"^{_ASK}(?:(?:turn|switch) off {_CAMERA_NOUN}|(?:turn|switch) {_CAMERA_NOUN} off"
+    rf"|(?:stop|end) {_CAMERA_NOUN}|camera off){_CAMERA_END}",
+    re.IGNORECASE,
+)
+
 # Question scaffolding around a recall query. memory_lookup is an FTS5
 # phrase match, so "what my favourite colour is" would never match the
 # stored "my favourite colour is purple".
@@ -252,6 +268,11 @@ def match_voice_intent(text: str) -> VoiceIntent | None:
         question = _think_question(_THINK_TAIL_RE.match(cleaned))
     if question is not None:
         return VoiceIntent("think_hard", question)
+
+    if _CAMERA_ON_RE.match(cleaned):
+        return VoiceIntent("camera_on")
+    if _CAMERA_OFF_RE.match(cleaned):
+        return VoiceIntent("camera_off")
 
     if _PHOTO_RE.match(cleaned):
         return VoiceIntent("take_photo", cleaned)

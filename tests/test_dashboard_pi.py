@@ -75,6 +75,10 @@ class FakeStack:
         self.photo: tuple[bytes, float] | None = None
         self.calls: list[tuple[str, dict]] = []
         self.refuse_take = False
+        # live camera stream sink (/mcp/vision/stream/*): arming with mcp-call queues frames
+        self.stream_active = False
+        self.stream_frames: list[bytes] = []
+        self.stream_starts = True
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -97,6 +101,16 @@ class FakeStack:
                     if outer.photo is None or (since and outer.photo[1] <= float(since[0])):
                         return self._send(204)
                     return self._send(200, outer.photo[0], "image/jpeg", {"X-Photo-Time": f"{outer.photo[1]:.3f}"})
+                if url.path == "/mcp/vision/stream/status":
+                    return self._send(200, json.dumps({"active": outer.stream_active, "seq": len(outer.stream_frames),
+                                                       "frames": len(outer.stream_frames), "fps": 5.0,
+                                                       "started": time.time() - 65, "kid_mode": False}).encode())
+                if url.path == "/mcp/vision/stream/latest":
+                    after = int(parse_qs(url.query).get("after", ["0"])[0])
+                    if len(outer.stream_frames) > after:
+                        return self._send(200, outer.stream_frames[after], "image/jpeg", {"X-Frame-Seq": str(after + 1)})
+                    outer.stream_active = False      # the fake robot sent all it had: the stream ends
+                    return self._send(204)
                 if not self._admin_ok():
                     return self._send(401, b"{}")
                 if url.path == "/xiaozhi/admin/devices":
@@ -110,11 +124,19 @@ class FakeStack:
 
             def do_POST(self):  # noqa: N802
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
+                if self.path == "/mcp/vision/stream/stop":
+                    outer.calls.append((self.path, body))
+                    outer.stream_active = False
+                    return self._send(200, b'{"ok": true}')
                 if not self._admin_ok():
                     return self._send(401, b"{}")
                 outer.calls.append((self.path, body))
                 if not outer.online:
                     return self._send(503, b'{"error": "no device connected"}')
+                if self.path == "/xiaozhi/admin/mcp-call" and body.get("tool") == "self.camera.stream":
+                    if body["arguments"]["on"] and outer.stream_starts:
+                        outer.stream_active = True
+                        outer.stream_frames += [JPEG, JPEG[:-2] + b"\x02\xff\xd9"]
                 if self.path == "/xiaozhi/admin/take-photo":
                     if outer.refuse_take:
                         return self._send(500, b"{}")
@@ -803,7 +825,7 @@ def test_tools_card_lists_hermes_tools_and_the_robots_own(client):
     for name in ("remember", "robot_lights", "robot_look", "take_photo", "self.audio_speaker.set_volume",
                  "focus_timer_start", "focus_timer_stop", "focus_timer_status", "focus_timer_extend"):
         assert name in html, name
-    assert "Hermes can call (14)" in html and "stock firmware (11)" in html
+    assert "Hermes can call (15)" in html and "stock firmware (11)" in html and "robot_camera" in html
 
 
 def test_tools_card_survives_a_missing_manifest(client, env, monkeypatch):
@@ -913,3 +935,67 @@ def test_carry_over_38_pi_profile_serves_no_docs_or_openapi_and_others_keep_them
         assert "URLS None None None" in out.stdout
         assert set(statuses.values()) <= {"404", "401", "302", "303", "307"}, statuses
         assert statuses["/openapi.json"] != "200" and statuses["/docs"] != "200"
+
+
+# --- live camera (plan 2026-12-07; AI-drafted, Claude Opus 5.5) ---------------------------------------
+@pytest.fixture
+def live(env, stack, monkeypatch):
+    monkeypatch.setenv("STACKCHAN_FIRMWARE", "nous-girl")
+    monkeypatch.setenv("DOTTY_VISION_LATEST_URL", f"http://127.0.0.1:{stack.port}/mcp/vision/latest")
+    return stack
+
+
+def stream_calls(stack):
+    return [b["arguments"] for p, b in stack.calls if p == "/xiaozhi/admin/mcp-call" and b.get("tool") == "self.camera.stream"]
+
+
+def test_live_routes_are_behind_the_login(env):
+    anonymous = tc()
+    for path in ("/ui/pi/live", "/ui/pi/live/status", "/ui/pi/camera.mjpeg"):
+        assert anonymous.get(path).status_code == 401, path
+    assert anonymous.post("/ui/pi/actions/live", data={"on": "1"}).status_code in (401, 403)
+
+
+def test_live_start_view_and_stop(client, live):
+    card = client.get("/ui/pi/robot").text
+    assert 'id="pi-live"' in card
+    assert "Watch live (5 min)" in client.get("/ui/pi/live").text
+    page = Page(client)
+    started = page.post("/ui/pi/actions/live", on="1").text
+    assert stream_calls(live) == [{"on": True, "seconds": 300, "end_chat": False}]
+    assert 'data-live="on"' in started and "/ui/pi/camera.mjpeg?t=" in started and "5.0 fps" in started
+    with client.stream("GET", "/ui/pi/camera.mjpeg") as r:
+        assert r.headers["content-type"].startswith("multipart/x-mixed-replace; boundary=stackchanframe")
+        assert r.headers["cache-control"] == "no-store"
+        body = b"".join(r.iter_bytes())
+    assert body.count(b"--stackchanframe\r\nContent-Type: image/jpeg") == 2 and JPEG in body
+    stopped = page.post("/ui/pi/actions/live", on="0").text
+    assert stream_calls(live)[-1] == {"on": False} and "/mcp/vision/stream/stop" in live.paths()
+    assert 'data-live="off"' in stopped
+    assert "Stopped" in client.get("/ui/pi/live/status").text
+
+
+def test_live_failures_and_kid_mode(client, live, env, monkeypatch):
+    page = Page(client)
+    live.stream_starts = False
+    monkeypatch.setattr(pi_dashboard._robot_tools(), "STREAM_FIRST_FRAME_S", 0.3)
+    assert "No frame arrived" in page.post("/ui/pi/actions/live", on="1").text
+    monkeypatch.setenv("STACKCHAN_FIRMWARE", "stock")
+    assert "no live camera" in page.post("/ui/pi/actions/live", on="1").text
+    monkeypatch.setenv("STACKCHAN_FIRMWARE", "nous-girl")
+    live.online = False
+    live.stream_starts = True
+    assert "Robot offline" in page.post("/ui/pi/actions/live", on="1").text
+    (env / "state" / "kid-mode").write_text("true")
+    before = len(stream_calls(live))
+    assert "Kid Mode is on" in page.post("/ui/pi/actions/live", on="1").text
+    assert len(stream_calls(live)) == before
+    assert "Kid Mode is on" in client.get("/ui/pi/live").text
+    assert client.get("/ui/pi/camera.mjpeg").status_code == 403
+
+
+def test_live_card_when_the_sink_is_down(client, env, monkeypatch):
+    monkeypatch.setattr(pi_dashboard.settings, "vision_url", "http://127.0.0.1:9/mcp/vision/latest")
+    assert "not reachable" in client.get("/ui/pi/live").text
+    assert "not reachable" in client.get("/ui/pi/live/status").text
+    assert client.get("/ui/pi/camera.mjpeg").content == b""

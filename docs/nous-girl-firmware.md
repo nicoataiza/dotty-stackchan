@@ -13,7 +13,7 @@ Firmware: [nous-girl-stackchan](https://github.com/dax8it/nous-girl-stackchan) `
 | Partition table | stock (`ota_0` 0x20000 size 0x4F0000, assets 0xA00000, coredump 0xE00000) | `16m_hg36` (`ota_0` 0x20000 size 0x570000, `ota_1` 0x590000, assets 0xB00000) |
 | First install | n/a | **full flash: the whole chip is erased, Wi-Fi and the saved server URL are lost** |
 | Server address | NVS `wifi.ota_url` (written by `set_ota_url.py`) | typed on the robot: Settings > Server, or the Wi-Fi setup page's Advanced tab |
-| Device tools | 11 (`self.robot.*`, volume, brightness, theme, photo, status) | 50 (`self.led.*`, `self.servo.*`, `self.face.*`, SD card, dance, DJ, ...), see section 3 |
+| Device tools | 11 (`self.robot.*`, volume, brightness, theme, photo, status) | 51 (`self.led.*`, `self.servo.*`, `self.face.*`, SD card, dance, DJ, ...), see section 3 |
 | Face / state / toggle pips from the server | not available | `self.robot.set_state`, `set_toggle`, `set_led_multi` do not exist |
 
 Risks, in order of importance:
@@ -94,12 +94,13 @@ So the code and data are bit-for-bit reproducible; only the compiled-in build ti
 3. Photos: `POST` multipart (JPEG plus `question`) to the `vision.url` from MCP `initialize`; on the Pi this is `/mcp/vision/explain`, handled by `vision_sink.py`. Same upstream code path as stock.
 4. Not needed, not configured: the **Home server** button (preset `https://your-server.example.invalid/xiaozhi/ota/?k=`, cannot be saved empty), the **meme allowlist** (`https://your-server.example.invalid/hg/`, only the dormant `self.screen.show_image`, which dj7 does not register), and the **hg bridge** (patched-server add-on that adds DJ/radio/memes/glyph push on the xiaozhi side; none of it exists on the Pi).
 
-**Device tools: 50 tools, all the non-user-only tools registered on the CoreS3 board.** Extracted from the source with a one-off script (Property types, ranges, defaults, comments stripped) into `docs/nous-girl-firmware-tools.json`, the same shape as `docs/stock-firmware-tools.json`. After the flash, `deploy/pi/capture_tools.py --out <file>` captures the live list; diff it against this one. The `self.led.*`, `self.servo.*` and `self.sensor.*` groups register only when that hardware initialises, so a live list can be shorter.
+**Device tools: 51 tools, all the non-user-only tools registered on the CoreS3 board** (50 in dj7, plus `self.camera.stream` from our `camera-stream.patch`). Extracted from the source with a one-off script (Property types, ranges, defaults, comments stripped) into `docs/nous-girl-firmware-tools.json`, the same shape as `docs/stock-firmware-tools.json`. After the flash, `deploy/pi/capture_tools.py --out <file>` captures the live list; diff it against this one. The `self.led.*`, `self.servo.*` and `self.sensor.*` groups register only when that hardware initialises, so a live list can be shorter.
 
 | Tool | Parameters | Used by the Pi stack |
 |---|---|---|
 | `self.audio_speaker.set_volume` | volume:integer 0..100 (req) | - |
 | `self.camera.follow_faces` | enabled:boolean (req) | - |
+| `self.camera.stream` | on:boolean (req); seconds:integer 10..600 =`300`; end_chat:boolean =`false` | `robot_camera` (route `mcp-call`); only with `camera-stream.patch` |
 | `self.camera.take_photo` | question:string (req) | `robot_what_do_you_see` (route `take-photo`), same on stock |
 | `self.dance.groove` | on:boolean =`true`; max_seconds:integer 10..1800 =`600` | - |
 | `self.dance.list` | none | - |
@@ -637,3 +638,72 @@ Held out: 2,400 synthetic "Hey Jenny" clips with noise and reverb, 1,150 close p
 5. **Keep it** only if it wakes at least as often as MultiNet and uses less memory; then a later build can make it the default. Otherwise turn the switch off (she is back on MultiNet after a restart). If she misses the owner's voice specifically, fine-tune on a few recordings of it (decided: only when needed).
 
 **Rollback:** the switch off is enough for the wake word. For the whole image: `flash_firmware.py --update --images ~/stackchan-fw-build/out/jenny-camfix-run1` (the previous app), or `--restore` with the backup taken in step 1.
+
+## 17. Live camera on the Pi dashboard (`camera-stream.patch`, `jenny-stream-run1`)
+
+*AI-drafted (Claude Opus 5.5); human review pending.*
+
+**What it does.** "Hey Jenny, turn on the camera" (or **Watch live** on the dashboard's Robot tab) starts a live view of her
+camera for 5 minutes; "Hey Jenny, stop the camera" (or **Stop**) ends it. By voice she says one line and then ends the
+conversation, so the Pi and Hermes are not kept busy; she goes to standby and still hears "Hey Jenny". Her lights are red while
+the camera streams. The Pi side (sink, `robot_camera` tool, voice phrases, dashboard card) is described in
+`docs/standalone-pi.md` ("Live camera").
+
+**How** (`camera-stream.patch`, applied last by `build.sh`; `--no-stream-patch` leaves it out):
+
+- **She pushes, she never listens.** The new MCP tool `self.camera.stream {on, seconds 10..600 =300, end_chat}` wakes a parked
+  task (`hg_cam_stream.cc`, 6 KB stack in PSRAM, priority 2) that opens one plain lwIP socket to the server she already sends
+  photos to (the announced vision URL with `/explain` replaced by `/stream`; plain http on the LAN only, the same rule as the
+  focus timer) and sends one chunked `POST` whose body is `multipart/x-mixed-replace`: one 320x240 JPEG (quality 50, about
+  8-15 KB) per part, a frame every 150 ms at most. Same `Authorization: Bearer` token and `Device-Id` as a photo upload. No
+  port is opened on the robot, so the stream is only visible behind the dashboard login.
+- **Frames** come from `EspVideo::GrabStreamJpeg`: the newest V4L2 buffer is copied into the stream's own PSRAM buffer under the
+  camera lock (a photo taken meanwhile keeps its own frame), then encoded by the photo encoder with its stack forced into PSRAM
+  (`HgEncodeJpeg(..., stream=true)`), so a frame never costs internal RAM. No screen preview. Follow faces pauses for the whole
+  stream (`hg_cam_gate::PhotoScope`) and its detector is freed.
+- **It stops** when the time is up, on `on:false`, when the server answers or closes the upload (the Pi's Stop button, the
+  voice "stop the camera", Kid Mode, a newer upload), when a write fails, after 5 frames in a row the camera could not give,
+  or when internal RAM falls under 14 KB. It never retries by itself.
+- **It refuses to start** (logged as `HgCamStream: refused: <reason> (...)`, and the Pi reports "My camera didn't start"):
+  `camera_off` (Settings > Camera off), `wake_engine` (the engine the AFE actually loaded is not microWakeWord: MultiNet leaves
+  too little internal RAM), `no_server` (no plain-http vision URL from the server), `low_memory` (internal free under 30 KB or
+  no 12 KB block).
+- **`end_chat`**: the reply that ends within 60 s of arming closes the audio channel instead of listening again
+  (`hg_end_chat.h`, checked in the `tts stop` handler of `application.cc`). The voice paths send `end_chat:true`, the dashboard
+  `false`.
+- **The red light**: `ApplyLight("color", "#FF0000", ..., 60)` at the start and again every 2 s while she is idle (the Pi's
+  tool-use indicator and her state colours repaint the LEDs after a turn), `ApplyLight("normal")` at the end.
+- The AFE engine publishes the wake engine it loaded (`HgActiveWakeEngine()`, `hg_wake_engine.h`).
+- The rules (start check, URL, header safety, framing, pacing, the session and the end-chat window) are in the pure headers
+  `hg_stream_logic.h` and `hg_end_chat.h`, host-tested under ASan/UBSan (`host-tests/test_hg_stream.cc`, run by
+  `tests/test_camera_stream_patch.py`).
+- Logs: `HgCamStream: streaming to ...`, every 10 s `stream: N fps, ..., internal free X (low Y), N s left`, and
+  `stream ended (<why>): N frames, N KB, internal RAM low point X`.
+
+This image also carries `pmic-i2c.patch` (built as `jenny-mww-run2`, not flashed before): the power-key poll, every 100 ms on
+the shared I2C bus, skips one failed transfer instead of aborting, so one I2C timeout no longer reboots her.
+
+**Images**: `~/stackchan-fw-build/out/jenny-stream-run1/` (`build.sh` from an empty `work-stream2`, no compiler warning; partition table and assets identical to `jenny-mww-run1`, so `--update` writes the app only).
+`SHA256SUMS` sha256 `cf60d79a29c628ae4e45a4ed2c291519694a9f80154acf56f7557789090d5b61`; `xiaozhi.bin` `53d53496900ec7b45aefb54562b935b4828226d5e5f799b499ae0bf5d688a375`. App partition: **0x44ce0 bytes free (4.96%)**, about 7.7 KB less than
+`jenny-mww-run1`; this is just under the 5% the earlier builds kept. **Not flashed.**
+
+### Robot test (owner present; flash only on the owner's go)
+
+1. Plan, then flash the app only (no erase; Wi-Fi and settings stay; a fresh full backup is taken first):
+   ```bash
+   uv run --with esptool deploy/robot/flash_firmware.py --plan --images ~/stackchan-fw-build/out/jenny-stream-run1
+   uv run --with esptool deploy/robot/flash_firmware.py --update --backup-now --images ~/stackchan-fw-build/out/jenny-stream-run1 \
+     --expect-sums-sha256 cf60d79a29c628ae4e45a4ed2c291519694a9f80154acf56f7557789090d5b61
+   ```
+2. Deploy the Pi side (sink, tool, dashboard) and restart xiaozhi, the dashboard and the Hermes gateway.
+3. With Settings > Wake words > Light wake word **on** (and restarted): "Hey Jenny, turn on the camera". Expect one line, the
+   conversation to end, red lights, and the dashboard's Live camera card to show the view. Note the fps and the
+   `internal free ... (low ...)` lines in the serial log.
+4. While it streams: "Hey Jenny" must still wake her (try 5 times); "Hey Jenny, stop the camera" must stop it and give the
+   lights back. Then **Watch live** and **Stop** on the dashboard. Then let one run time out (or arm 1 minute by asking Hermes
+   for "the camera for one minute").
+5. Refusals: Kid Mode on (voice and dashboard refuse; a running stream ends within a second); Light wake word off (after a
+   restart) -> `refused: wake_engine`.
+
+**Rollback:** `flash_firmware.py --update --images ~/stackchan-fw-build/out/jenny-mww-run1` (the app now on the robot), or
+`--restore` with the backup taken in step 1.

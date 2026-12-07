@@ -158,6 +158,8 @@ class _Route:
     arg: str | None          # name of the tool's one argument; None for no-argument tools
     timeout_s: float = 8.0
     preamble: str = ""       # spoken before a slow call, as a fixed ProviderText
+    robot_tool: str = ""     # set: call this stackchan_robot tool with ``fixed`` instead of a voice tool
+    fixed: tuple[tuple[str, object], ...] = ()
 
 
 _TOOL_ROUTES = {
@@ -168,7 +170,11 @@ _TOOL_ROUTES = {
     "take_photo": _Route(None, timeout_s=20.0),
     "think_hard": _Route("question", timeout_s=30.0,
                          preamble=f"{FACE_THINKING} Let me think hard about that. "),
+    # The live camera stream (robot library): "on" waits for the first frame, then the robot ends the chat.
+    "camera_on": _Route(None, timeout_s=14.0, robot_tool="robot_camera", fixed=(("on", True),)),
+    "camera_off": _Route(None, timeout_s=6.0, robot_tool="robot_camera", fixed=(("on", False),)),
 }
+_CAMERA_TOOLS = frozenset({"take_photo", "camera_on"})   # refused in Kid Mode before anything is sent
 
 
 def _parse_bool(value: object) -> bool | None:
@@ -472,20 +478,23 @@ class LLMProvider(LLMProviderBase):
 
     def _direct_tool(self, session_id, intent, kid_mode: bool) -> Iterator[str]:
         route = _TOOL_ROUTES[intent.tool]
-        if intent.tool == "take_photo" and kid_mode:
+        if intent.tool in _CAMERA_TOOLS and kid_mode:
             yield CAMERA_OFF_LINE
             return
         if route.preamble:
             yield ProviderText(route.preamble)
         self._notify(self.on_tool_started, session_id, intent.tool, "")
-        args = {} if route.arg is None else {route.arg: intent.argument}
-        ok, say = self._run_tool(intent.tool, args, route.timeout_s)
+        args = dict(route.fixed) if route.arg is None else {route.arg: intent.argument}
+        ok, say = self._run_tool(route.robot_tool or intent.tool, args, route.timeout_s,
+                                 robot=bool(route.robot_tool))
         yield f"{FACE_OK if ok else FALLBACK_EMOJI} {say}"
 
-    def _run_tool(self, tool: str, args: dict, timeout_s: float) -> tuple[bool, str]:
+    def _run_tool(self, tool: str, args: dict, timeout_s: float, robot: bool = False) -> tuple[bool, str]:
         """``(ok, sentence to speak)``. A failure is never reported as success."""
         try:
-            result = self._call(tool, args, timeout_s=timeout_s)
+            if robot and robot_tools is None:
+                raise RuntimeError("robot library missing")
+            result = robot_tools.call(tool, args, timeout_s) if robot else self._call(tool, args, timeout_s=timeout_s)
         except Exception as exc:  # noqa: BLE001 - call() should not raise; a turn must still answer
             logger.error(f"HermesVoiceLLM: direct tool {tool} raised {type(exc).__name__}")
             return False, TOOL_FAILED_SAY

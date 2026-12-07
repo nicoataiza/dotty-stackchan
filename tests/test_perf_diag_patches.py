@@ -218,7 +218,7 @@ def test_patches_are_public_safe():
 
 def test_build_sh_applies_perf_last_by_default_and_diag_only_on_request():
     assert SH.index("anki-deck-menu.patch\"") < SH.index("perf-tune.patch\"") < SH.index("diag-measure.patch\"")
-    assert "--no-perf-patch" in SH and "perf_patch=1; mww_patch=1; diag_patch=0" in SH and "--diag) diag_patch=1" in SH
+    assert "--no-perf-patch" in SH and "perf_patch=1; mww_patch=1; stream_patch=1; diag_patch=0" in SH and "--diag) diag_patch=1" in SH
     assert "--diag needs the focus-timer overlay patch" in SH
     assert subprocess.run(["bash", "-n", str(BUILD / "build.sh")]).returncode == 0
 

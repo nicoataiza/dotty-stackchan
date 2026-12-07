@@ -310,3 +310,174 @@ def test_sink_is_wired_only_when_enabled(http_server_mod, monkeypatch, sink_mod)
     server, paths = routes_after_start(http_server_mod, monkeypatch, {"DOTTY_VISION_SINK": "1"})
     assert "/mcp/vision/latest" in paths and "/mcp/vision/explain" in paths
     assert isinstance(server.vision_handler, sink_mod.VisionSinkHandler)
+
+
+def test_stream_routes_are_wired_with_the_sink(http_server_mod, monkeypatch):
+    _, paths = routes_after_start(http_server_mod, monkeypatch, {"DOTTY_VISION_SINK": "1"})
+    for path in ("/mcp/vision/stream", "/mcp/vision/stream/latest", "/mcp/vision/stream/status",
+                 "/mcp/vision/stream/stop"):
+        assert path in paths, path
+    monkeypatch.delenv("DOTTY_VISION_SINK", raising=False)
+    _, paths = routes_after_start(http_server_mod, monkeypatch, {})
+    assert "/mcp/vision/stream" not in paths
+
+
+# --- live camera stream (plan 2026-12-07; AI-drafted, Claude Opus 5.5) ----------------------------
+BOUNDARY = "hgframe"
+
+
+def frame_part(jpeg: bytes) -> bytes:
+    return (f"--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpeg)}\r\n\r\n".encode()
+            + jpeg + b"\r\n")
+
+
+def stream_client(handler):
+    app = web.Application()
+    app.add_routes([web.post("/mcp/vision/stream", handler.handle_stream_post),
+                    web.get("/mcp/vision/stream/latest", handler.handle_stream_latest),
+                    web.get("/mcp/vision/stream/status", handler.handle_stream_status),
+                    web.post("/mcp/vision/stream/stop", handler.handle_stream_stop)])
+    return TestClient(TestServer(app))
+
+
+async def push(handler, body_gen, headers=None):
+    async with stream_client(handler) as c:
+        r = await c.post("/mcp/vision/stream", data=body_gen(), headers=headers or {
+            "Device-Id": "dev-1", "Content-Type": f"multipart/x-mixed-replace; boundary={BOUNDARY}"})
+        return r.status, await r.json(content_type=None)
+
+
+def frames_then_end(*jpegs):
+    async def gen():
+        for j in jpegs:
+            yield frame_part(j)
+        yield f"--{BOUNDARY}--\r\n".encode()
+    return gen
+
+
+@pytest.fixture
+def no_kid_mode(monkeypatch, tmp_path):
+    state = tmp_path / "kid-mode"
+    state.write_text("false")
+    monkeypatch.setenv("DOTTY_KID_MODE_STATE", str(state))
+    return state
+
+
+def test_frame_store_keeps_only_the_newest_frame_and_owner(sink_mod):
+    clock = iter([10.0, 11.0, 12.0, 13.0, 14.0]).__next__
+    fs = sink_mod.FrameStore(clock=clock)
+    assert fs.latest() is None and fs.status()["active"] is False
+    g1 = fs.open("dev-1")                       # started 10.0
+    assert fs.put(g1, b"a") and fs.put(g1, b"b")  # 11.0, 12.0
+    assert fs.latest() == (b"b", 2) and fs.latest(1) == (b"b", 2) and fs.latest(2) is None
+    assert fs.status()["fps"] == 1.0
+    g2 = fs.open("dev-1")                       # the robot reconnected: the old upload loses ownership
+    assert not fs.owns(g1) and not fs.put(g1, b"old")
+    fs.close(g1)                                # the old upload's close does not end the new one
+    assert fs.status()["active"] is True
+    assert fs.request_stop() is True and not fs.owns(g2) and not fs.put(g2, b"x")
+    fs.close(g2)
+    assert fs.status()["active"] is False and fs.request_stop() is False
+
+
+def test_stream_upload_keeps_frames_and_ends_cleanly(sink_mod, no_kid_mode):
+    h = sink_mod.VisionSinkHandler({})
+    f1, f2, f3 = (JPEG[:-2] + bytes([i]) + b"\xff\xd9" for i in range(3))
+    status, body = run(push(h, frames_then_end(f1, f2, f3)))
+    assert status == 200 and body == {"success": True, "ended": "the robot ended it", "frames": 3}
+    assert h.frames.latest() == (f3, 3) and h.frames.status()["active"] is False
+
+
+def test_stream_upload_auth_and_device_checks(sink_mod, no_kid_mode):
+    class Denied(sink_mod.VisionSinkHandler):
+        def _verify_auth_token(self, request):
+            return False, None
+    assert run(push(Denied({}), frames_then_end(JPEG)))[0] == 401
+    h = sink_mod.VisionSinkHandler({})
+    status, body = run(push(h, frames_then_end(JPEG), headers={
+        "Device-Id": "other", "Content-Type": f"multipart/x-mixed-replace; boundary={BOUNDARY}"}))
+    assert status == 200 and "does not match" in body["message"] and h.frames.latest() is None
+
+
+@pytest.mark.parametrize("state", ["true", "garbage", None])
+def test_stream_is_refused_in_kid_mode_and_when_the_state_is_unclear(sink_mod, monkeypatch, tmp_path, state):
+    path = tmp_path / "kid-mode"
+    if state is None:
+        path.mkdir()                     # unreadable as a file: fail closed
+    else:
+        path.write_text(state)
+    monkeypatch.setenv("DOTTY_KID_MODE_STATE", str(path))
+    h = sink_mod.VisionSinkHandler({})
+    status, body = run(push(h, frames_then_end(JPEG)))
+    assert status == 403 and "Kid Mode" in body["message"] and h.frames.latest() is None
+
+
+def test_kid_mode_default_comes_from_the_env_when_there_is_no_state_file(sink_mod, tmp_path):
+    missing = str(tmp_path / "nope")
+    assert sink_mod.kid_mode_on({"DOTTY_KID_MODE_STATE": missing}) is False
+    assert sink_mod.kid_mode_on({"DOTTY_KID_MODE_STATE": missing, "DOTTY_KID_MODE": "true"}) is True
+    assert sink_mod.kid_mode_on({}) is False
+
+
+@pytest.mark.parametrize("bad, why", [(b"GIF89a....", "not a JPEG"), (JPEG + b"\x00" * 300, "too large")])
+def test_a_bad_frame_ends_the_stream(sink_mod, no_kid_mode, monkeypatch, bad, why):
+    monkeypatch.setattr(sink_mod, "MAX_FRAME_BYTES", 200)
+    h = sink_mod.VisionSinkHandler({})
+    status, body = run(push(h, frames_then_end(JPEG, bad, JPEG)))
+    assert status == 200 and why in body["ended"] and body["frames"] == 1
+
+
+def test_stop_from_the_pi_ends_the_upload_at_the_next_frame(sink_mod, no_kid_mode):
+    h = sink_mod.VisionSinkHandler({})
+
+    def gen():
+        async def body():
+            yield frame_part(JPEG)
+            await asyncio.sleep(0.05)
+            h.frames.request_stop()
+            yield frame_part(JPEG)
+            yield frame_part(JPEG)
+            yield f"--{BOUNDARY}--\r\n".encode()
+        return body()
+    status, body = run(push(h, gen))
+    assert body["ended"] == "stopped from the Pi" and body["frames"] == 1
+
+
+def test_kid_mode_turning_on_mid_stream_ends_it(sink_mod, no_kid_mode, monkeypatch):
+    monkeypatch.setattr(sink_mod, "KID_RECHECK_S", 0.0)
+    h = sink_mod.VisionSinkHandler({})
+
+    def gen():
+        async def body():
+            yield frame_part(JPEG)
+            await asyncio.sleep(0.05)
+            no_kid_mode.write_text("true")
+            yield frame_part(JPEG)
+            yield f"--{BOUNDARY}--\r\n".encode()
+        return body()
+    assert run(push(h, gen))[1]["ended"] == "Kid Mode turned on"
+
+
+def test_stream_latest_long_polls_and_is_loopback_only(sink_mod):
+    h = sink_mod.VisionSinkHandler({})
+
+    async def scenario():
+        g = h.frames.open("dev-1")
+        async with stream_client(h) as c:
+            r = await c.get("/mcp/vision/stream/latest?after=0")
+            assert r.status == 204
+            later = asyncio.get_running_loop().call_later(0.05, h.frames.put, g, JPEG)
+            r = await c.get("/mcp/vision/stream/latest?after=0&wait=2")
+            assert r.status == 200 and await r.read() == JPEG and r.headers["X-Frame-Seq"] == "1"
+            later.cancel()
+            r = await c.get("/mcp/vision/stream/latest?after=1&wait=0.05")
+            assert r.status == 204
+            for q in ("after=x", "wait=nan", "wait=abc"):
+                assert (await c.get(f"/mcp/vision/stream/latest?{q}")).status == 400, q
+            st = await (await c.get("/mcp/vision/stream/status")).json()
+            assert st["active"] is True and st["seq"] == 1 and st["kid_mode"] is False
+            assert (await (await c.post("/mcp/vision/stream/stop")).json()) == {"ok": True, "was_active": True}
+    run(scenario())
+    for handler in (h.handle_stream_latest, h.handle_stream_status, h.handle_stream_stop):
+        resp = run(handler(types.SimpleNamespace(remote="192.168.1.9", query={})))
+        assert resp.status == 403

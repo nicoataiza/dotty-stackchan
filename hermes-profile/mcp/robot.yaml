@@ -1,4 +1,4 @@
-# stackchan-robot: allow-listed robot tools (hermes-mcp/robot): robot_lights, robot_look,
+# stackchan-robot: allow-listed robot tools (hermes-mcp/robot): robot_lights, robot_look, robot_camera,
 # robot_what_do_you_see. Merged into mcp_servers.robot by hermes-profile/install.sh.
 # ${VAR} values come from the profile's .env (mode 600).
 # Repo location on the Pi: ~/stackchan-repo (rsynced by the deploy).

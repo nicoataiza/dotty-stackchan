@@ -24,8 +24,9 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_MCP = False
 
-EXPECTED = {"robot_lights": [], "robot_look": ["yaw", "pitch"], "robot_what_do_you_see": ["question"]}
-PROPS = {"robot_lights": {"color", "brightness", "off"}, "robot_look": {"yaw", "pitch"}, "robot_what_do_you_see": {"question"}}
+EXPECTED = {"robot_lights": [], "robot_look": ["yaw", "pitch"], "robot_what_do_you_see": ["question"], "robot_camera": []}
+PROPS = {"robot_lights": {"color", "brightness", "off"}, "robot_look": {"yaw", "pitch"}, "robot_what_do_you_see": {"question"},
+         "robot_camera": {"on", "minutes"}}
 
 
 @unittest.skipUnless(HAVE_MCP, "mcp package not installed")

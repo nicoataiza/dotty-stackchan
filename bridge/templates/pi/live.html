@@ -1,0 +1,26 @@
+{# Live camera (Jenny firmware camera-stream.patch). AI-drafted (Claude Opus 5.5); human review pending. #}
+<div class="flex flex-col gap-2" data-live="{{ 'on' if active else 'off' }}">
+  {% if kid_mode %}
+  <div class="text-xs text-base-content/50" data-field="live">Kid Mode is on, so the live camera is denied.</div>
+  {% elif not reachable %}
+  <div class="text-xs text-base-content/50" data-field="live">The voice server's stream sink is not reachable.</div>
+  {% elif active %}
+  <img src="/ui/pi/camera.mjpeg?t={{ stamp }}" alt="The robot's live camera" width="320" height="240"
+       class="rounded-box w-full max-w-md bg-base-200 object-contain">
+  <div class="flex items-center gap-2">
+    <span hx-get="/ui/pi/live/status" hx-trigger="every 5s" hx-swap="innerHTML" hx-target="this"
+          class="text-xs text-base-content/60">{% include "pi/live_status.html" %}</span>
+    <form hx-post="/ui/pi/actions/live" hx-target="#pi-live" hx-swap="innerHTML" hx-disabled-elt="find button" class="ml-auto">
+      <button type="submit" name="on" value="0" class="btn btn-outline btn-sm">Stop</button>
+    </form>
+  </div>
+  {% else %}
+  <form hx-post="/ui/pi/actions/live" hx-target="#pi-live" hx-swap="innerHTML" hx-disabled-elt="find button"
+        hx-indicator="#pi-live-wait" class="flex items-center gap-2">
+    <button type="submit" name="on" value="1" class="btn btn-outline btn-sm">Watch live ({{ minutes }} min)</button>
+    <span id="pi-live-wait" class="htmx-indicator text-xs text-base-content/60">starting the camera...</span>
+  </form>
+  <div class="text-xs text-base-content/50">Her lights turn red while the camera streams. Frames are kept in memory only, never saved.
+    It stops by itself after {{ minutes }} minutes, or say "Hey Jenny, stop the camera".</div>
+  {% endif %}
+</div>

@@ -1088,6 +1088,15 @@ class SimpleHttpServer:
                 if hasattr(self.vision_handler, "handle_latest"):
                     # DOTTY-PATCH: loopback-only read side of the photo sink (see vision_sink.py).
                     app.add_routes([web.get("/mcp/vision/latest", self.vision_handler.handle_latest)])
+                if hasattr(self.vision_handler, "handle_stream_post"):
+                    # DOTTY-PATCH: the robot's live camera stream (upload: device token; reads: loopback only).
+                    vh = self.vision_handler
+                    app.add_routes([
+                        web.post("/mcp/vision/stream", vh.handle_stream_post),
+                        web.get("/mcp/vision/stream/latest", vh.handle_stream_latest),
+                        web.get("/mcp/vision/stream/status", vh.handle_stream_status),
+                        web.post("/mcp/vision/stream/stop", vh.handle_stream_stop),
+                    ])
 
                 runner = web.AppRunner(app)
                 await runner.setup()

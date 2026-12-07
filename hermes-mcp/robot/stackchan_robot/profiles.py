@@ -52,6 +52,13 @@ def _nous_look(yaw: int, pitch: int) -> Command:
     return _mcp("self.servo.set_angles", {"yaw": yaw, "pitch": pitch})
 
 
+def _nous_camera_stream(on: bool, seconds: int, end_chat: bool) -> Command:
+    """Jenny firmware ``camera-stream.patch``: arm (frames go to the Pi's /mcp/vision/stream) or stop."""
+    if not on:
+        return _mcp("self.camera.stream", {"on": False})
+    return _mcp("self.camera.stream", {"on": True, "seconds": seconds, "end_chat": end_chat})
+
+
 @dataclass(frozen=True)
 class Profile:
     name: str
@@ -59,11 +66,13 @@ class Profile:
     led: Callable[[tuple[int, int, int], bool], Command]
     look: Callable[[int, int], Command]
     photo_tool: str = "self.camera.take_photo"  # sent by the take-photo route; the same on both firmwares
+    camera_stream: Callable[[bool, int, bool], Command] | None = None  # None: this firmware cannot stream
 
 
 PROFILES = {
     "stock": Profile("stock", "stock-firmware-tools.json", _stock_led, _stock_look),
-    "nous-girl": Profile("nous-girl", "nous-girl-firmware-tools.json", _nous_led, _nous_look),
+    "nous-girl": Profile("nous-girl", "nous-girl-firmware-tools.json", _nous_led, _nous_look,
+                         camera_stream=_nous_camera_stream),
 }
 
 

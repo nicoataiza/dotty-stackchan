@@ -1,0 +1,1 @@
+{% if active %}<span data-field="live-status">Live for {{ elapsed }}, {{ fps }} fps</span>{% elif reachable %}<span data-field="live-status">Stopped. <a href="#" hx-get="/ui/pi/live" hx-target="#pi-live" hx-swap="innerHTML" class="link">Refresh</a></span>{% else %}<span data-field="live-status">Stream sink not reachable</span>{% endif %}

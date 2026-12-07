@@ -71,10 +71,10 @@ class TestManifest(Base):
 
     def test_DW_4_1_readme_lists_every_candidate_with_status(self):
         readme = (ROBOT_DIR / "README.md").read_text()
-        for name in ("robot_face", "robot_lights", "robot_look", "robot_what_do_you_see", "robot_status"):
+        for name in ("robot_face", "robot_lights", "robot_look", "robot_what_do_you_see", "robot_camera", "robot_status"):
             self.assertIn(f"`{name}", readme)
         self.assertIn("unsupported", readme.lower())
-        self.assertEqual(set(tools.TOOLS), {"robot_lights", "robot_look", "robot_what_do_you_see"})
+        self.assertEqual(set(tools.TOOLS), {"robot_lights", "robot_look", "robot_what_do_you_see", "robot_camera"})
 
     def test_led_limits_match_the_manifest_schema(self):
         manifest = {t["name"]: t for t in json.loads((REPO / "docs/stock-firmware-tools.json").read_text())}

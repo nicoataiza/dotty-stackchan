@@ -8,6 +8,9 @@ only exists here:
   Head and LED go through ``stackchan_robot.tools`` (the same clamped, allow-listed code Hermes
   uses), so the dashboard cannot send the robot anything Hermes could not.
 * Last photo: the robot's latest picture from the xiaozhi photo sink (loopback, never on disk).
+* Live camera (Jenny firmware ``camera-stream.patch``): start/stop through ``stackchan_robot.tools.camera_stream``
+  and an MJPEG view (``/ui/pi/camera.mjpeg``) re-served from the sink's loopback stream routes, so the frames
+  are only ever reachable behind this dashboard's login.
 * Hermes memory: ``bridge.hermes_memory.HermesMemory`` behind forms (edit, delete, compress, restore).
 * Pi health, recent voice turns, tools inventory, the avatar, and ``/active-tool``, the hook where
   Phase 7's tool-use indicator will show what Hermes is doing.
@@ -31,7 +34,7 @@ from typing import Any, Mapping
 
 import requests
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 
 from bridge import dashboard as dash
 from bridge import pi_host
@@ -45,6 +48,9 @@ PHOTO_WAIT_S = 20.0
 PHOTO_POLL_S = 0.7
 PHOTO_MIN_GAP_S = 5.0
 ACTIVE_TOOL_FRESH_S = 30.0
+LIVE_MINUTES = 5
+LIVE_MAX_VIEW_S = 11 * 60     # one MJPEG response never outlives the robot's own 10-minute cap
+LIVE_BOUNDARY = "stackchanframe"
 AVATAR_TYPES = {".gif": "image/gif", ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp"}
 
 router = APIRouter(prefix="/ui/pi", tags=["dashboard-pi"], dependencies=[Depends(dash._verify_dashboard_auth)])
@@ -59,6 +65,12 @@ class PiSettings:
     active_tool_file: Path
     tools_manifest: Path
     vision_url: str
+
+    @property
+    def stream_url(self) -> str:
+        """The sink's stream routes sit next to its photo route (``.../latest`` -> ``.../stream``)."""
+        base = self.vision_url.rstrip("/")
+        return (base[: -len("/latest")] if base.endswith("/latest") else base) + "/stream"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> "PiSettings":
@@ -228,6 +240,90 @@ async def photo_card(request: Request) -> Any:
     got = await asyncio.to_thread(_latest_photo)
     age = None if got is None else max(0, int(time.time() - got[2]))
     return _render(request, "photo.html", ok=got is not None, message="No photo yet.", stamp=None if got is None else got[2], age=age)
+
+
+# --- live camera -------------------------------------------------------------------------------------
+def _live_status() -> dict | None:
+    try:
+        got = requests.get(settings.stream_url + "/status", timeout=3)
+        status = got.json() if got.status_code == 200 else None
+    except (requests.RequestException, ValueError):
+        return None
+    return status if isinstance(status, dict) else None
+
+
+def _live_context(status: dict | None, now: float | None = None) -> dict:
+    now = time.time() if now is None else now
+    if status is None:
+        return {"reachable": False, "active": False}
+    started = status.get("started") or 0
+    elapsed = max(0, int(now - started)) if status.get("active") and started else 0
+    return {"reachable": True, "active": status.get("active") is True, "fps": status.get("fps", 0),
+            "elapsed": f"{elapsed // 60}:{elapsed % 60:02d}", "kid_mode": status.get("kid_mode") is True}
+
+
+@router.get("/live", response_class=HTMLResponse, include_in_schema=False)
+async def live_card(request: Request) -> Any:
+    ctx = _live_context(await asyncio.to_thread(_live_status))
+    sink_kid = ctx.pop("kid_mode", False)
+    kid = _kid_mode_on() or sink_kid
+    return _render(request, "live.html", kid_mode=kid, minutes=LIVE_MINUTES, stamp=time.time(), **ctx)
+
+
+@router.get("/live/status", response_class=HTMLResponse, include_in_schema=False)
+async def live_status(request: Request) -> Any:
+    return _render(request, "live_status.html", **_live_context(await asyncio.to_thread(_live_status)))
+
+
+_LIVE_FAILURES = {
+    "no_first_frame": "No frame arrived. Is the robot on the Jenny firmware with camera-stream.patch, with the "
+                      "light wake word on and the camera enabled in her Settings?",
+    "unsupported_by_firmware": "This robot's firmware has no live camera (STACKCHAN_FIRMWARE is stock).",
+}
+
+
+@router.post("/actions/live", response_class=HTMLResponse, include_in_schema=False)
+async def live_action(request: Request, on: str = Form("")) -> Any:
+    start = on == "1"
+    if start and _kid_mode_on():
+        return _result(request, False, "Kid Mode is on, so the camera is denied.")
+    result = await asyncio.to_thread(_robot_tools().camera_stream, start, LIVE_MINUTES, 12.0)
+    if not result["ok"]:
+        data = result["data"]
+        return _result(request, False, _spoken_failure(data) or _LIVE_FAILURES.get(data.get("error", ""), result["say"]))
+    return await live_card(request)
+
+
+async def _mjpeg_frames():
+    """Newest frames from the sink as multipart parts, until the stream ends or the viewer leaves."""
+    after, began = 0, time.monotonic()
+    while time.monotonic() - began < LIVE_MAX_VIEW_S:
+        try:
+            got = await asyncio.to_thread(requests.get, settings.stream_url + "/latest",
+                                          params={"after": after, "wait": "4"}, timeout=8)
+        except requests.RequestException:
+            return
+        if got.status_code == 200:
+            try:
+                after = int(got.headers.get("X-Frame-Seq", ""))
+            except ValueError:
+                after += 1
+            head = f"--{LIVE_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(got.content)}\r\n\r\n"
+            yield head.encode() + got.content + b"\r\n"
+        elif got.status_code == 204:
+            status = await asyncio.to_thread(_live_status)
+            if not status or not status.get("active"):
+                return
+        else:
+            return
+
+
+@router.get("/camera.mjpeg", include_in_schema=False)
+async def camera_mjpeg() -> Response:
+    if _kid_mode_on():
+        raise HTTPException(403, "Kid Mode is on")
+    return StreamingResponse(_mjpeg_frames(), media_type=f"multipart/x-mixed-replace; boundary={LIVE_BOUNDARY}",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 # --- Hermes memory ----------------------------------------------------------------------------------

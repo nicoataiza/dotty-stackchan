@@ -110,6 +110,8 @@ MCP_CALL_TOOLS = {
     "self.led.off": {},
     "self.led.auto": {},
     "self.servo.set_angles": {"yaw": int, "pitch": int},
+    # Jenny firmware camera-stream.patch: arm/stop the live camera stream (frames go to /mcp/vision/stream).
+    "self.camera.stream": {"on": bool, "seconds": int, "end_chat": bool},
 }
 _MCP_CALL_REQUIRED = {
     "self.audio_speaker.set_volume": ("volume",),
@@ -118,12 +120,14 @@ _MCP_CALL_REQUIRED = {
     "self.robot.stop_reminder": ("id",),
     "self.led.set_color": ("r", "g", "b"),
     "self.servo.set_angles": ("yaw", "pitch"),
+    "self.camera.stream": ("on",),
 }
 # Inclusive (low, high) per argument, from the firmware's own input schema. Only the Nous-Girl tools are
 # enforced here; the stock tools keep passing out-of-range values through so the device's rejection shows.
 _MCP_CALL_RANGES = {
     "self.led.set_color": {"r": (0, 255), "g": (0, 255), "b": (0, 255), "bright": (0, 100)},
     "self.servo.set_angles": {"yaw": (-128, 128), "pitch": (3, 87)},
+    "self.camera.stream": {"seconds": (10, 600)},
 }
 MIN_REMINDER_SECONDS = 60
 MAX_REMINDER_MESSAGE = 80

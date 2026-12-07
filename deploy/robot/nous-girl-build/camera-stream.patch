@@ -1,0 +1,802 @@
+diff --git a/main/application.cc b/main/application.cc
+index 105134c..3c05909 100644
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -1,4 +1,5 @@
+ #include "hg_crash.h"
++#include "hg_end_chat.h"   // camera-stream.patch
+ #include "application.h"
+ #include "assets.h"
+ #include "assets/lang_config.h"
+@@ -650,6 +651,12 @@ void Application::InitializeProtocol() {
+             } else if (strcmp(state->valuestring, "stop") == 0) {
+                 Schedule([this]() {
+                     if (GetDeviceState() == kDeviceStateSpeaking) {
++                        // camera-stream.patch: the reply to "turn on the camera" ends the conversation (standby, still wakeable).
++                        if (hg_end_chat::Get().Take(esp_timer_get_time() / 1000)) {
++                            ESP_LOGI(TAG, "end_chat: closing the conversation after this reply");
++                            protocol_->CloseAudioChannel();
++                            return;
++                        }
+                         if (listening_mode_ == kListeningModeManualStop) {
+                             SetDeviceState(kDeviceStateIdle);
+                         } else {
+diff --git a/main/audio/engines/afe_audio_engine.cc b/main/audio/engines/afe_audio_engine.cc
+index bd900b1..4896b4c 100644
+--- a/main/audio/engines/afe_audio_engine.cc
++++ b/main/audio/engines/afe_audio_engine.cc
+@@ -11,6 +11,7 @@
+ #include <esp_vadn_models.h>
+ 
+ #include "audio_service.h"
++#include "wake_words/hg_wake_engine.h"   // camera-stream.patch
+ #include "wake_words/custom_wake_word.h"
+ #include "wake_words/mww_wake_word.h"               // mww-switch.patch
+ #include "wake_words/models/hg_mww_model_config.h"   // mww-switch.patch: written by build.sh from the model manifest
+@@ -171,6 +172,7 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
+         }
+     }
+     // mww-switch.patch: one line per boot to compare the two engines on the same firmware (flip the setting, reboot).
++    HgActiveWakeEngine().store(hg_ww_engine_);   // camera-stream.patch: the live camera needs the light engine
+     ESP_LOGW(TAG, "wake engine %s: internal free=%u min=%u, PSRAM free=%u min=%u, %d ms since boot", hg_ww_engine_,
+              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+              (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+diff --git a/main/audio/wake_words/hg_wake_engine.h b/main/audio/wake_words/hg_wake_engine.h
+new file mode 100644
+index 0000000..f36f278
+--- /dev/null
++++ b/main/audio/wake_words/hg_wake_engine.h
+@@ -0,0 +1,11 @@
++// camera-stream.patch: which wake-word engine the AFE actually loaded ("microWakeWord", "MultiNet" or "none"), for
++// features that only fit in memory next to the light engine (the live camera). Set once by AfeAudioEngine at init.
++// AI-drafted (Claude Opus 5.5); human review pending.
++#pragma once
++
++#include <atomic>
++
++inline std::atomic<const char*>& HgActiveWakeEngine() {
++    static std::atomic<const char*> name{"none"};
++    return name;
++}
+diff --git a/main/boards/common/esp_video.cc b/main/boards/common/esp_video.cc
+index eedb99a..ecda4ad 100644
+--- a/main/boards/common/esp_video.cc
++++ b/main/boards/common/esp_video.cc
+@@ -460,10 +460,20 @@ static std::string HgHeapLine() {
+ }
+ 
+ void EspVideo::SetExplainUrl(const std::string& url, const std::string& token) {
++    std::lock_guard<std::mutex> lock(url_mutex_);   // camera-stream.patch: the stream task reads them
+     explain_url_ = url;
+     explain_token_ = token;
+ }
+ 
++// camera-stream.patch: the vision URL + token the server announced (the stream goes next to it).
++bool EspVideo::GetExplainEndpoint(std::string* url, std::string* token) {
++    std::lock_guard<std::mutex> lock(url_mutex_);
++    if (explain_url_.empty()) return false;
++    *url = explain_url_;
++    *token = explain_token_;
++    return true;
++}
++
+ bool EspVideo::Capture() {
+     const int64_t t0 = esp_timer_get_time();
+     if (!HgCameraEnabled().load()) {
+@@ -1255,19 +1265,23 @@ void HgEncTask(void* arg) {
+ }
+ }  // namespace
+ 
+-bool EspVideo::EncodeFrameJpeg(int quality, uint8_t** out, size_t* out_len) {
++// camera-stream.patch: the encoder of EncodeFrameJpeg on any buffer. stream: the live stream's frames, several a
++// second: log failures only, and always put the encoder's stack in PSRAM, so the stream never takes 10 KB of internal
++// RAM (the audio path's) several times a second.
++static bool HgEncodeJpeg(const uint8_t* src, size_t src_len, uint16_t w, uint16_t h, v4l2_pix_fmt_t fmt, int quality,
++                         uint8_t** out, size_t* out_len, bool stream) {
+     *out = nullptr;
+     *out_len = 0;
+-    if (frame_.data == nullptr || frame_.len == 0) {
++    if (src == nullptr || src_len == 0) {
+         ESP_LOGE(TAG, "photo: encode called without a frame");
+         return false;
+     }
+     HgEncJob job = {};
+-    job.src = frame_.data;
+-    job.src_len = frame_.len;
+-    job.w = frame_.width ? frame_.width : 320;
+-    job.h = frame_.height ? frame_.height : 240;
+-    job.fmt = frame_.format;
++    job.src = src;
++    job.src_len = src_len;
++    job.w = w;
++    job.h = h;
++    job.fmt = fmt;
+     job.q = (uint8_t)quality;
+     job.done = xSemaphoreCreateBinary();
+     if (job.done == nullptr) {
+@@ -1275,7 +1289,7 @@ bool EspVideo::EncodeFrameJpeg(int quality, uint8_t** out, size_t* out_len) {
+         return false;
+     }
+     constexpr uint32_t kStack = 10 * 1024;
+-    const bool internal_ok =
++    const bool internal_ok = !stream &&
+         heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= 32 * 1024;
+     const UBaseType_t caps = internal_ok ? (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+                                          : (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+@@ -1307,13 +1321,74 @@ bool EspVideo::EncodeFrameJpeg(int quality, uint8_t** out, size_t* out_len) {
+         if (job.out) heap_caps_free(job.out);
+         return false;
+     }
+-    ESP_LOGI(TAG, "photo: JPEG q%d %u bytes in %d ms (stack in %s)", quality, (unsigned)job.out_len,
+-             ms, internal_ok ? "SRAM" : "PSRAM");
++    if (!stream) {
++        ESP_LOGI(TAG, "photo: JPEG q%d %u bytes in %d ms (stack in %s)", quality, (unsigned)job.out_len,
++                 ms, internal_ok ? "SRAM" : "PSRAM");
++    }
+     *out = job.out;
+     *out_len = job.out_len;
+     return true;
+ }
+ 
++bool EspVideo::EncodeFrameJpeg(int quality, uint8_t** out, size_t* out_len) {
++    return HgEncodeJpeg(frame_.data, frame_.len, frame_.width ? frame_.width : 320, frame_.height ? frame_.height : 240,
++                        frame_.format, quality, out, out_len, false);
++}
++
++// camera-stream.patch: the newest camera frame as a JPEG for the live stream. Copies the frame into its own PSRAM buffer
++// under the camera lock (so a photo taken meanwhile keeps its own frame_), then encodes outside the lock. No screen
++// preview. *out is heap_caps memory: free it with heap_caps_free.
++bool EspVideo::GrabStreamJpeg(int quality, uint8_t** out, size_t* out_len) {
++    *out = nullptr;
++    *out_len = 0;
++    if (!HgCameraEnabled().load()) return false;
++    const uint16_t w = frame_.width ? frame_.width : 320;
++    const uint16_t h = frame_.height ? frame_.height : 240;
++    v4l2_pix_fmt_t fmt = sensor_format_;
++    size_t len = 0;
++    {
++        std::lock_guard<std::mutex> lock(cam_mutex_);
++        if (!streaming_on_ || video_fd_ < 0) return false;
++        if (!hw_stream_ && !StreamLocked(true)) return false;
++        for (int pass = 0; pass < 2; ++pass) {   // the first buffer can be stale
++            struct v4l2_buffer buf = {};
++            buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++            buf.memory = V4L2_MEMORY_MMAP;
++            if (ioctl(video_fd_, VIDIOC_DQBUF, &buf) != 0) return false;
++            if (pass == 1 && buf.index < mmap_buffers_.size()) {
++                len = MIN((size_t)buf.bytesused, mmap_buffers_[buf.index].length);
++                if (stream_buf_size_ < len) {
++                    if (stream_buf_) heap_caps_free(stream_buf_);
++                    stream_buf_ = (uint8_t*)heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++                    stream_buf_size_ = stream_buf_ ? len : 0;
++                }
++                if (stream_buf_ == nullptr) {
++                    len = 0;
++                } else if (fmt == V4L2_PIX_FMT_RGB565X) {   // big-endian RGB565: swap to little-endian, as Capture() does
++                    auto src16 = (const uint16_t*)mmap_buffers_[buf.index].start;
++                    auto dst16 = (uint16_t*)stream_buf_;
++                    for (size_t i = 0; i < len / 2; i++) dst16[i] = __builtin_bswap16(src16[i]);
++                    fmt = V4L2_PIX_FMT_RGB565;
++                } else {
++                    memcpy(stream_buf_, mmap_buffers_[buf.index].start, len);
++                    if (fmt == V4L2_PIX_FMT_YUV422P) fmt = V4L2_PIX_FMT_YUYV;   // packed YUYV, as Capture() labels it
++                }
++            }
++            if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) return false;
++        }
++    }
++    if (len == 0) return false;
++    return HgEncodeJpeg(stream_buf_, len, w, h, fmt, quality, out, out_len, true);
++}
++
++// camera-stream.patch: give the stream's frame buffer back (the stream task calls it when the stream ends).
++void EspVideo::EndStreamFrames() {
++    std::lock_guard<std::mutex> lock(cam_mutex_);
++    if (stream_buf_) heap_caps_free(stream_buf_);
++    stream_buf_ = nullptr;
++    stream_buf_size_ = 0;
++}
++
+ // headphone-girl patch: one-shot JPEG for saving photos to the SD card
+ bool EspVideo::CaptureJpeg(std::string& jpeg, int quality) {
+     hg_cam_gate::PhotoScope gate;   // v3.6.2: follow paused for capture + encode
+diff --git a/main/boards/common/esp_video.h b/main/boards/common/esp_video.h
+index b48f6e9..48501e7 100644
+--- a/main/boards/common/esp_video.h
++++ b/main/boards/common/esp_video.h
+@@ -48,6 +48,9 @@ private:
+     std::string explain_token_;
+     std::thread encoder_thread_;
+     std::mutex cam_mutex_;   // Capture() and GrabFrame() share the stream
++    std::mutex url_mutex_;   // camera-stream.patch: explain_url_ / explain_token_ (the stream task reads them)
++    uint8_t* stream_buf_ = nullptr;   // camera-stream.patch: the live stream's frame copy (PSRAM), only while it runs
++    size_t stream_buf_size_ = 0;
+ 
+ public:
+     EspVideo(const esp_video_init_config_t& config);
+@@ -70,4 +73,8 @@ public:
+     // v3.6.2: helpers for photos
+     bool ShowPreview();
+     bool EncodeFrameJpeg(int quality, uint8_t** out, size_t* out_len);
++    // camera-stream.patch: the live camera stream (boards/m5stack/core-s3/hg_cam_stream.cc)
++    bool GetExplainEndpoint(std::string* url, std::string* token);
++    bool GrabStreamJpeg(int quality, uint8_t** out, size_t* out_len);
++    void EndStreamFrames();
+ };
+diff --git a/main/boards/m5stack/core-s3/hg_cam_stream.cc b/main/boards/m5stack/core-s3/hg_cam_stream.cc
+new file mode 100644
+index 0000000..9c406b8
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_cam_stream.cc
+@@ -0,0 +1,292 @@
++// Live camera stream (camera-stream.patch). See hg_cam_stream.h and hg_stream_logic.h.
++// AI-drafted (Claude Opus 5.5); human review pending.
++#include "hg_cam_stream.h"
++
++#include "hg_stream_logic.h"
++#include "hg_end_chat.h"
++#include "hg_cam_gate.h"
++#include "wake_words/hg_wake_engine.h"
++
++#include <esp_heap_caps.h>
++#include <esp_log.h>
++#include <esp_timer.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/idf_additions.h>
++#include <freertos/task.h>
++
++#include <cJSON.h>
++
++#include <string>
++#include <utility>
++
++#include <errno.h>
++#include <fcntl.h>
++#include <netdb.h>
++#include <sys/select.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include "application.h"
++#include "board.h"
++#include "camera.h"
++#include "esp_video.h"
++#include "mcp_server.h"
++#include "system_info.h"
++
++#define TAG "HgCamStream"
++
++namespace hg_cam_stream {
++namespace {
++
++constexpr int kIoTimeoutMs = 3000;
++constexpr int kMaxGrabFailures = 5;
++constexpr uint32_t kStackBytes = 6144;
++
++EspVideo* g_camera = nullptr;
++Hooks g_hooks;
++hg_stream::Session g_session;
++TaskHandle_t g_task = nullptr;
++
++int64_t NowMs() { return esp_timer_get_time() / 1000; }
++size_t InternalFree() { return heap_caps_get_free_size(MALLOC_CAP_INTERNAL); }
++size_t InternalLargest() { return heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); }
++bool Idle() { return Application::GetInstance().GetDeviceState() == kDeviceStateIdle; }
++
++void Light(bool on) {
++    if (g_hooks.watched_light) g_hooks.watched_light(on);
++}
++
++bool SendAll(int fd, const char* data, size_t n) {
++    while (n > 0) {
++        const int sent = send(fd, data, n, 0);
++        if (sent <= 0) return false;
++        data += sent;
++        n -= static_cast<size_t>(sent);
++    }
++    return true;
++}
++bool SendAll(int fd, const std::string& s) { return SendAll(fd, s.data(), s.size()); }
++
++// A plain lwIP socket with a bounded connect, like the focus timer's Exchange(): no helper task, nothing that
++// outlives the stream. -1 on failure.
++int Connect(const std::string& host, int port) {
++    struct addrinfo hints = {};
++    hints.ai_family = AF_INET;
++    hints.ai_socktype = SOCK_STREAM;
++    struct addrinfo* res = nullptr;
++    if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0 || res == nullptr) return -1;
++    int fd = socket(res->ai_family, res->ai_socktype, 0);
++    bool ok = false;
++    if (fd >= 0) {
++        struct timeval tv = {kIoTimeoutMs / 1000, (kIoTimeoutMs % 1000) * 1000};
++        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++        const int fl = fcntl(fd, F_GETFL, 0);
++        fcntl(fd, F_SETFL, fl | O_NONBLOCK);
++        if (connect(fd, res->ai_addr, res->ai_addrlen) == 0 || errno == EINPROGRESS) {
++            fd_set wset;
++            FD_ZERO(&wset);
++            FD_SET(fd, &wset);
++            int err = 0;
++            socklen_t el = sizeof(err);
++            ok = select(fd + 1, nullptr, &wset, nullptr, &tv) > 0 &&
++                 getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0;
++        }
++        fcntl(fd, F_SETFL, fl);
++    }
++    freeaddrinfo(res);
++    if (!ok && fd >= 0) {
++        close(fd);
++        fd = -1;
++    }
++    return fd;
++}
++
++// The Pi answers (and closes) when it ends the stream: stopped from the dashboard or by voice, Kid Mode, a newer
++// upload. Any byte or EOF from it means "stop".
++bool ServerEnded(int fd) {
++    char b[64];
++    const int n = recv(fd, b, sizeof(b), MSG_DONTWAIT);
++    if (n > 0 || n == 0) return true;
++    return errno != EAGAIN && errno != EWOULDBLOCK;
++}
++
++bool SendFrame(int fd, const uint8_t* jpeg, size_t len) {
++    return SendAll(fd, hg_stream::ChunkHead(hg_stream::FrameChunkSize(len))) &&
++           SendAll(fd, hg_stream::PartHead(len)) &&
++           SendAll(fd, reinterpret_cast<const char*>(jpeg), len) &&
++           SendAll(fd, "\r\n\r\n", 4);   // end of the part, end of the chunk
++}
++
++// One stream, from connect to close. Returns why it ended (for the log).
++const char* RunOnce() {
++    std::string explain, token, url, host, path, head;
++    int port = 0;
++    if (g_camera == nullptr || !g_camera->GetExplainEndpoint(&explain, &token) ||
++        !hg_stream::StreamUrlFromExplain(explain, &url) || !hg_timer::SplitHttpUrl(url, &host, &port, &path)) {
++        return "no plain-http vision URL from the server";
++    }
++    if (!hg_stream::RequestHead(host, port, path, token, SystemInfo::GetMacAddress(), Board::GetInstance().GetUuid(), &head)) {
++        return "unusable header value";
++    }
++    // Follow faces pauses (and frees its model) for the whole stream; a photo meanwhile still works (the gate counts).
++    hg_cam_gate::PhotoScope gate;
++    const int fd = Connect(host, port);
++    if (fd < 0) return "could not connect to the server";
++    const char* why = "time is up";
++    if (!SendAll(fd, head)) {
++        close(fd);
++        return "could not send the request";
++    }
++    ESP_LOGI(TAG, "streaming to %s:%d%s (%d s left), internal free %u", host.c_str(), port, path.c_str(),
++             g_session.RemainingS(NowMs()), (unsigned)InternalFree());
++    Light(true);
++    int64_t last_light = NowMs(), stats_from = NowMs();
++    int frames = 0, window_frames = 0, grab_failures = 0;
++    size_t bytes = 0, low_internal = InternalFree();
++    while (true) {
++        const int64_t t0 = NowMs();
++        if (!g_session.KeepGoing(t0)) {
++            why = g_session.RemainingS(t0) > 0 ? "stopped" : "time is up";
++            break;
++        }
++        const size_t internal = InternalFree();
++        if (internal < low_internal) low_internal = internal;
++        if (hg_stream::ShouldStopForMemory(internal)) {
++            why = "internal RAM ran low";
++            break;
++        }
++        if (ServerEnded(fd)) {
++            why = "the server ended it";
++            break;
++        }
++        uint8_t* jpeg = nullptr;
++        size_t len = 0;
++        if (!g_camera->GrabStreamJpeg(hg_stream::kJpegQuality, &jpeg, &len)) {
++            if (++grab_failures >= kMaxGrabFailures) {
++                why = "the camera gave no frames";
++                break;
++            }
++        } else {
++            grab_failures = 0;
++            const bool sent = SendFrame(fd, jpeg, len);
++            heap_caps_free(jpeg);
++            if (!sent) {
++                why = "the server stopped reading";
++                break;
++            }
++            ++frames;
++            ++window_frames;
++            bytes += len;
++        }
++        const int64_t now = NowMs();
++        if (now - last_light >= hg_stream::kLedRefreshMs && Idle()) {
++            Light(true);
++            last_light = now;
++        }
++        if (now - stats_from >= hg_stream::kStatsEveryMs) {
++            ESP_LOGI(TAG, "stream: %.1f fps, %u frames, avg %u B, internal free %u (low %u), %d s left",
++                     window_frames * 1000.0 / (now - stats_from), (unsigned)frames, (unsigned)(frames ? bytes / frames : 0),
++                     (unsigned)internal, (unsigned)low_internal, g_session.RemainingS(now));
++            stats_from = now;
++            window_frames = 0;
++        }
++        vTaskDelay(pdMS_TO_TICKS(hg_stream::SleepMs(t0, NowMs())));
++    }
++    SendAll(fd, hg_stream::Trailer());   // best effort: the server may already have closed
++    close(fd);
++    g_camera->EndStreamFrames();
++    Light(false);
++    ESP_LOGI(TAG, "stream ended (%s): %d frames, %u KB, internal RAM low point %u", why, frames,
++             (unsigned)(bytes / 1024), (unsigned)low_internal);
++    return why;
++}
++
++void Task(void*) {
++    while (true) {
++        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
++        do {
++            const char* why = RunOnce();
++            if (why != nullptr && g_session.KeepGoing(NowMs())) {
++                // it ended early (connect failed, server went away): do not retry in a loop
++                g_session.RequestStop();
++            }
++        } while (g_session.Finish(NowMs()));
++    }
++}
++
++std::string Json(bool ok, bool streaming, const char* error, int seconds) {
++    cJSON* o = cJSON_CreateObject();
++    cJSON_AddBoolToObject(o, "ok", ok);
++    cJSON_AddBoolToObject(o, "streaming", streaming);
++    if (error != nullptr && *error) cJSON_AddStringToObject(o, "error", error);
++    if (seconds > 0) cJSON_AddNumberToObject(o, "seconds", seconds);
++    char* s = cJSON_PrintUnformatted(o);
++    std::string out = s ? s : "{}";
++    cJSON_free(s);
++    cJSON_Delete(o);
++    return out;
++}
++
++std::string Arm(int seconds, bool end_chat) {
++    std::string explain, token, url;
++    hg_stream::StartCheck c;
++    c.camera_enabled = HgCameraEnabled().load();
++    c.wake_engine = HgActiveWakeEngine().load();
++    c.internal_free = InternalFree();
++    c.internal_largest = InternalLargest();
++    c.server_known = g_camera != nullptr && g_camera->GetExplainEndpoint(&explain, &token) &&
++                     hg_stream::StreamUrlFromExplain(explain, &url);
++    const hg_stream::Refusal r = hg_stream::CheckStart(c);
++    if (r != hg_stream::Refusal::kNone) {
++        ESP_LOGW(TAG, "refused: %s (camera %d, wake engine %s, internal free %u largest %u)", hg_stream::RefusalCode(r),
++                 (int)c.camera_enabled, c.wake_engine ? c.wake_engine : "?", (unsigned)c.internal_free,
++                 (unsigned)c.internal_largest);
++        return Json(false, g_session.Running(), hg_stream::RefusalCode(r), 0);
++    }
++    if (g_task == nullptr &&
++        xTaskCreatePinnedToCoreWithCaps(Task, "hg_stream", kStackBytes, nullptr, 2, &g_task, tskNO_AFFINITY,
++                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
++        g_task = nullptr;
++        ESP_LOGE(TAG, "could not start the stream task");
++        return Json(false, false, "no_task", 0);
++    }
++    const int s = hg_stream::ClampSeconds(seconds);
++    if (end_chat) hg_end_chat::Get().Arm(NowMs());
++    if (g_session.Arm(NowMs(), s)) xTaskNotifyGive(g_task);
++    ESP_LOGI(TAG, "armed for %d s (end_chat %d)", s, (int)end_chat);
++    return Json(true, true, nullptr, s);
++}
++
++}  // namespace
++
++bool Streaming() { return g_session.Running(); }
++
++void Init(EspVideo* camera, Hooks hooks) {
++    g_camera = camera;
++    g_hooks = std::move(hooks);
++    if (camera == nullptr) return;
++    McpServer::GetInstance().AddTool(
++        "self.camera.stream",
++        "Live camera view for the owner's dashboard. on=true starts it: she sends camera frames to the server for "
++        "`seconds` (10-600, default 300) and her lights turn red while it runs; end_chat=true also ends the "
++        "conversation after the current reply. on=false stops it. Refused when the camera is off in Settings, when "
++        "the light wake word (microWakeWord) is not the active wake engine, or when internal memory is low.\n"
++        "Returns JSON: ok, streaming, and error when refused.",
++        PropertyList({Property("on", kPropertyTypeBoolean),
++                      Property("seconds", kPropertyTypeInteger, hg_stream::kDefaultSeconds, hg_stream::kMinSeconds,
++                               hg_stream::kMaxSeconds),
++                      Property("end_chat", kPropertyTypeBoolean, false)}),
++        [](const PropertyList& p) -> ReturnValue {
++            if (!p["on"].value<bool>()) {
++                hg_end_chat::Get().Clear();
++                const bool was = g_session.Running();
++                g_session.RequestStop();
++                ESP_LOGI(TAG, "stop requested (was streaming %d)", (int)was);
++                return Json(true, false, nullptr, 0);
++            }
++            return Arm(p["seconds"].value<int>(), p["end_chat"].value<bool>());
++        });
++}
++
++}  // namespace hg_cam_stream
+diff --git a/main/boards/m5stack/core-s3/hg_cam_stream.h b/main/boards/m5stack/core-s3/hg_cam_stream.h
+new file mode 100644
+index 0000000..4a0a802
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_cam_stream.h
+@@ -0,0 +1,23 @@
++// Live camera stream (camera-stream.patch): self.camera.stream and the task that pushes JPEG frames to the Pi.
++// The rules live in hg_stream_logic.h (host-tested); this file is the ESP-IDF glue.
++// AI-drafted (Claude Opus 5.5); human review pending.
++#pragma once
++
++#include <functional>
++
++class EspVideo;
++
++namespace hg_cam_stream {
++
++struct Hooks {
++    // true: show the "being watched" light (called again every few seconds while she is idle, because the Pi's
++    // tool indicator and her state colours repaint the LEDs); false: give the LEDs back to her state colours.
++    std::function<void(bool on)> watched_light;
++};
++
++// Registers the self.camera.stream MCP tool. Call once, after the camera exists, before the tool list is sent.
++void Init(EspVideo* camera, Hooks hooks);
++
++bool Streaming();
++
++}  // namespace hg_cam_stream
+diff --git a/main/boards/m5stack/core-s3/hg_stream_logic.h b/main/boards/m5stack/core-s3/hg_stream_logic.h
+new file mode 100644
+index 0000000..ac1dcbb
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_stream_logic.h
+@@ -0,0 +1,174 @@
++// Live camera stream (camera-stream.patch): the pure rules, host-tested (host-tests/test_hg_stream.cc).
++//
++// While armed, the stream task pushes JPEG frames to the Pi over ONE chunked HTTP POST on a plain socket:
++//   POST <vision base>/mcp/vision/stream   (the Pi's photo route with /explain -> /stream; same Bearer token)
++//   Content-Type: multipart/x-mixed-replace; boundary=hgframe
++// and one multipart part per frame. The Pi keeps only the newest frame in memory and shows it on its dashboard
++// behind the dashboard login; she never listens on a port herself.
++//
++// No ESP-IDF headers here. AI-drafted (Claude Opus 5.5); human review pending.
++#pragma once
++
++#include <atomic>
++#include <cctype>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <string>
++
++#include "hg_timer_logic.h"   // BaseFromOtaUrl, SplitHttpUrl (the same plain-http-on-the-LAN rule as the focus timer)
++
++namespace hg_stream {
++
++constexpr int kMinSeconds = 10;
++constexpr int kMaxSeconds = 600;
++constexpr int kDefaultSeconds = 300;
++constexpr int kFrameIntervalMs = 150;   // ~6-7 fps when the encoder keeps up (320x240)
++constexpr int kMinSleepMs = 10;         // always yield a little, even when a frame ran late
++constexpr int kJpegQuality = 50;        // ~8-15 KB a frame
++constexpr int kLedRefreshMs = 2000;     // re-assert the red "being watched" light this often while idle
++constexpr int kStatsEveryMs = 10000;    // one log line with fps and the internal RAM low point
++// Internal RAM: the audio path (AFE, wake word, Opus) lives there; the stream must never starve it.
++constexpr size_t kStartInternalFree = 30 * 1024;     // refuse to start below this
++constexpr size_t kStartInternalLargest = 12 * 1024;  // ... or when no block this big is left (lwIP buffers)
++constexpr size_t kStopInternalFree = 14 * 1024;      // stop a running stream below this
++constexpr const char* kBoundary = "hgframe";
++
++inline int ClampSeconds(int s) { return s < kMinSeconds ? kMinSeconds : (s > kMaxSeconds ? kMaxSeconds : s); }
++
++enum class Refusal { kNone, kCameraOff, kWakeEngine, kLowMemory, kNoServer };
++
++inline const char* RefusalCode(Refusal r) {
++    switch (r) {
++        case Refusal::kNone: return "";
++        case Refusal::kCameraOff: return "camera_off";
++        case Refusal::kWakeEngine: return "wake_engine";
++        case Refusal::kLowMemory: return "low_memory";
++        case Refusal::kNoServer: return "no_server";
++    }
++    return "unknown";
++}
++
++struct StartCheck {
++    bool camera_enabled = false;     // Settings > Camera
++    const char* wake_engine = "";    // the engine the AFE actually loaded ("microWakeWord", "MultiNet", "none")
++    size_t internal_free = 0;
++    size_t internal_largest = 0;
++    bool server_known = false;       // the server gave her a plain-http vision URL
++};
++
++// Order matters only for the message: the first reason that applies is reported.
++inline Refusal CheckStart(const StartCheck& c) {
++    if (!c.camera_enabled) return Refusal::kCameraOff;
++    if (c.wake_engine == nullptr || std::string(c.wake_engine) != "microWakeWord") return Refusal::kWakeEngine;
++    if (!c.server_known) return Refusal::kNoServer;
++    if (c.internal_free < kStartInternalFree || c.internal_largest < kStartInternalLargest) return Refusal::kLowMemory;
++    return Refusal::kNone;
++}
++
++inline bool ShouldStopForMemory(size_t internal_free) { return internal_free < kStopInternalFree; }
++
++// "http://host[:port]/.../explain" (the vision URL the server announced) -> "http://host[:port]/.../stream".
++// Plain http to a LAN host only, like the focus timer: https (a cloud server), odd hosts, or a URL that is not an
++// explain route give false, so she never streams anywhere but the server the owner pointed her at.
++inline bool StreamUrlFromExplain(const std::string& explain, std::string* url) {
++    std::string base;
++    if (!hg_timer::BaseFromOtaUrl(explain, &base)) return false;
++    std::string path = explain.substr(base.size());
++    const size_t cut = path.find_first_of("?#");
++    if (cut != std::string::npos) path.resize(cut);
++    static const char kExplain[] = "/explain";
++    const size_t n = sizeof(kExplain) - 1;
++    if (path.size() < n || path.compare(path.size() - n, n, kExplain) != 0) return false;
++    for (unsigned char ch : path) {
++        if (!(std::isalnum(ch) || ch == '/' || ch == '-' || ch == '_' || ch == '.')) return false;
++    }
++    *url = base + path.substr(0, path.size() - n) + "/stream";
++    return true;
++}
++
++// Header values come from the server (token) and the board (ids): anything that could break the header block is refused.
++inline bool HeaderSafe(const std::string& v) {
++    if (v.size() > 512) return false;
++    for (unsigned char ch : v) {
++        if (ch < 0x20 || ch > 0x7e) return false;
++    }
++    return true;
++}
++
++inline bool RequestHead(const std::string& host, int port, const std::string& path, const std::string& token,
++                        const std::string& device_id, const std::string& client_id, std::string* out) {
++    if (!HeaderSafe(host) || !HeaderSafe(path) || !HeaderSafe(token) || !HeaderSafe(device_id) || !HeaderSafe(client_id)) {
++        return false;
++    }
++    std::string r = "POST " + path + " HTTP/1.1\r\nHost: " + host;
++    if (port != 80) r += ":" + std::to_string(port);
++    r += "\r\nContent-Type: multipart/x-mixed-replace; boundary=";
++    r += kBoundary;
++    r += "\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n";
++    if (!token.empty()) r += "Authorization: Bearer " + token + "\r\n";
++    if (!device_id.empty()) r += "Device-Id: " + device_id + "\r\n";
++    if (!client_id.empty()) r += "Client-Id: " + client_id + "\r\n";
++    *out = r + "\r\n";
++    return true;
++}
++
++// One frame = one HTTP chunk holding one multipart part: ChunkHead(PartHead(n).size() + n + 2), PartHead(n), the JPEG,
++// "\r\n" (end of part), "\r\n" (end of chunk).
++inline std::string PartHead(size_t jpeg_len) {
++    return std::string("--") + kBoundary + "\r\nContent-Type: image/jpeg\r\nContent-Length: " +
++           std::to_string(jpeg_len) + "\r\n\r\n";
++}
++
++inline std::string ChunkHead(size_t n) {
++    char buf[20];
++    std::snprintf(buf, sizeof(buf), "%zx\r\n", n);
++    return buf;
++}
++
++inline size_t FrameChunkSize(size_t jpeg_len) { return PartHead(jpeg_len).size() + jpeg_len + 2; }
++
++// The closing boundary in its own chunk, then the zero chunk that ends the body.
++inline std::string Trailer() {
++    const std::string tail = std::string("--") + kBoundary + "--\r\n";
++    return ChunkHead(tail.size()) + tail + "\r\n0\r\n\r\n";
++}
++
++inline int SleepMs(int64_t frame_start_ms, int64_t now_ms) {
++    const int64_t left = kFrameIntervalMs - (now_ms - frame_start_ms);
++    return left < kMinSleepMs ? kMinSleepMs : static_cast<int>(left);
++}
++
++// The stream's lifetime: armed until a deadline; arming again while it runs moves the deadline (never shortens it below
++// what is left of the new request). Thread-safe: the MCP tool arms and stops, the stream task reads.
++class Session {
++public:
++    // Returns true when this call started a new stream (the caller then starts the task).
++    bool Arm(int64_t now_ms, int seconds) {
++        const int64_t until = now_ms + static_cast<int64_t>(ClampSeconds(seconds)) * 1000;
++        stop_.store(false);
++        deadline_.store(until);
++        return !running_.exchange(true);
++    }
++    void RequestStop() { stop_.store(true); }
++    // The task asks this before each frame.
++    bool KeepGoing(int64_t now_ms) const { return !stop_.load() && now_ms < deadline_.load(); }
++    int RemainingS(int64_t now_ms) const {
++        const int64_t left = deadline_.load() - now_ms;
++        return left > 0 ? static_cast<int>((left + 999) / 1000) : 0;
++    }
++    bool Running() const { return running_.load(); }
++    // The task calls this as it exits. If Arm() ran after its last KeepGoing() check, returns true: start again.
++    bool Finish(int64_t now_ms) {
++        running_.store(false);
++        if (!stop_.load() && now_ms < deadline_.load()) return !running_.exchange(true);
++        return false;
++    }
++
++private:
++    std::atomic<int64_t> deadline_{0};
++    std::atomic<bool> stop_{false};
++    std::atomic<bool> running_{false};
++};
++
++}  // namespace hg_stream
+diff --git a/main/boards/m5stack/core-s3/m5stack_core_s3.cc b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
+index c6d66fc..88f50c3 100644
+--- a/main/boards/m5stack/core-s3/m5stack_core_s3.cc
++++ b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
+@@ -38,6 +38,7 @@
+ #include "hg_dj_logic.h"   // v3.6.7-dj tap vs swipe, DJ buttons
+ #include "hg_meme_overlay.h"   // v3.6.7-dj6 full-screen meme (self.screen.show_image)
+ #include "hg_timer_overlay.h"  // focus-timer badge + alert (polls the Pi)
++#include "hg_cam_stream.h"     // camera-stream.patch: live camera to the Pi dashboard
+ #include <cJSON.h>
+ #include <esp_heap_caps.h>
+ #include <esp_random.h>
+@@ -1093,6 +1094,16 @@ public:
+         InitializeSensors();   // ★ 传感器（摸头/摇晃）+ 待机小动作
+         // headphone-girl patch: SD / profile / face-cache / dance / face tools
+         hg_agent::RegisterTools(GetDisplay(), camera_, servo_);
++        // camera-stream.patch: self.camera.stream. The red light is the "being watched" cue; "normal" hands the LEDs back.
++        {
++            hg_cam_stream::Hooks sh;
++            sh.watched_light = [this](bool on) {
++                if (fairy_led_ == nullptr) return;
++                if (on) fairy_led_->ApplyLight("color", "#FF0000", "", "", false, 60);
++                else fairy_led_->ApplyLight("normal", "", "", "", false, 100);
++            };
++            hg_cam_stream::Init(camera_, std::move(sh));
++        }
+         // v3.6.7-dj7: dj6 full-screen self.screen.show_image is NOT registered any more. It reserved
+         // 600 KB + 1 of PSRAM when the reply had no Content-Length (largest free block was ~240 KB),
+         // and the bridge is back on the stock preview. Code kept in hg_meme_overlay.cc, unused.
+diff --git a/main/hg_end_chat.h b/main/hg_end_chat.h
+new file mode 100644
+index 0000000..08d4493
+--- /dev/null
++++ b/main/hg_end_chat.h
+@@ -0,0 +1,35 @@
++// camera-stream.patch: "end the conversation after this reply" (self.camera.stream end_chat=true).
++//
++// The tool arms it; Application's "tts stop" handler takes it and closes the audio channel (she goes to standby and
++// stays wakeable) instead of listening again. Only a reply that ends within kWindowMs of arming counts, so a stale flag
++// can never cut a later conversation short. Pure C++ (host-tested in host-tests/test_hg_stream.cc).
++// AI-drafted (Claude Opus 5.5); human review pending.
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++
++namespace hg_end_chat {
++
++constexpr int64_t kWindowMs = 60000;
++
++class Flag {
++public:
++    void Arm(int64_t now_ms) { armed_at_.store(now_ms); }
++    void Clear() { armed_at_.store(kNone); }
++    bool Take(int64_t now_ms) {
++        const int64_t at = armed_at_.exchange(kNone);
++        return at != kNone && now_ms >= at && now_ms - at <= kWindowMs;
++    }
++
++private:
++    static constexpr int64_t kNone = INT64_MIN;
++    std::atomic<int64_t> armed_at_{kNone};
++};
++
++inline Flag& Get() {
++    static Flag f;
++    return f;
++}
++
++}  // namespace hg_end_chat

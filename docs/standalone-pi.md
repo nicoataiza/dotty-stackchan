@@ -144,7 +144,8 @@ If the robot cannot reach the Pi it keeps trying the new URL; `--restore` return
 ## Dashboard (Phase 6): `http://<PI_IP>:8081/ui`
 
 Dotty's FastAPI + HTMX dashboard, run as the `dashboard` compose service in a Pi profile (`DOTTY_DASHBOARD_PROFILE=pi`). It
-shows the Kid Mode switch, robot controls (say, songs, head, LED, take a photo), the last photo, the **Hermes memory manager**,
+shows the Kid Mode switch, robot controls (say, songs, head, LED, take a photo), the last photo, the **live camera** (Jenny firmware),
+the **Hermes memory manager**,
 a Pi health card, recent voice turns, the tool inventory, and the avatar. Dotty's perception, security, smart-mode, story, dance
 and mood cards are not shown (no `dotty-behaviour` on the Pi), and `/admin/*`, `/api/voice/*` and `/metrics` are not served.
 
@@ -178,6 +179,27 @@ Hardening: uid 1000, read-only root filesystem, all capabilities dropped, `no-ne
 Photos: voice `take_photo` and the robot tool `robot_what_do_you_see` both follow the sink contract (decision #29: poll until a photo newer than `since` exists, then ask DeepSeek `deepseek-flash` about the image; the image is never stored or logged).
 
 Hermes admin env: `hermes-profile/install.sh` copies `DOTTY_ADMIN_TOKEN` from `deploy/pi/.env` into the profile `.env` (mode 600, a rotated token is updated on the next run) and sets `DOTTY_ADMIN_URL=http://127.0.0.1:8003`. Restart the gateway afterwards (`systemctl --user restart hermes-gateway-stackchan`) so the MCP servers see it.
+
+### Live camera (Jenny firmware with `camera-stream.patch`)
+
+*AI-drafted (Claude Opus 5.5); human review pending.*
+
+Watch the robot's camera on the dashboard: **Robot > Live camera > Watch live (5 min)**, or say **"Hey Jenny, turn on the
+camera"**. Stop it with the **Stop** button or **"Hey Jenny, stop the camera"**; it also stops by itself after 5 minutes.
+
+- **She pushes, the Pi serves.** The robot opens one HTTP upload to xiaozhi (`POST /mcp/vision/stream`, the same device token as
+  a photo) and sends one 320x240 JPEG per part, about 5-7 a second. xiaozhi keeps only the newest frame, in memory. The dashboard
+  re-serves it as MJPEG (`/ui/pi/camera.mjpeg`) behind its login. The robot never listens on a port, so the LAN cannot reach the
+  camera without the dashboard password.
+- **By voice** she says one line ("The camera is on for 5 minutes...") and then ends the conversation, so Hermes is not kept busy;
+  she is in standby and still hears "Hey Jenny". Hermes's own tool is `robot_camera` (`on`, `minutes` 1-10).
+- **Her lights turn red** while the camera streams (she paints them back every few seconds while idle).
+- **Refused** in Kid Mode (the sink refuses the upload, and turning Kid Mode on ends a running stream within a second), when the
+  camera is off in her Settings, unless **Settings > Wake words > Light wake word** is on and active (MultiNet leaves too little
+  internal RAM), and when her internal RAM is low. A stream that pushes her internal RAM under 14 KB stops itself.
+- Loopback-only routes on xiaozhi for the dashboard and the tool: `GET /mcp/vision/stream/latest?after=<seq>&wait=<s>`,
+  `GET /mcp/vision/stream/status`, `POST /mcp/vision/stream/stop`. Turning it on succeeds only once the first frame has arrived
+  (the admin route cannot say whether the robot agreed); the robot logs why it refused (`HgCamStream: refused: ...`).
 
 ### Apps tab and the focus timer
 

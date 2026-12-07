@@ -56,7 +56,7 @@ class TestManifests(unittest.TestCase):
         stock_part, nous_part = source.split("def _nous_led")
         nous_names = set(re.findall(r'"(self\.[a-z_.]+)"', nous_part))
         self.assertEqual(nous_names, {"self.led.off", "self.led.auto", "self.led.set_color", "self.servo.set_angles",
-                                      "self.camera.take_photo"})
+                                      "self.camera.take_photo", "self.camera.stream"})
         self.assertLessEqual(nous_names, set(manifest(profiles.PROFILES["nous-girl"])))
 
     def test_nous_girl_argument_names_and_limits_match_its_manifest(self):

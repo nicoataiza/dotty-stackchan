@@ -25,6 +25,8 @@ from stackchan_robot import tools  # noqa: E402
 
 
 def _budget(tool: str) -> float:
+    if tool == "robot_camera":
+        return 14.0  # arm + wait for the first frame (tools.STREAM_FIRST_FRAME_S) + slack
     if tool != "robot_what_do_you_see":
         return 5.0
     try:
@@ -55,6 +57,10 @@ def build_server() -> Any:
     @mcp.tool(name="robot_what_do_you_see", description=tools.TOOLS["robot_what_do_you_see"]["description"])
     async def robot_what_do_you_see(question: str) -> dict:
         return await _run("robot_what_do_you_see", question=question)
+
+    @mcp.tool(name="robot_camera", description=tools.TOOLS["robot_camera"]["description"])
+    async def robot_camera(on: bool = True, minutes: Optional[int] = None) -> dict:
+        return await _run("robot_camera", on=on, minutes=minutes)
 
     return mcp
 

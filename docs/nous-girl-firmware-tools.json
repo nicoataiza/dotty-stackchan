@@ -32,6 +32,31 @@
     }
   },
   {
+    "name": "self.camera.stream",
+    "description": "Live camera view for the owner's dashboard. on=true starts it: she sends camera frames to the server for `seconds` (10-600, default 300) and her lights turn red while it runs; end_chat=true also ends the conversation after the current reply. on=false stops it. Refused when the camera is off in Settings, when the light wake word (microWakeWord) is not the active wake engine, or when internal memory is low.\nReturns JSON: ok, streaming, and error when refused.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "end_chat": {
+          "type": "boolean",
+          "default": false
+        },
+        "on": {
+          "type": "boolean"
+        },
+        "seconds": {
+          "type": "integer",
+          "default": 300,
+          "minimum": 10,
+          "maximum": 600
+        }
+      },
+      "required": [
+        "on"
+      ]
+    }
+  },
+  {
     "name": "self.camera.take_photo",
     "description": "Always remember you have a camera. If the user asks you to see something, use this tool to take a photo and then explain it.\nArgs:\n  `question`: The question that you want to ask about the photo.\nReturn:\n  A JSON object that provides the photo information.",
     "inputSchema": {

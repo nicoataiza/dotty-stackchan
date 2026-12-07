@@ -663,3 +663,47 @@ def test_the_session_map_stays_bounded():
     for i in range(hv._Conversations.MAX_SESSIONS + 10):
         convs.key_for(f"s{i}")
     assert len(convs._keys) == hv._Conversations.MAX_SESSIONS
+
+
+# ---- live camera stream (plan 2026-12-07; AI-drafted, Claude Opus 5.5) -------------------
+
+class FakeRobot:
+    def __init__(self, result=None):
+        self.result = result or {"ok": True, "say": "The camera is on for 5 minutes.", "data": {}}
+        self.calls = []
+
+    def call(self, tool, args, timeout_s=8.0):
+        self.calls.append((tool, args, timeout_s))
+        return self.result
+
+
+@pytest.mark.parametrize("text,on", [("Turn on the camera", True), ("Hey Dotty, stop the camera", False)])
+def test_camera_phrases_go_straight_to_the_robot_library(monkeypatch, text, on):
+    robot, client, tools = FakeRobot(), FakeClient(), FakeTools()
+    monkeypatch.setattr(hv, "robot_tools", robot)
+    out = "".join(run(make(client, tools), text))
+    assert client.calls == [] and tools.calls == []
+    assert [(t, a) for t, a, _ in robot.calls] == [("robot_camera", {"on": on})]
+    assert robot.calls[0][2] >= (14.0 if on else 6.0)
+    assert out.startswith(hv.FACE_OK) and "camera is on" in out
+
+
+def test_kid_mode_refuses_the_camera_stream_but_still_lets_it_be_stopped(monkeypatch, tmp_path):
+    (tmp_path / "kid-mode").write_text("true")
+    robot = FakeRobot({"ok": True, "say": "The camera is off.", "data": {}})
+    monkeypatch.setattr(hv, "robot_tools", robot)
+    assert run(make(), "Turn on the camera") == [hv.CAMERA_OFF_LINE] and robot.calls == []
+    assert "camera is off" in "".join(run(make(), "Stop the camera"))
+    assert robot.calls[0][1] == {"on": False}
+
+
+def test_camera_failure_is_spoken_as_a_failure(monkeypatch):
+    monkeypatch.setattr(hv, "robot_tools", FakeRobot({"ok": False, "say": "My camera didn't start.", "data": {}}))
+    out = "".join(run(make(), "Start the camera"))
+    assert out.startswith(hv.FALLBACK_EMOJI) and "didn't start" in out
+
+
+def test_camera_without_the_robot_library_fails_safely(monkeypatch):
+    monkeypatch.setattr(hv, "robot_tools", None)
+    out = "".join(run(make(), "Turn on the camera"))
+    assert hv.TOOL_FAILED_SAY in out

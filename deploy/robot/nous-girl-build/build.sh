@@ -2,7 +2,7 @@
 # AI-drafted (Claude Sonnet 5.5); human review pending.
 # Prepare a copy of the nous-girl-stackchan v3.6.7-dj7 firmware tree and build it. Never flashes anything.
 #
-# usage: IDF_PATH=<esp-idf v6.1 checkout> build.sh <nous-girl-stackchan checkout> <work dir> [--prepare-only] [--no-patch] [--no-timer-patch] [--no-menu-patch] [--no-anki-patch] [--no-sync-patch] [--no-perf-patch] [--no-mww-patch] [--diag]
+# usage: IDF_PATH=<esp-idf v6.1 checkout> build.sh <nous-girl-stackchan checkout> <work dir> [--prepare-only] [--no-patch] [--no-timer-patch] [--no-menu-patch] [--no-anki-patch] [--no-sync-patch] [--no-perf-patch] [--no-mww-patch] [--no-stream-patch] [--diag]
 #
 #   <work dir>/fw   is created as a COPY of <checkout>/firmware-src/v3.6.7-dj7 (the checkout is only read).
 #   The personal-use tribute art is overlaid if, and only if, the checkout has faces/tribute/nous-girl/.
@@ -16,15 +16,17 @@
 #   come after perf-tune.patch, then mww_model_header.py installs the model named by $MWW_MANIFEST (default
 #   ../mww-training/models/hey_jenny.json); pmic-i2c.patch (the power-key poll no longer reboots her on one I2C timeout) comes with
 #   them. --no-mww-patch leaves all four out (i.e. jenny-camfix-run1). They need perf-tune.patch.
+#   camera-stream.patch (self.camera.stream: the live camera to the Pi dashboard, only with the light wake word) comes
+#   last, after pmic-i2c.patch; --no-stream-patch leaves it out (i.e. jenny-mww-run2). It needs the mww patches.
 #   --diag additionally applies diag-measure.patch (the measurement build: HgDiag log lines every 10 s; needs the overlay patch).
 #   --prepare-only stops before the build, so you can diff the tree.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${IDF_PATH:?set IDF_PATH to your ESP-IDF v6.1 checkout (the one install.sh esp32s3 was run in)}"
-[[ $# -ge 2 ]] || { sed -n '2,19p' "${BASH_SOURCE[0]}" >&2; exit 2; }
+[[ $# -ge 2 ]] || { sed -n '2,21p' "${BASH_SOURCE[0]}" >&2; exit 2; }
 checkout="$(cd "$1" && pwd)"; work="$(realpath -m "$2")"; shift 2   # absolute: the lock check below runs from inside $fw
-prepare_only=0; patch_it=1; timer_patch=1; menu_patch=1; anki_patch=1; sync_patch=1; perf_patch=1; mww_patch=1; diag_patch=0
+prepare_only=0; patch_it=1; timer_patch=1; menu_patch=1; anki_patch=1; sync_patch=1; perf_patch=1; mww_patch=1; stream_patch=1; diag_patch=0
 for a in "$@"; do
   case "$a" in
     --prepare-only) prepare_only=1 ;;
@@ -35,6 +37,7 @@ for a in "$@"; do
     --no-sync-patch) sync_patch=0 ;;
     --no-perf-patch) perf_patch=0 ;;
     --no-mww-patch) mww_patch=0 ;;
+    --no-stream-patch) stream_patch=0 ;;
     --diag) diag_patch=1 ;;
     *) echo "unknown option $a" >&2; exit 2 ;;
   esac
@@ -80,6 +83,7 @@ if [[ $patch_it -eq 1 ]]; then
     # pmic-i2c.patch: the power-key poll (every 100 ms, shared I2C bus) skips a failed transfer instead of aborting.
     (cd "$fw" && patch -p1 < "$here/pmic-i2c.patch")
     python3 "$here/mww_model_header.py" "$manifest" "$fw"
+    [[ $stream_patch -eq 0 ]] || (cd "$fw" && patch -p1 < "$here/camera-stream.patch")
   fi
   if [[ $diag_patch -eq 1 ]]; then
     [[ $timer_patch -eq 1 ]] || { echo "--diag needs the focus-timer overlay patch (it hooks next to it)" >&2; exit 2; }

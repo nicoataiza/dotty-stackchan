@@ -10,6 +10,11 @@ nous-girl: ``docs/nous-girl-firmware-tools.json``):
   ``self.servo.set_angles``
 * ``robot_what_do_you_see`` -> ``take-photo`` (``self.camera.take_photo``, on both), then the photo is
   described by DeepSeek directly (owner decision #14)
+* ``robot_camera`` -> nous-girl only: ``mcp-call`` ``self.camera.stream`` arms or stops the live camera
+  stream (Jenny ``camera-stream.patch``; plan 2026-12-07). The robot pushes frames to the Pi's sink
+  (``/mcp/vision/stream``); the owner watches them on the dashboard. The admin route cannot say whether
+  the robot agreed, so "on" succeeds only once the first frame has arrived. ``camera_stream`` is the
+  public seam the dashboard uses (it does not end the conversation).
 
 There is no generic pass-through: arguments are validated and clamped here, and nothing the model
 says can name a device tool. Every tool returns ``{"ok": bool, "say": str}``. ``ok`` means the
@@ -54,6 +59,9 @@ PHOTO_MIN_GAP_S = 5.0
 PHOTO_POLL_S = 1.0
 IMAGE_MAX_BYTES = 4 * 1024 * 1024
 DEFAULT_QUESTION = "Describe what you can see in one or two short sentences."
+STREAM_MINUTES_DEFAULT = 5
+STREAM_MINUTES_MAX = 10
+STREAM_FIRST_FRAME_S = 8.0  # firmware: tool reply, connect, first capture + encode
 
 # Plain-English colour names -> RGB (0-255); scaled to the LED range by brightness.
 COLORS: dict[str, tuple[int, int, int]] = {
@@ -83,6 +91,14 @@ TOOLS: dict[str, dict[str, Any]] = {
             "Take a photo with the robot's camera right now and answer a question about it. Use it when "
             "asked what the robot can see or about the room. Do not guess: call this first. At most one "
             "photo every few seconds."
+        ),
+    },
+    "robot_camera": {
+        "description": (
+            "Turn the robot's live camera stream on (on=true) or off (on=false), for the owner to watch on "
+            f"the dashboard. It stops by itself after `minutes` (1-{STREAM_MINUTES_MAX}, default "
+            f"{STREAM_MINUTES_DEFAULT}). Only when the user asks for the camera or the live view. Turning it "
+            "on ends the conversation after your reply; read the tool's sentence out as it is."
         ),
     },
 }
@@ -381,11 +397,106 @@ def _robot_what_do_you_see(args: dict[str, Any], deadline: _Deadline) -> dict[st
     return _ok(text)
 
 
+# --- robot_camera / camera_stream -------------------------------------------------------
+def _stream_base() -> str:
+    """The sink's stream routes, next to the photo route (``.../mcp/vision/latest`` -> ``.../mcp/vision/stream``)."""
+    latest = os.environ.get("DOTTY_VISION_LATEST_URL", "").strip().rstrip("/")
+    if not latest.endswith("/latest") or urlsplit(latest).scheme not in ("http", "https"):
+        raise _ToolError("I can't reach my camera right now.", error="vision_not_configured")
+    return latest[: -len("/latest")] + "/stream"
+
+
+def _stream_status(base: str, deadline: _Deadline) -> dict[str, Any]:
+    try:
+        got = requests.get(base + "/status", timeout=deadline.remaining())
+        status = got.json() if got.status_code == 200 else None
+    except requests.Timeout:
+        raise _ToolError("That took too long, please try again in a moment.", error="timeout") from None
+    except (requests.RequestException, ValueError):
+        status = None
+    if not isinstance(status, dict):
+        raise _ToolError("I can't reach my camera right now.", error="stream_sink_unreachable")
+    return status
+
+
+def _wait_first_frame(base: str, after: int, deadline: _Deadline) -> bool:
+    """True once the sink holds a frame newer than ``after`` (long-polls the loopback route)."""
+    while True:
+        left = deadline.end - time.monotonic()
+        if left <= 0.2:
+            return False
+        wait = min(left - 0.2, 4.0)
+        try:
+            got = requests.get(base + "/latest", params={"after": after, "wait": f"{wait:.1f}"},
+                               timeout=wait + 1.0)
+        except requests.RequestException:
+            return False
+        if got.status_code == 200:
+            return True
+        if got.status_code != 204:
+            return False
+
+
+def _camera(on: bool, minutes: int, end_chat: bool, deadline: _Deadline) -> dict[str, Any]:
+    command = _profile().camera_stream
+    if command is None:
+        raise _ToolError("My camera can't do a live view.", error="unsupported_by_firmware")
+    base = _stream_base()
+    if not on:
+        try:
+            _admin_post(*command(False, 0, False), deadline)
+        finally:  # the sink also closes the upload, so it ends even when the robot did not hear us
+            try:
+                requests.post(base + "/stop", timeout=max(0.5, min(2.0, deadline.end - time.monotonic())))
+            except requests.RequestException:
+                log.warning("camera: could not reach the stream sink to stop it")
+        return _ok("The camera is off.", on=False)
+    status = _stream_status(base, deadline)
+    if status.get("kid_mode") is True:
+        raise _ToolError("The camera stays off in Kid Mode.", error="kid_mode")
+    if status.get("active") is True:
+        return _ok("The camera is already on. Watch it on the dashboard.", on=True, already=True)
+    seq = status.get("seq") if isinstance(status.get("seq"), int) else 0
+    _admin_post(*command(True, minutes * 60, end_chat), deadline)
+    first = _Deadline(min(STREAM_FIRST_FRAME_S, deadline.end - time.monotonic()))
+    if not _wait_first_frame(base, seq, first):
+        raise _ToolError("My camera didn't start. Try again in a little while.", error="no_first_frame")
+    unit = "minute" if minutes == 1 else "minutes"
+    return _ok(f"The camera is on for {minutes} {unit}. Watch it on the dashboard, and say stop the camera "
+               "to turn it off.", on=True, minutes=minutes)
+
+
+def _robot_camera(args: dict[str, Any], deadline: _Deadline) -> dict[str, Any]:
+    on = args.get("on", True)
+    if on is None:
+        on = True
+    if not isinstance(on, bool):
+        raise _ToolError("I didn't understand whether to turn the camera on or off.", error="bad_argument", argument="on")
+    raw = args.get("minutes")
+    minutes = STREAM_MINUTES_DEFAULT if raw is None else _clamp(_to_int(raw, "minutes"), 1, STREAM_MINUTES_MAX)
+    return _camera(on, minutes, end_chat=True, deadline=deadline)
+
+
+def camera_stream(on: bool, minutes: int = STREAM_MINUTES_DEFAULT, timeout_s: float = 12.0) -> dict[str, Any]:
+    """Arm or stop the live camera stream from outside a conversation (the dashboard). Never raises."""
+    try:
+        if not isinstance(on, bool):
+            raise _ToolError("I didn't understand whether to turn the camera on or off.", error="bad_argument")
+        minutes = _clamp(_to_int(minutes, "minutes"), 1, STREAM_MINUTES_MAX)
+        return _camera(on, minutes, end_chat=False, deadline=_Deadline(float(timeout_s)))
+    except _ToolError as exc:
+        return _fail(exc.say, **exc.data)
+    except Exception as exc:  # noqa: BLE001 - a dashboard button must get an answer
+        print(f"[stackchan_robot] camera_stream crashed: {type(exc).__name__}", file=sys.stderr)
+        return _fail("Something went wrong with that.", error="internal")
+
+
 # --- public entry point -----------------------------------------------------------------
 _HANDLERS: dict[str, Callable[[dict[str, Any], _Deadline], dict[str, Any]]] = {
     "robot_lights": _robot_lights,
     "robot_look": _robot_look,
     "robot_what_do_you_see": _robot_what_do_you_see,
+    "robot_camera": _robot_camera,
 }
 
 

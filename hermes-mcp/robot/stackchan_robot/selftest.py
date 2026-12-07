@@ -37,6 +37,11 @@ class FakeBackend:
         self.chat_status = 200
         self.chat_reply = "A tidy desk with a plant."
         self.chat_raw: bytes | None = None
+        # live camera stream sink (/vision/stream/*): a frame appears once an arming mcp-call was sent
+        self.stream_kid_mode = False
+        self.stream_active = False
+        self.stream_starts = True
+        self.stream_status_code = 200
         self.calls: list[dict[str, Any]] = []
         backend = self
 
@@ -74,11 +79,29 @@ class FakeBackend:
                     if backend.sink_kind == "description":
                         return self._send(200, {"description": "A cat on a sofa."})
                     return self._send(200, raw=b"not json", ctype="text/plain")
+                if path.startswith("/vision/stream/"):
+                    return self._stream(path)
                 if path == "/v1/chat/completions":
                     if self.headers.get("Authorization") != f"Bearer {FAKE_KEY}":
                         return self._send(401, {"error": "bad key"})
                     reply = {"choices": [{"message": {"content": backend.chat_reply}}]}
                     return self._send(backend.chat_status, reply, backend.chat_raw)
+                self._send(404, {"error": "not found"})
+
+            def _stream(self, path: str) -> None:
+                armed = any(c["path"] == "/xiaozhi/admin/mcp-call" and c["body"].get("tool") == "self.camera.stream"
+                            and c["body"].get("arguments", {}).get("on") is True for c in backend.calls)
+                if path == "/vision/stream/status":
+                    if backend.stream_status_code != 200:
+                        return self._send(backend.stream_status_code, {"error": "forced"})
+                    return self._send(200, {"active": backend.stream_active, "seq": 7, "frames": 0, "fps": 0.0,
+                                            "kid_mode": backend.stream_kid_mode})
+                if path == "/vision/stream/latest":
+                    if armed and backend.stream_starts:
+                        return self._send(200, raw=FAKE_JPEG, ctype="image/jpeg")
+                    return self._send(204, raw=b"")
+                if path == "/vision/stream/stop":
+                    return self._send(200, {"ok": True, "was_active": backend.stream_active})
                 self._send(404, {"error": "not found"})
 
             def do_GET(self) -> None:  # noqa: N802

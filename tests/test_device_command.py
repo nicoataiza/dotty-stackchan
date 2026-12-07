@@ -191,6 +191,19 @@ class TestNousGirlAllowList(unittest.TestCase):
                            ("self.servo.set_angles", {"yaw": 0, "pitch": 88})):
             self.assertIn("must be", dc.validate_mcp_call(tool, args), (tool, args))
 
+    def test_camera_stream_arm_and_stop(self):
+        v = dc.validate_mcp_call
+        self.assertIsNone(v("self.camera.stream", {"on": True, "seconds": 300, "end_chat": True}))
+        self.assertIsNone(v("self.camera.stream", {"on": False}))
+        self.assertIsNone(v("self.camera.stream", {"on": True, "seconds": 10}))
+        self.assertIsNone(v("self.camera.stream", {"on": True, "seconds": 600}))
+        self.assertIn("'on' required", v("self.camera.stream", {"seconds": 60}))
+        self.assertIn("must be bool", v("self.camera.stream", {"on": 1}))
+        self.assertIn("must be int", v("self.camera.stream", {"on": True, "seconds": True}))
+        for seconds in (9, 601):
+            self.assertIn("must be 10..600", v("self.camera.stream", {"on": True, "seconds": seconds}))
+        self.assertIn("unknown argument", v("self.camera.stream", {"on": True, "url": "http://x"}))
+
     def test_stock_tools_still_pass_out_of_range_values_through(self):
         self.assertIsNone(dc.validate_mcp_call("self.robot.set_led_color", {"red": 999, "green": 0, "blue": 0}))
 

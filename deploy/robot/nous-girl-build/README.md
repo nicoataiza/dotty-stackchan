@@ -15,12 +15,16 @@ anything. The runbook, toolchain record and image checksums are in [`docs/nous-g
 | `anki-deck-menu.patch` | Settings > Flashcards: pick the Anki study deck from a scrollable list (applied fourth; `--no-anki-patch` leaves it out; see `docs/nous-girl-firmware.md` section 12) |
 | `anki-sync.patch` | the **Sync with AnkiWeb** button on that page (applied fifth, right after it; `--no-sync-patch` leaves it out; see `docs/nous-girl-firmware.md` section 14) |
 | `perf-tune.patch` | applied last by default (`--no-perf-patch` leaves it out): "Hey Jenny" becomes the only wake word (the Jarvis WakeNet model is no longer built into the assets image, so the `assets` partition must be written too), Eye tracking becomes a Settings > Head switch that is off by default and stops the camera stream when off (a photo wakes it for 0.6 s), and the tracker checks 8x less often while nobody is there; the round-1 LVGL `-O2` and 16 ms refresh and a trial codec trim were measured to do nothing and are gone (see `docs/nous-girl-firmware.md` section 13) |
+| `mww-tflm.patch`, `mww-engine.patch` | microWakeWord, the light "Hey Jenny" detector on TensorFlow Lite Micro, chosen by Settings > Wake words > Light wake word (applied after `perf-tune.patch`; `mww_model_header.py` installs the model; `--no-mww-patch` leaves them, `pmic-i2c.patch` and `camera-stream.patch` out; see `docs/nous-girl-firmware.md` section 16) |
+| `pmic-i2c.patch` | the power-key poll (every 100 ms, shared I2C bus) skips one failed transfer instead of aborting, so one I2C timeout no longer reboots her (comes with the mww patches) |
+| `camera-stream.patch` | applied last: `self.camera.stream`, the live camera pushed to the Pi dashboard (only with the light wake word; red lights while it runs; `end_chat` ends the conversation after her reply); `--no-stream-patch` leaves it out (see `docs/nous-girl-firmware.md` section 17) |
 | `diag-measure.patch` | optional measurement build (`build.sh ... --diag`, never applied by default): an `HgDiag` log line set every 10 s with per-task CPU, LVGL refresh/flush timing, touch-to-frame latency, scheduler lateness and heap low-water marks, plus the flushed area per refresh and a top-N table of LVGL functions by self time (LVGL's profiler hooks, `main/display/hg_prof_hooks.h`) (section 13) |
 | `host-tests/test_hg_timer.cc` | host-side (g++) test of the overlay's pure logic; run by `tests/test_focus_timer_firmware_patch.py` |
 | `host-tests/test_hg_timer_menu.cc` | host-side test of the menu's pure logic (request, reply classes, page text, queue); run by `tests/test_focus_timer_menu_patch.py` |
 | `host-tests/test_hg_anki_sync.cc` | host-side test of the Sync button's pure logic (reply sync fields, request, texts, the bounded follow-up reads); run by `tests/test_anki_sync_menu_patch.py` on the header the two flashcard patches build |
 | `host-tests/test_hg_diag.cc` | host-side test of the measurement build's pure logic (statistics, CPU-share arithmetic, integer formatting, the profiler table); run by `tests/test_perf_diag_patches.py` |
 | `host-tests/test_hg_perf.cc` | host-side test of `perf-tune.patch`'s idle-throttle logic; run by `tests/test_perf_diag_patches.py` |
+| `host-tests/test_hg_stream.cc` | host-side test of the live camera's pure logic (`hg_stream_logic.h`: start check, stream URL, header safety, framing, pacing, session; `hg_end_chat.h`); run by `tests/test_camera_stream_patch.py` |
 
 ## What is not in this repository
 
@@ -42,7 +46,7 @@ outside git (`~/stackchan-fw-build/` is the convention here). The nous-girl chec
    IDF_PATH=~/esp/esp-idf-v6.1 deploy/robot/nous-girl-build/build.sh <NOUS_GIRL_CHECKOUT> ~/stackchan-fw-build/src-jenny
    ```
    The tree is built in `~/stackchan-fw-build/src-jenny/fw`. `build.sh` refuses to reuse an existing directory, so a build always starts from a clean copy.
-   `--prepare-only` stops after the copy, overlay and patch so you can inspect the tree; `--no-patch` builds stock dj7 ("Hey Nous-Girl"); `--no-timer-patch` applies only the wake-word patch (the previous Jenny build); `--no-menu-patch` stops after the overlay (`jenny-timer-run2`). `--no-perf-patch` leaves out the performance tuning (the build before it is `jenny-anki-run1`); `--diag` adds the measurement patch.
+   `--prepare-only` stops after the copy, overlay and patch so you can inspect the tree; `--no-patch` builds stock dj7 ("Hey Nous-Girl"); `--no-timer-patch` applies only the wake-word patch (the previous Jenny build); `--no-menu-patch` stops after the overlay (`jenny-timer-run2`). `--no-perf-patch` leaves out the performance tuning (the build before it is `jenny-anki-run1`); `--no-mww-patch` leaves out microWakeWord, the I2C fix and the live camera (`jenny-camfix-run1`); `--no-stream-patch` leaves out only the live camera (`jenny-mww-run2`); `--diag` adds the measurement patch.
 4. **Collect** the five images and their checksums:
    ```sh
    deploy/robot/nous-girl-build/collect.sh ~/stackchan-fw-build/src-jenny ~/stackchan-fw-build/out/jenny-run1
