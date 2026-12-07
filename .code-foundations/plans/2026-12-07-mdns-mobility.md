@@ -184,7 +184,7 @@
 **Goal:** The Pi side is deployed, the robot runs `jenny-wifi-run1`, the hotspot is saved on both via the form, and the travel scenario works.
 
 **Scope:**
-- IN: rsync the Pi side and restart the containers; owner installs the polkit rule and the helper unit is started; `flash_firmware.py --plan`, then on the owner's go `--update --backup-now`; owner adds the phone hotspot through the form; hotspot test; wrong-password test.
+- IN: rsync the Pi side and restart the containers; `install.sh` creates and enables the `stackchan-pi-wifi` user unit; a full Pi reboot test (DW-6.6); owner installs the polkit rule and the helper unit is started; `flash_firmware.py --plan`, then on the owner's go `--update --backup-now`; owner adds the phone hotspot through the form; hotspot test; wrong-password test.
 - OUT: code changes (bugs found go back to their phase).
 
 **Rollback:** firmware: `flash_firmware.py` restore from the new backup (previous image `jenny-stream-run4`). Pi: `git checkout` of the previous deploy plus container restart. Point of no return: none.
@@ -195,6 +195,7 @@
 - [ ] DW-6.2: one form submit of the hotspot shows saved for both the Pi and the robot
 - [ ] DW-6.3: home WiFi off and hotspot on → both connect with no input, a voice turn works, and the dashboard opens from the phone over the tailnet
 - [ ] DW-6.4: a form submit for the current network (any password) is refused for both with `current_network`; a submit for a new SSID with a wrong password is saved on both, and both stay connected to their current network
+- [ ] DW-6.6: boot persistence (owner asked 2026-12-08): after the owner runs `sudo reboot` on the Pi, with nobody logged in, all of these come back by themselves within 3 min: system units docker, tailscaled, avahi-daemon (`stackchan-pi.local` resolves), NetworkManager; containers `xiaozhi-esp32-server` + `stackchan-dashboard` healthy; user units `hermes-gateway-stackchan`, `stackchan-pi-health`, `stackchan-pi-wifi` active (linger on); `tailscale serve` still proxies the dashboard; the OTA reply still says `stackchan-pi.local`; the robot reconnects on her own (server log shows her connection)
 - [ ] DW-6.5: after a reboot with only a pushed network available (the hotspot), both devices rejoin it with no input. Also: the Pi's live config, the robot's `ota_url` (`set_ota_url.py` inspect) and the branch diff contain no `192.168.` address and no real SSID
 
 **Difficulty:** MEDIUM
