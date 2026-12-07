@@ -2,7 +2,7 @@
 **Created:** 2026-12-07
 **Status:** in-progress
 **Started:** 2026-12-07 20:05
-**Current Phase:** 4
+**Current Phase:** 2
 **Complexity:** complex
 **Review cadence:** 2
 **Check-ins:** checkpoints
@@ -280,6 +280,11 @@ _Filled by /code-foundations:build — one row per decision an agent made or que
 | 7 | 3 | `MCP_CALL_TOOLS` entry for `self.wifi.add_network` lands in Phase 5 (server side), not Phase 3 | plan scope | assumed |
 | 9 | 1 | Live render on the Pi writes only `.config.yaml` (`--out`); `dashboard.env`/`voice.env` untouched so `DOTTY_CSRF_SECRET` is not rotated | discovery | assumed |
 | 10 | 1 | `init_env` default `PI_IP` = `socket.gethostname()` short name + `.local`; `detect` hook kept for injected IPs | plan | assumed |
+| 11 | 4 | Hotspot anchor: request field `"anchor": true` → autoconnect priority -10 (else 0); non-bool → invalid_request | design (plan allowed) | assumed |
+| 12 | 4 | nmcli via `connection edit` stdin script ending `save`/`yes`/`quit`; success decided by read-back (autoconnect, priority, PSK via `-s`), not exit code — `--ask` add fails on trixie (live probe) | live probe | assumed |
+| 13 | 4 | Extra refusals (nmcli editor strips/splits): SSID with leading/trailing blanks or CR/LF → invalid_ssid; password with leading/trailing blanks → invalid_password. Phase 5 should mirror them server-side | discovery on Pi | assumed |
+| 14 | 4 | Request cap 4 KiB, `id` ≤128 chars; symlinked request.json deleted, not followed; connection name = SSID; JSON parsed with `python3 -I` (no jq on Pi) | default | assumed |
+| 15 | 4 | Polkit grants only `settings.modify.system` (it also permits delete; polkit can't split it — helper only adds/updates) | pkaction | assumed |
 | 8 | 3 | `wifi-add.patch` applies last (after `--diag`); build.sh header kept at 21 lines (pinned by a test) | discovery | assumed |
 ---
 ## Execution Log
@@ -298,3 +303,10 @@ Summary: `wifi-add.patch` adds the add-only MCP tool `self.wifi.add_network {ssi
 - [x] Committed
 Commit: (this commit)
 Summary: Pi renamed to `stackchan-pi` (owner) and the live server now hands out only `stackchan-pi.local` (`websocket` + `vision_explain`; backups `*.bak-20261207` on the Pi); `init_env` defaults `PI_IP` to `<hostname>.local`. Note for Phase 6: render only `--out` live, or pass the existing `dashboard.env`, so the CSRF secret is not rotated.
+
+### Phase 4: Pi WiFi host helper (Gate: Standard, security-sensitive)
+- [x] BUILD: Discovery + design + implementation complete (1 fix round: real nmcli rejected `--ask`; switched to `connection edit` stdin script + read-back)
+- [x] REVIEW: Verification passed
+- [x] Committed
+Commit: (this commit)
+Summary: `deploy/pi/wifi-helper.sh` (user unit `stackchan-pi-wifi`, created by install.sh) turns `data/wifi/request.json {id,ssid,password,anchor?}` into a saved NM profile (anchor → priority -10) and writes `result.json {id,ok,error?}`; polkit rule installed on the Pi by the owner; live-probed add/update OK without sudo; dashboard mounts `./data/wifi:/data/wifi`. Helper staged on the Pi but not yet installed as a unit (Phase 6 deploys).

@@ -166,5 +166,6 @@ services:
       - ./data/memory-backups:/data/memory-backups
       - ./data/health:/data/health:ro
       - ./data/avatar:/data/avatar:ro
+      - ./data/wifi:/data/wifi            # Add WiFi requests/results; wifi-helper.sh on the host does the nmcli
       - ${HERMES_MEMORY_DIR:-${HOME}/.hermes/profiles/stackchan/memories}:/data/hermes-memories
       - ${HERMES_LOG_DIR:-${HOME}/.hermes/profiles/stackchan/logs}:/data/hermes-logs:ro
