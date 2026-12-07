@@ -749,3 +749,114 @@ the live view within about 10 s. The serial log shows `woken by the Pi` and `str
 **Exit camera**: she shows her sleepy face. Repeat after a restart without talking to her first.
 
 **Rollback:** `flash_firmware.py --update --images ~/stackchan-fw-build/out/jenny-stream-run2`.
+
+### 17c. Head pad and stall handling (`jenny-stream-run5`)
+
+*AI-drafted (Claude Opus 5.5); human review pending.*
+
+**Why.** The owner wanted to move her head from the dashboard while the camera streams, and wanted a stalled stream to
+stop for sure. In one run on `jenny-stream-run4`, about 50 s after boot, the link stalled for 10 s. A per-call socket
+timeout of 3 s never fired, because a trickling link keeps each `send()` making a little progress.
+
+**What changed** (`camera-stream.patch`):
+
+- **The Pi's reply is a channel.** xiaozhi answers the upload at once with `200` and a chunked text body that stays open.
+  `hg_stream::ReplyReader` (pure, host-tested) parses it between frames with non-blocking reads:
+  - `H <yaw> <pitch>` is a head move (range-checked; only the newest is used);
+  - `S` stops the stream;
+  - chunk-size lines are skipped;
+  - the last chunk, a non-200 status, an oversized header block or line, or EOF end the stream (fail safe).
+  - An older Pi, which answered only at the end, still stops her (EOF).
+- **Head moves** go through the board's `CoreS3Servo::MoveTo` (mutex-guarded) at speed 700. While the camera streams,
+  her idle head fidgets skip (`hg_cam_stream::Streaming()`), so the picture is steady and the pad is not fought.
+- **Stall**: one frame (chunk header, part header, JPEG, end) must be sent within `kFrameSendDeadlineMs` = 2 s. After
+  connecting, each `send()`/`recv()` times out after 1 s. On the Pi, `FRAME_GAP_TIMEOUT_S` is now 4 s (was 10), and
+  the sink writes `S` before it closes. Either side ends a stalled stream in seconds; the robot then goes to sleep as
+  after any stream, and the dashboard shows the reason (`status.ended`).
+- **Compatibility**: firmware `jenny-stream-run4` and older treat any reply byte as "stop", so with this Pi side they
+  stop after the first frame. Deploy the Pi side and flash `run5` together.
+- Host test: 117 checks.
+
+**Images**: `~/stackchan-fw-build/out/jenny-stream-run5/`, `SHA256SUMS` sha256 `aca794058968ac6a5a96d52dcb2595f373324f4f2d0d603870d2ce7f2e472fff`; `xiaozhi.bin` `88751ce747e25059fc1d401e5458a093d6f6e5423122c0d3bcde0377f62ad956`.
+App partition: 0x43f00 bytes free (4.9%).
+
+**Robot test**:
+1. On the Camera tab, open the camera and drag the pad; the head follows within about 0.2 s, and her idle fidgets stay away.
+2. Tick Swap left/right if the direction is mirrored.
+3. Unplug the Pi's network or walk her out of Wi-Fi range: the stream ends within a few seconds, her lights go back,
+   and the card says "The last stream ended: the link stalled ...".
+
+**Rollback:** `flash_firmware.py --update --images ~/stackchan-fw-build/out/jenny-stream-run4`, together with the Pi side
+from commit `5663a69`.
+
+
+### 17d. The camera and a conversation never run together (`jenny-stream-run6`)
+
+*AI-drafted (Claude Opus 5.5); human review pending.*
+
+**Why.** The owner's choice. The overhead was measured as fine: streaming, a conversation and a photo together kept
+59 KB of internal RAM free (stop threshold 14 KB). But one thing at a time is simpler and leaves her full attention to
+whichever is running.
+
+**What changed** (`camera-stream.patch`):
+
+- **Armed mid-conversation:** `Arm` closes the conversation. By voice it closes after her reply (`end_chat`); from the
+  dashboard it closes at once, through `Application::HgCloseConversation(false)`, which waits for the sentence she is
+  speaking. The stream task then waits up to `kIdleWaitMs` (20 s) for her to be idle before it connects.
+- **While streaming**, the moment she leaves idle ("Hey Jenny", a tap), the stream ends with `a conversation started`.
+  She does not go to sleep then; the conversation goes ahead.
+- **Voice "stop the camera"** shows the sleepy face after her line.
+- **On the Pi**, `robot_camera` by voice no longer waits for the first frame (it arrives only after her reply).
+- Host test: 118 checks.
+
+**Images**: `~/stackchan-fw-build/out/jenny-stream-run6/`, `SHA256SUMS` sha256 `2d5450ab24afa454d4cb81eff9dcee83543c73d69b1897a8106d3726e09bc7d1`; `xiaozhi.bin` `30d2cac45d17899b7488287294ec553374bf69a3904086acaad38052b560491b`.
+App partition: 0x43d20 bytes free (4.9%).
+
+**Robot test**:
+1. "Hey Jenny, turn on the camera": she says her line, the conversation ends, and the picture starts.
+2. "Hey Jenny" while streaming: the picture stops and she listens.
+3. Open the camera from the dashboard while she is talking: she stops talking, then the picture starts.
+
+### 17e. The stream only over TLS, to the pinned Pi (`jenny-stream-run7`)
+
+*AI-drafted (Claude Opus 5.5); human review pending.*
+
+**Why.** The owner's decision: nobody but the robot, the Pi and the owner's browser may see the stream. Before this,
+the upload was plain HTTP on the Wi-Fi, and her apps key went out in plain HTTP on every timer poll, so anyone
+listening could read the frames, fake frames, or send her a head move or a stop.
+
+**What changed** (`camera-stream.patch`):
+
+- **The stream task uses `esp-tls`.**
+  - It connects to the host of her OTA URL on `hg_stream::kTlsPort` (8443).
+  - It trusts only the DER certificate in NVS `hg/stream_ca` (`cacert_buf`; no CA bundle). The name check is skipped,
+    because the certificate itself is pinned, so `.local` names and IPs both work.
+  - It sends her stream key from NVS `hg/stream_key`.
+  - There is no plain-HTTP fallback.
+  - She refuses with `not_provisioned` when either entry is missing.
+- **Reply reads stay non-blocking.** She reads the reply only when TLS already holds decrypted bytes
+  (`esp_tls_get_bytes_avail`) or a zero-timeout `select()` says the socket is readable. A record still arriving gives
+  `WANT_READ`, and she goes on.
+- **Sizes and dependencies.** The stream task's stack (PSRAM) grew from 6 to 12 KB for the handshake. mbedTLS allocates
+  in PSRAM (`CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC`). `esp-tls` and `nvs_flash` were added to `main`'s `PRIV_REQUIRES`.
+- **Removed.** The vision-token fallback, `StreamUrlFromExplain` and `EspVideo::GetExplainEndpoint` are gone.
+- **Pi side.**
+  - `vision_sink.py` accepts the upload only over TLS and only with the stream key.
+  - `http_server.py` serves that one route on 8443 with `deploy/pi/data/stream-tls/{cert,key}.pem`.
+  - `deploy/robot/provision_stream_tls.py` writes the two NVS entries over USB.
+- **Host test.** 107 checks (the plain-URL checks are gone; the pinned-endpoint checks are new).
+
+**Images**: `~/stackchan-fw-build/out/jenny-stream-run7/`, `SHA256SUMS` sha256 `5657c2cf8a766d1c1b5d1facc0abf4284ddbfc78c541481c65cc3e7a952da598`; `xiaozhi.bin` `ba314feeb14cd08a4d8345f451baeebe7e49a9239723f5b410127dae572baa81`.
+App partition: 0x43d90 bytes free (4.9%).
+
+**Order on the robot.**
+1. Flash `run7`.
+2. Run `provision_stream_tls.py --write` (it reboots her).
+3. Deploy the Pi side.
+
+Older firmware cannot stream to this Pi, because the plain upload is refused.
+
+**Rollback:**
+1. Flash `jenny-stream-run6`.
+2. Restore the Pi side from before this change.
+3. The two NVS entries can stay; old firmware ignores them.

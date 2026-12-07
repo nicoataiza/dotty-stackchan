@@ -77,8 +77,8 @@ def test_every_action_needs_the_csrf_token_and_a_refused_one_changes_nothing(cli
 # --- the page ----------------------------------------------------------------------------------------------
 def test_the_page_has_an_apps_tab_holding_the_focus_timer(page):
     html = page.html
-    assert re.findall(r'data-tab="(\w+)"', html) == ["robot", "apps", "memory", "system"]
-    for name in ("robot", "apps", "memory", "system"):
+    assert re.findall(r'data-tab="(\w+)"', html) == ["robot", "camera", "apps", "memory", "system"]
+    for name in ("robot", "camera", "apps", "memory", "system"):
         assert f'id="panel-{name}"' in html
     apps = html[html.index('id="panel-apps"'):html.index('id="panel-memory"')]
     assert 'hx-get="/ui/pi/apps/focus-timer"' in apps and "ft-alert-toggle" in apps

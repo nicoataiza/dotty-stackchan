@@ -1102,12 +1102,29 @@ class SimpleHttpServer:
                         web.get("/mcp/vision/stream/status", vh.handle_stream_status),
                         web.post("/mcp/vision/stream/stop", vh.handle_stream_stop),
                         web.post("/mcp/vision/stream/wake", vh.handle_stream_wake),
+                        web.post("/mcp/vision/stream/head", vh.handle_stream_head),
                     ])
 
                 runner = web.AppRunner(app)
                 await runner.setup()
                 site = web.TCPSite(runner, host, port)
                 await site.start()
+
+                # DOTTY-PATCH: the encrypted camera upload (vision_sink.py). Its own port and app, holding ONLY the
+                # upload route: the robot trusts exactly this certificate, and her stream key never travels in plain.
+                tls_ctx = getattr(self.vision_handler, "stream_tls_context", None)
+                tls_ctx = tls_ctx() if callable(tls_ctx) else None
+                if tls_ctx is not None:
+                    STREAM_TLS_PORT = getattr(self.vision_handler, "stream_tls_port", 8443)
+                    tls_app = web.Application()
+                    tls_app.add_routes([web.post("/mcp/vision/stream", self.vision_handler.handle_stream_post)])
+                    tls_runner = web.AppRunner(tls_app)
+                    await tls_runner.setup()
+                    await web.TCPSite(tls_runner, host, STREAM_TLS_PORT, ssl_context=tls_ctx).start()
+                    self.logger.bind(tag=TAG).info(f"camera stream: encrypted upload on port {STREAM_TLS_PORT}")
+                elif hasattr(self.vision_handler, "handle_stream_post"):
+                    self.logger.bind(tag=TAG).warning(
+                        "camera stream: no TLS certificate (deploy/pi/stream-tls.sh), so the robot cannot stream")
 
                 while True:
                     await asyncio.sleep(3600)

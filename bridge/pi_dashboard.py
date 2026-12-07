@@ -51,6 +51,9 @@ ACTIVE_TOOL_FRESH_S = 30.0
 LIVE_MINUTES = 5
 LIVE_MAX_VIEW_S = 11 * 60     # one MJPEG response never outlives the robot's own 10-minute cap
 LIVE_BOUNDARY = "stackchanframe"
+# One kept-alive connection pool to xiaozhi's loopback stream routes: a frame, a status read or a head move is one request
+# on an open connection, not a new TCP handshake each time (urllib3's pool is thread-safe).
+_SINK = requests.Session()
 AVATAR_TYPES = {".gif": "image/gif", ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp"}
 
 router = APIRouter(prefix="/ui/pi", tags=["dashboard-pi"], dependencies=[Depends(dash._verify_dashboard_auth)])
@@ -245,11 +248,15 @@ async def photo_card(request: Request) -> Any:
 # --- live camera -------------------------------------------------------------------------------------
 def _live_status() -> dict | None:
     try:
-        got = requests.get(settings.stream_url + "/status", timeout=3)
+        got = _SINK.get(settings.stream_url + "/status", timeout=3)
         status = got.json() if got.status_code == 200 else None
     except (requests.RequestException, ValueError):
         return None
     return status if isinstance(status, dict) else None
+
+
+# Stream ends worth telling the owner about (the sink's "ended" reason); a normal stop, time up or Exit is not.
+_BAD_ENDS = ("stalled", "broke off", "not a JPEG", "too large")
 
 
 def _live_context(status: dict | None, now: float | None = None) -> dict:
@@ -260,7 +267,9 @@ def _live_context(status: dict | None, now: float | None = None) -> dict:
     elapsed = max(0, int(now - started)) if status.get("active") and started else 0
     return {"reachable": True, "active": status.get("active") is True, "fps": status.get("fps", 0),
             "elapsed": f"{elapsed // 60}:{elapsed % 60:02d}", "kid_mode": status.get("kid_mode") is True,
-            "waking": status.get("waking") is True and status.get("active") is not True}
+            "waking": status.get("waking") is True and status.get("active") is not True,
+            "ended": status.get("ended") or "",
+            "ended_badly": any(w in (status.get("ended") or "") for w in _BAD_ENDS)}
 
 
 @router.get("/live", response_class=HTMLResponse, include_in_schema=False)
@@ -308,7 +317,7 @@ async def _mjpeg_frames():
     after, began = 0, time.monotonic()
     while time.monotonic() - began < LIVE_MAX_VIEW_S:
         try:
-            got = await asyncio.to_thread(requests.get, settings.stream_url + "/latest",
+            got = await asyncio.to_thread(_SINK.get, settings.stream_url + "/latest",
                                           params={"after": after, "wait": "4"}, timeout=8)
         except requests.RequestException:
             return
@@ -325,6 +334,23 @@ async def _mjpeg_frames():
                 return
         else:
             return
+
+
+def _sink_head(yaw: int, pitch: int) -> int:
+    try:
+        return _SINK.post(settings.stream_url + "/head", json={"yaw": yaw, "pitch": pitch}, timeout=2).status_code
+    except requests.RequestException:
+        return 502
+
+
+@router.post("/camera/head", include_in_schema=False)
+async def camera_head(yaw: int = Form(...), pitch: int = Form(...)) -> Response:
+    """The Camera tab's head pad: move her head while she streams (204). 409 when no stream runs. The page sends at
+    most one move every ~100 ms and only the newest position; xiaozhi coalesces again before it reaches her."""
+    if _kid_mode_on():
+        raise HTTPException(403, "Kid Mode is on")
+    status = await asyncio.to_thread(_sink_head, max(-128, min(128, yaw)), max(3, min(87, pitch)))
+    return Response(status_code=204 if status == 200 else (409 if status == 409 else 502))
 
 
 @router.get("/camera.mjpeg", include_in_schema=False)

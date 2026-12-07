@@ -81,6 +81,8 @@ class FakeStack:
         self.stream_starts = True
         self.stream_waking = False        # a wake request the (fake) idle robot has not picked up yet
         self.robot_answers_wake = True    # the idle robot picks the wake request up from her poll
+        self.heads: list[dict] = []         # head moves the dashboard sent (/mcp/vision/stream/head)
+        self.stream_ended = ""              # the sink's "ended" reason for the last stream
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -107,7 +109,8 @@ class FakeStack:
                     return self._send(200, json.dumps({"active": outer.stream_active, "seq": len(outer.stream_frames),
                                                        "frames": len(outer.stream_frames), "fps": 5.0,
                                                        "started": time.time() - 65, "kid_mode": False,
-                                                       "waking": outer.stream_waking}).encode())
+                                                       "waking": outer.stream_waking,
+                                                       "ended": outer.stream_ended}).encode())
                 if url.path == "/mcp/vision/stream/latest":
                     after = int(parse_qs(url.query).get("after", ["0"])[0])
                     if len(outer.stream_frames) > after:
@@ -130,6 +133,11 @@ class FakeStack:
                 if self.path == "/mcp/vision/stream/stop":
                     outer.calls.append((self.path, body))
                     outer.stream_active = outer.stream_waking = False
+                    return self._send(200, b'{"ok": true}')
+                if self.path == "/mcp/vision/stream/head":
+                    if not outer.stream_active:
+                        return self._send(409, b'{"ok": false, "error": "not_streaming"}')
+                    outer.heads.append(body)
                     return self._send(200, b'{"ok": true}')
                 if self.path == "/mcp/vision/stream/wake":
                     outer.calls.append((self.path, body))
@@ -969,8 +977,10 @@ def test_live_routes_are_behind_the_login(env):
 
 def test_camera_app_open_view_and_exit(client, live):
     page = Page(client)
+    camera = page.html[page.html.index('id="panel-camera"'):page.html.index('id="panel-apps"')]
+    assert 'id="app-camera"' in camera and 'id="pi-live"' in camera     # its own tab
     apps = page.html[page.html.index('id="panel-apps"'):page.html.index('id="panel-memory"')]
-    assert 'id="app-camera"' in apps and 'id="pi-live"' in apps
+    assert 'id="pi-live"' not in apps
     assert 'id="pi-live"' not in client.get("/ui/pi/robot").text       # the camera moved to the Apps tab
     ready = client.get("/ui/pi/live").text
     assert "Open camera" in ready and 'data-live="off"' in ready
@@ -978,7 +988,8 @@ def test_camera_app_open_view_and_exit(client, live):
     assert stream_calls(live) == [{"on": True, "seconds": 300, "end_chat": False}]   # mid-conversation: sent at once
     assert "/mcp/vision/stream/wake" in live.paths()                                 # and the wake request for idle
     assert 'data-live="on"' in started and "/ui/pi/camera.mjpeg?t=" in started and "5.0 fps" in started
-    assert "Exit camera" in started
+    assert "Exit camera" in started and "data-cam-pad" in started
+    assert ' src="/ui/pi/camera.mjpeg' not in started      # the page script sets src only while the tab is shown
     with client.stream("GET", "/ui/pi/camera.mjpeg") as r:
         assert r.headers["content-type"].startswith("multipart/x-mixed-replace; boundary=stackchanframe")
         assert r.headers["cache-control"] == "no-store"
@@ -1033,3 +1044,33 @@ def test_live_card_when_the_sink_is_down(client, env, monkeypatch):
     assert "not reachable" in client.get("/ui/pi/live").text
     assert "not reachable" in client.get("/ui/pi/live/status").text
     assert client.get("/ui/pi/camera.mjpeg").content == b""
+
+
+
+def test_head_pad_moves_her_head_while_streaming(client, live, env):
+    page = Page(client)
+    page.post("/ui/pi/actions/live", on="1")
+    r = page.post("/ui/pi/camera/head", yaw="40", pitch="20")
+    assert r.status_code == 204 and live.heads == [{"yaw": 40, "pitch": 20}]
+    page.post("/ui/pi/camera/head", yaw="-500", pitch="500")                 # clamped to her servo ranges
+    assert live.heads[-1] == {"yaw": -128, "pitch": 87}
+    live.stream_active = False
+    assert page.post("/ui/pi/camera/head", yaw="0", pitch="10").status_code == 409
+    assert tc().post("/ui/pi/camera/head", data={"yaw": "0", "pitch": "10"}).status_code in (401, 403)
+    (env / "state" / "kid-mode").write_text("true")
+    assert page.post("/ui/pi/camera/head", yaw="0", pitch="10").status_code == 403
+
+
+def test_card_says_why_a_stream_ended_badly(client, live):
+    live.stream_ended = "the link stalled (no frame for 4 s)"
+    card = client.get("/ui/pi/live").text
+    assert "The last stream ended" in card and "stalled" in card and "Open camera" in card
+    live.stream_ended = "stopped from the Pi"
+    assert "The last stream ended" not in client.get("/ui/pi/live").text
+
+
+def test_head_pad_is_always_on_the_camera_tab_and_live_only_while_streaming(client, live):
+    ready = client.get("/ui/pi/live").text
+    assert "data-cam-pad" in ready and 'aria-disabled="true"' in ready and "Open the camera to move her head" in ready
+    started = Page(client).post("/ui/pi/actions/live", on="1").text
+    assert "data-cam-pad" in started and 'aria-disabled="true"' not in started and "Drag the pad" in started

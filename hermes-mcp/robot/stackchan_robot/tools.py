@@ -485,6 +485,11 @@ def _camera(on: bool, minutes: int, end_chat: bool, deadline: _Deadline, wait: b
         raise _ToolError("I can't reach my camera right now.", error="stream_sink_unreachable")
     connected = _tell_robot(command, True, minutes * 60, end_chat, deadline)
     unit = "minute" if minutes == 1 else "minutes"
+    if connected and end_chat:
+        # The camera and a conversation never run together: she starts streaming only after this reply ends the
+        # conversation, so there is no first frame to wait for yet. (Refusals show in her log and on the dashboard.)
+        return _ok(f"Turning on the camera for {minutes} {unit}. Watch it on the dashboard, and say stop the camera "
+                   "to turn it off.", on=True, minutes=minutes, starting=True)
     if not wait:
         return _ok(f"Waking up the camera for {minutes} {unit}.", on=True, minutes=minutes, waking=True,
                    connected=connected)

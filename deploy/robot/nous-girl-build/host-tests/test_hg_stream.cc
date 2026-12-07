@@ -23,6 +23,7 @@ static StartCheck Good() {
     c.wake_engine = "microWakeWord";
     c.internal_free = kStartInternalFree;
     c.internal_largest = kStartInternalLargest;
+    c.provisioned = true;
     c.server_known = true;
     return c;
 }
@@ -44,6 +45,9 @@ static void TestCheckStart() {
     c = Good();
     c.server_known = false;
     CHECK(CheckStart(c) == Refusal::kNoServer);
+    c.provisioned = false;                       // no stream key / certificate: say that first (the fix is USB)
+    CHECK(CheckStart(c) == Refusal::kNotProvisioned);
+    CHECK(std::string(RefusalCode(Refusal::kNotProvisioned)) == "not_provisioned");
     c = Good();
     c.internal_free = kStartInternalFree - 1;
     CHECK(CheckStart(c) == Refusal::kLowMemory);
@@ -54,20 +58,6 @@ static void TestCheckStart() {
     CHECK(std::string(RefusalCode(Refusal::kNone)).empty());
     CHECK(ShouldStopForMemory(kStopInternalFree - 1) && !ShouldStopForMemory(kStopInternalFree));
     CHECK(kStopInternalFree < kStartInternalFree);   // a stream that just started is never stopped at once
-}
-
-static void TestStreamUrl() {
-    std::string u;
-    CHECK(StreamUrlFromExplain("http://192.0.2.10:8003/mcp/vision/explain", &u) && u == "http://192.0.2.10:8003/mcp/vision/stream");
-    CHECK(StreamUrlFromExplain("http://pi.local/mcp/vision/explain?x=1", &u) && u == "http://pi.local/mcp/vision/stream");
-    CHECK(StreamUrlFromExplain("http://pi.local:8003/explain", &u) && u == "http://pi.local:8003/stream");
-    u = "unchanged";
-    const char* bad[] = {"", "https://api.example.invalid/mcp/vision/explain", "http://pi.local:8003/mcp/vision/",
-                         "http://pi.local:8003/mcp/vision/explainer", "http://pi.local:8003", "http://pi.local:8003/explain/",
-                         "http://user@pi/mcp/vision/explain", "http://pi.local:8003/mcp/vision%0d/explain",
-                         "http://pi.local:8003/a b/explain", "ftp://pi/mcp/vision/explain", "http://pi:0/explain"};
-    for (const char* b : bad) CHECK(!StreamUrlFromExplain(b, &u));
-    CHECK(u == "unchanged");
 }
 
 static void TestRequestHead() {
@@ -162,21 +152,29 @@ static void TestEndpoint() {
     CHECK(KeyLooksValid(kKey));
     CHECK(!KeyLooksValid("") && !KeyLooksValid(kKey.substr(1)) && !KeyLooksValid(kKey + "0"));
     CHECK(!KeyLooksValid(kKey.substr(0, 63) + "g") && !KeyLooksValid(kKey.substr(0, 63) + "\n"));
-    std::string u;
-    CHECK(StreamUrlFromOta("http://192.0.2.10:8003/xiaozhi/ota/", &u) && u == "http://192.0.2.10:8003/mcp/vision/stream");
-    CHECK(!StreamUrlFromOta("https://api.tenclass.net/xiaozhi/ota/", &u) && !StreamUrlFromOta("", &u));
-    const std::string ota = "http://192.0.2.10:8003/xiaozhi/ota/", explain = "http://192.0.2.10:8003/mcp/vision/explain";
+    // the pinned certificate: a DER SEQUENCE of a plausible size
+    std::string der(400, '\x01');
+    der[0] = '\x30';
+    CHECK(CertLooksDer(der) && !CertLooksDer("") && !CertLooksDer(der.substr(0, 99)) && !CertLooksDer(std::string(3000, '\x30')));
+    std::string pem = der;
+    pem[0] = '-';
+    CHECK(!CertLooksDer(pem));
+    const std::string ota = "http://192.0.2.10:8003/xiaozhi/ota/";
     Endpoint e;
-    // the apps key wins: it never expires, so a wake from idle works hours later or right after a reboot
-    CHECK(PickEndpoint(ota, kKey, explain, "jwt", &e) && e.token == kKey && std::string(e.via) == "apps key" &&
-          e.url == "http://192.0.2.10:8003/mcp/vision/stream");
-    CHECK(PickEndpoint(ota, kKey, "", "", &e) && e.token == kKey);              // no conversation since boot: fine
-    CHECK(PickEndpoint(ota, "", explain, "jwt", &e) && e.token == "jwt" && std::string(e.via) == "vision token");
-    CHECK(PickEndpoint("", kKey, explain, "jwt", &e) && e.token == "jwt");      // no server set: the vision URL
+    // only TLS, only the host she polls, only port 8443, only the stream key, only the pinned certificate
+    CHECK(PickEndpoint(ota, kKey, der, &e) && e.host == "192.0.2.10" && e.port == kTlsPort && kTlsPort == 8443 &&
+          e.path == "/mcp/vision/stream" && e.token == kKey && e.ca_der == der);
+    CHECK(PickEndpoint("http://stackchan-pi.local:8003/xiaozhi/ota/", kKey, der, &e) && e.host == "stackchan-pi.local");
     Endpoint untouched;
-    untouched.url = "keep";
-    CHECK(!PickEndpoint("", "", "", "", &untouched) && untouched.url == "keep");
-    CHECK(!PickEndpoint("https://cloud/xiaozhi/ota/", kKey, "https://cloud/mcp/vision/explain", "t", &untouched));
+    untouched.host = "keep";
+    CHECK(!PickEndpoint(ota, "", der, &untouched) && untouched.host == "keep");        // no stream key: no stream
+    CHECK(!PickEndpoint(ota, kKey, "", &untouched) && untouched.host == "keep");       // no certificate: no stream
+    CHECK(!PickEndpoint("", kKey, der, &untouched));                                    // no server set
+    CHECK(!PickEndpoint("https://api.tenclass.net/xiaozhi/ota/", kKey, der, &untouched));   // never a cloud server
+    CHECK(!PickEndpoint("http://user@pi/xiaozhi/ota/", kKey, der, &untouched) && untouched.host == "keep");
+    std::string head;
+    CHECK(RequestHead(e.host, e.port, e.path, e.token, "aa:bb", "id", &head) &&
+          head.find("Host: stackchan-pi.local:8443\r\n") != std::string::npos);
 }
 
 static void TestWakeRequest() {
@@ -199,12 +197,79 @@ static void TestWakeRequest() {
     CHECK(g.Take(43) && g.Take(42));                    // a new press is a new id
 }
 
+static const std::string kOkHead = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+static std::string Chunk(const std::string& body) {
+    char n[16];
+    std::snprintf(n, sizeof(n), "%zx\r\n", body.size());
+    return n + body + "\r\n";
+}
+
+static void TestReplyReader() {
+    int y = 0, p = 0;
+    {   // the Pi's open reply: head moves, newest wins, then a stop
+        ReplyReader r;
+        r.Feed(kOkHead.data(), kOkHead.size());
+        CHECK(!r.Ended() && !r.TakeHead(&y, &p));
+        const std::string a = Chunk("H 10 20\n") + Chunk("H -128 87\n");
+        r.Feed(a.data(), a.size());
+        CHECK(!r.Ended() && r.TakeHead(&y, &p) && y == -128 && p == 87 && !r.TakeHead(&y, &p));
+        const std::string b = Chunk("S\n");
+        r.Feed(b.data(), b.size());
+        CHECK(r.Ended());
+    }
+    {   // byte by byte (a line split across reads) and the last chunk
+        ReplyReader r;
+        const std::string all = kOkHead + Chunk("H 5 3\n") + "0\r\n\r\n";
+        bool got = false;
+        for (char c : all) {
+            r.Feed(&c, 1);
+            if (r.TakeHead(&y, &p)) got = (y == 5 && p == 3);
+        }
+        CHECK(got && r.Ended());
+    }
+    {   // out of range or malformed head lines are ignored, not acted on, and do not end it
+        ReplyReader r;
+        r.Feed(kOkHead.data(), kOkHead.size());
+        for (const char* bad : {"H 129 10\n", "H 0 2\n", "H 0 88\n", "H 1\n", "H a b\n", "H 1 2 3\n", "H 1  2\n",
+                                "H 12345 3\n", "H --1 3\n", "Hx 1 3\n", "X 1 2\n"}) {
+            const std::string c = Chunk(bad);
+            r.Feed(c.data(), c.size());
+        }
+        CHECK(!r.Ended() && !r.TakeHead(&y, &p));
+    }
+    {   // an error status, or an older Pi's final JSON reply, stops her (fail safe)
+        ReplyReader r;
+        const std::string e = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\n{}";
+        r.Feed(e.data(), e.size());
+        CHECK(r.Ended());
+        ReplyReader old;
+        const std::string j = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\n\r\n{\"success\":true}";
+        old.Feed(j.data(), j.size());
+        CHECK(!old.Ended());   // the caller sees EOF right after and stops
+    }
+    {   // a header block or a line that is too long: stop
+        ReplyReader r;
+        const std::string big(2000, 'x');
+        r.Feed(big.data(), big.size());
+        CHECK(r.Ended());
+        ReplyReader l;
+        l.Feed(kOkHead.data(), kOkHead.size());
+        const std::string longline(100, 'H');
+        l.Feed(longline.data(), longline.size());
+        CHECK(l.Ended());
+    }
+    CHECK(kFrameSendDeadlineMs >= 2 * kSocketTimeoutMs && kSocketTimeoutMs >= 500);
+    // the camera waits for a conversation to close (her reply takes a few seconds) but not forever
+    CHECK(kIdleWaitMs >= 10000 && kIdleWaitMs <= 30000 && std::string(kWhyConversation) == "a conversation started");
+}
+
 int main() {
     TestClampSeconds();
     TestCheckStart();
-    TestStreamUrl();
     TestEndpoint();
     TestWakeRequest();
+    TestReplyReader();
     TestRequestHead();
     TestFraming();
     TestSleep();

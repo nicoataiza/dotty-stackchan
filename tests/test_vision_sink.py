@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util as ilu
+import hashlib
+import hmac
 import sys
 import types
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import aiohttp
 import pytest
 from aiohttp import FormData, web
 from aiohttp.test_utils import TestClient, TestServer
@@ -41,6 +44,9 @@ class FakeStockHandler:
         return web.Response(text="stock")
 
     handle_post = handle_options = handle_get
+
+
+_SINK_MOD: list = [None]
 
 
 @pytest.fixture(scope="module")
@@ -274,18 +280,19 @@ class _Stop(Exception):
 def routes_after_start(mod, monkeypatch, env):
     for key, value in env.items():
         monkeypatch.setenv(key, value)
-    seen = {}
+    seen = {"apps": [], "sites": []}
 
     class Runner:
         def __init__(self, app):
-            seen["app"] = app
+            seen.setdefault("app", app)
+            seen["apps"].append(app)
 
         async def setup(self):
             pass
 
     class Site:
-        def __init__(self, *a):
-            pass
+        def __init__(self, *a, **kw):
+            seen["sites"].append((a[1:], kw))
 
         async def start(self):
             pass
@@ -299,6 +306,7 @@ def routes_after_start(mod, monkeypatch, env):
     server = mod.SimpleHttpServer({"server": {"http_port": 8003}})
     with pytest.raises(_Stop):
         run(server.start())
+    server.dotty_seen = seen
     return server, {r.resource.canonical for r in seen["app"].router.routes() if r.resource is not None}
 
 
@@ -315,11 +323,27 @@ def test_sink_is_wired_only_when_enabled(http_server_mod, monkeypatch, sink_mod)
 def test_stream_routes_are_wired_with_the_sink(http_server_mod, monkeypatch):
     _, paths = routes_after_start(http_server_mod, monkeypatch, {"DOTTY_VISION_SINK": "1"})
     for path in ("/mcp/vision/stream", "/mcp/vision/stream/latest", "/mcp/vision/stream/status",
-                 "/mcp/vision/stream/stop", "/mcp/vision/stream/wake"):
+                 "/mcp/vision/stream/stop", "/mcp/vision/stream/wake", "/mcp/vision/stream/head"):
         assert path in paths, path
     monkeypatch.delenv("DOTTY_VISION_SINK", raising=False)
     _, paths = routes_after_start(http_server_mod, monkeypatch, {})
     assert "/mcp/vision/stream" not in paths
+
+
+def test_the_encrypted_upload_port_holds_only_the_upload(http_server_mod, monkeypatch, tmp_path):
+    import subprocess
+    subprocess.run(["bash", str(Path(__file__).resolve().parents[1] / "deploy" / "pi" / "stream-tls.sh"), str(tmp_path)],
+                   check=True, capture_output=True)
+    server, _ = routes_after_start(http_server_mod, monkeypatch,
+                                   {"DOTTY_VISION_SINK": "1", "DOTTY_STREAM_TLS_DIR": str(tmp_path)})
+    seen = server.dotty_seen
+    assert len(seen["apps"]) == 2 and seen["sites"][1][0][1] == 8443 and seen["sites"][1][1]["ssl_context"] is not None
+    tls_paths = {r.resource.canonical for r in seen["apps"][1].router.routes()}
+    assert tls_paths == {"/mcp/vision/stream"}                      # nothing else is served on the TLS port
+    assert "ssl_context" not in seen["sites"][0][1]                 # the plain port is unchanged
+    server, _ = routes_after_start(http_server_mod, monkeypatch,    # no certificate: no TLS port (and no stream)
+                                   {"DOTTY_VISION_SINK": "1", "DOTTY_STREAM_TLS_DIR": str(tmp_path / "none")})
+    assert len(server.dotty_seen["apps"]) == 1
 
 
 # --- live camera stream (plan 2026-12-07; AI-drafted, Claude Opus 5.5) ----------------------------
@@ -337,15 +361,40 @@ def stream_client(handler):
                     web.get("/mcp/vision/stream/latest", handler.handle_stream_latest),
                     web.get("/mcp/vision/stream/status", handler.handle_stream_status),
                     web.post("/mcp/vision/stream/stop", handler.handle_stream_stop),
-                    web.post("/mcp/vision/stream/wake", handler.handle_stream_wake)])
+                    web.post("/mcp/vision/stream/wake", handler.handle_stream_wake),
+                    web.post("/mcp/vision/stream/head", handler.handle_stream_head)])
     return TestClient(TestServer(app))
 
 
-async def push(handler, body_gen, headers=None):
+@pytest.fixture(autouse=True)
+def stream_secret(sink_mod, monkeypatch):
+    """The apps secret the stream key derives from, and robot_apps importable as in the xiaozhi image."""
+    spec = ilu.spec_from_file_location("core.api.robot_apps", PATCHES / "robot_apps.py")
+    apps = ilu.module_from_spec(spec)
+    spec.loader.exec_module(apps)
+    monkeypatch.setitem(sys.modules, "core.api.robot_apps", apps)
+    monkeypatch.setattr(sys.modules["core.api"], "robot_apps", apps, raising=False)
+    monkeypatch.setenv("DOTTY_APPS_SECRET", "s" * 40)
+    _SINK_MOD[0] = sink_mod
+    return apps
+
+
+def robot_headers(device="dev-1", key=None):
+    from_sink = _SINK_MOD[0]
+    return {"Device-Id": device, "Content-Type": f"multipart/x-mixed-replace; boundary={BOUNDARY}",
+            "Authorization": f"Bearer {key if key is not None else from_sink.stream_key(device)}"}
+
+
+async def push(handler, body_gen, headers=None, tls_only=False):
+    handler.stream_tls_only = tls_only       # the plain test server; the real port is TLS (test_stream_over_real_tls)
     async with stream_client(handler) as c:
-        r = await c.post("/mcp/vision/stream", data=body_gen(), headers=headers or {
-            "Device-Id": "dev-1", "Content-Type": f"multipart/x-mixed-replace; boundary={BOUNDARY}"})
-        return r.status, await r.json(content_type=None)
+        r = await c.post("/mcp/vision/stream", data=body_gen(), headers=headers or robot_headers())
+        if r.content_type == "application/json":
+            return r.status, await r.json(content_type=None)
+        # the open reply: text lines ("H <yaw> <pitch>", "S", and a last "E <why>" for the log)
+        lines = (await r.text()).splitlines()
+        ended = next((ln[2:] for ln in lines if ln.startswith("E ")), None)
+        return r.status, {"lines": lines, "ended": ended, "frames": handler.frames.frames}
 
 
 def frames_then_end(*jpegs):
@@ -385,44 +434,71 @@ def test_stream_upload_keeps_frames_and_ends_cleanly(sink_mod, no_kid_mode):
     h = sink_mod.VisionSinkHandler({})
     f1, f2, f3 = (JPEG[:-2] + bytes([i]) + b"\xff\xd9" for i in range(3))
     status, body = run(push(h, frames_then_end(f1, f2, f3)))
-    assert status == 200 and body == {"success": True, "ended": "the robot ended it", "frames": 3}
+    assert status == 200 and body["ended"] == "the robot ended it" and body["frames"] == 3
+    assert "S" not in body["lines"]                       # she ended it herself: no stop line
     assert h.frames.latest() == (f3, 3) and h.frames.status()["active"] is False
 
 
-def test_stream_upload_auth_and_device_checks(sink_mod, no_kid_mode):
-    class Denied(sink_mod.VisionSinkHandler):
-        def _verify_auth_token(self, request):
-            return False, None
-    assert run(push(Denied({}), frames_then_end(JPEG)))[0] == 401
+def test_stream_upload_needs_tls_and_her_stream_key(sink_mod, no_kid_mode, stream_secret):
+    """Only over TLS, only with the stream key (written to her over USB). Her apps key and the vision token travel in
+    plain HTTP elsewhere, so a listener could know them: neither opens the stream."""
     h = sink_mod.VisionSinkHandler({})
-    status, body = run(push(h, frames_then_end(JPEG), headers={
-        "Device-Id": "other", "Content-Type": f"multipart/x-mixed-replace; boundary={BOUNDARY}"}))
-    assert status == 200 and "does not match" in body["message"] and h.frames.latest() is None
-
-
-def test_stream_upload_with_the_robots_apps_key(sink_mod, no_kid_mode, monkeypatch):
-    """Woken from idle she may hold no live vision token (it expires after an hour): her per-device apps key works."""
-    spec = ilu.spec_from_file_location("core.api.robot_apps", PATCHES / "robot_apps.py")
-    apps = ilu.module_from_spec(spec)
-    spec.loader.exec_module(apps)
-    monkeypatch.setitem(sys.modules, "core.api.robot_apps", apps)
-    monkeypatch.setattr(sys.modules["core.api"], "robot_apps", apps, raising=False)
-    monkeypatch.setenv("DOTTY_APPS_SECRET", "s" * 40)
-    key = apps.derive_key("s" * 40, "aa:bb:cc:dd:ee:ff")
-
-    class Expired(sink_mod.VisionSinkHandler):
-        def _verify_auth_token(self, request):
-            return False, None
-    head = {"Device-Id": "aa:bb:cc:dd:ee:ff", "Content-Type": f"multipart/x-mixed-replace; boundary={BOUNDARY}"}
-    h = Expired({})
-    status, body = run(push(h, frames_then_end(JPEG), headers={**head, "Authorization": f"Bearer {key}"}))
+    status, body = run(push(h, frames_then_end(JPEG), tls_only=True))          # plain HTTP: refused
+    assert status == 403 and "only over TLS" in body["message"] and h.frames.latest() is None
+    key = sink_mod.stream_key("aa:bb:cc:dd:ee:ff")
+    assert key == hmac.new(b"s" * 40, b"dotty-camera-stream-v1|aa:bb:cc:dd:ee:ff", hashlib.sha256).hexdigest()
+    assert sink_mod.stream_key("AA:BB:CC:DD:EE:FF") == key                      # the id's case does not matter
+    status, body = run(push(h, frames_then_end(JPEG), headers=robot_headers("aa:bb:cc:dd:ee:ff")))
     assert status == 200 and body["frames"] == 1 and h.frames.latest() == (JPEG, 1)
-    for bad in (f"Bearer {key[:-1]}0", "Bearer ", ""):          # wrong key, empty, none
-        assert run(push(Expired({}), frames_then_end(JPEG), headers={**head, "Authorization": bad}))[0] == 401, bad
-    other = {**head, "Device-Id": "11:22:33:44:55:66", "Authorization": f"Bearer {key}"}   # another device's key
-    assert run(push(Expired({}), frames_then_end(JPEG), headers=other))[0] == 401
-    monkeypatch.delenv("DOTTY_APPS_SECRET")                     # no secret: the key path is off
-    assert run(push(Expired({}), frames_then_end(JPEG), headers={**head, "Authorization": f"Bearer {key}"}))[0] == 401
+    apps_key = stream_secret.derive_key("s" * 40, "aa:bb:cc:dd:ee:ff")
+    for bad in (f"Bearer {key[:-1]}{'0' if key[-1] != '0' else '1'}", "Bearer ", "", f"Bearer {apps_key}"):
+        hd = {**robot_headers("aa:bb:cc:dd:ee:ff"), "Authorization": bad}
+        assert run(push(sink_mod.VisionSinkHandler({}), frames_then_end(JPEG), headers=hd))[0] == 401, bad
+    other = robot_headers("11:22:33:44:55:66", key=key)                         # another device's key
+    assert run(push(sink_mod.VisionSinkHandler({}), frames_then_end(JPEG), headers=other))[0] == 401
+
+
+def test_stream_key_is_off_without_the_apps_secret(sink_mod, no_kid_mode, monkeypatch):
+    key = sink_mod.stream_key("dev-1")
+    monkeypatch.delenv("DOTTY_APPS_SECRET")
+    assert sink_mod.stream_key("dev-1") is None
+    hd = robot_headers(key=key)
+    assert run(push(sink_mod.VisionSinkHandler({}), frames_then_end(JPEG), headers=hd))[0] == 401
+
+
+def test_stream_over_real_tls_with_the_pis_own_certificate(sink_mod, no_kid_mode, tmp_path, monkeypatch):
+    """The real thing: a certificate like deploy/pi/stream-tls.sh makes, the upload over TLS, a client that trusts
+    exactly that certificate (as the robot does); a client that trusts nothing else cannot be fooled by another one."""
+    import ssl
+    import subprocess
+    script = Path(__file__).resolve().parents[1] / "deploy" / "pi" / "stream-tls.sh"
+    subprocess.run(["bash", str(script), str(tmp_path)], check=True, capture_output=True)
+    assert oct((tmp_path / "key.pem").stat().st_mode & 0o777) == "0o600"
+    monkeypatch.setenv("DOTTY_STREAM_TLS_DIR", str(tmp_path))
+    server_ctx = sink_mod.stream_tls_context()
+    assert server_ctx is not None and server_ctx.minimum_version == ssl.TLSVersion.TLSv1_2
+    h = sink_mod.VisionSinkHandler({})
+    app = web.Application()
+    app.add_routes([web.post("/mcp/vision/stream", h.handle_stream_post)])
+
+    async def go():
+        srv = TestServer(app)
+        await srv.start_server(ssl=server_ctx)
+        try:
+            pinned = ssl.create_default_context(cafile=str(tmp_path / "cert.pem"))
+            pinned.check_hostname = False                       # the robot pins the certificate, not a name
+            async with aiohttp.ClientSession() as cs:
+                url = f"https://127.0.0.1:{srv.port}/mcp/vision/stream"
+                r = await cs.post(url, data=frames_then_end(JPEG)(), headers=robot_headers(), ssl=pinned)
+                assert r.status == 200 and "E the robot ended it" in await r.text()
+                with pytest.raises(aiohttp.ClientConnectorCertificateError):
+                    await cs.post(url, data=b"x", ssl=ssl.create_default_context())   # trusts the usual CAs only
+        finally:
+            await srv.close()
+    run(go())
+    assert h.frames.latest() == (JPEG, 1)
+    monkeypatch.setenv("DOTTY_STREAM_TLS_DIR", str(tmp_path / "missing"))
+    assert sink_mod.stream_tls_context() is None
 
 
 @pytest.mark.parametrize("state", ["true", "garbage", None])
@@ -466,7 +542,8 @@ def test_stop_from_the_pi_ends_the_upload_at_the_next_frame(sink_mod, no_kid_mod
             yield f"--{BOUNDARY}--\r\n".encode()
         return body()
     status, body = run(push(h, gen))
-    assert body["ended"] == "stopped from the Pi" and body["frames"] == 1
+    assert body["ended"] == "stopped from the Pi" and body["frames"] == 1 and body["lines"][0] == "S"
+    assert h.frames.status()["ended"] == "stopped from the Pi"           # the dashboard can say why
 
 
 def test_kid_mode_turning_on_mid_stream_ends_it(sink_mod, no_kid_mode, monkeypatch):
@@ -552,3 +629,56 @@ def test_wake_route_and_poll_fields(sink_mod, no_kid_mode):
     run(scenario())
     resp = run(h.handle_stream_wake(types.SimpleNamespace(remote="192.168.1.9", query={})))
     assert resp.status == 403
+
+
+# --- the open reply: head moves and an immediate stop (hg_stream::ReplyReader on the robot) -----------------------------
+def test_head_moves_reach_the_robot_on_the_open_reply_newest_wins(sink_mod, no_kid_mode, monkeypatch):
+    monkeypatch.setattr(sink_mod, "HEAD_MIN_INTERVAL_S", 0.05)
+    h = sink_mod.VisionSinkHandler({})
+    assert h.frames.set_head(1, 5) is False                 # nothing streaming: refused
+
+    def gen():
+        async def body():
+            yield frame_part(JPEG)
+            await asyncio.sleep(0.02)
+            assert h.frames.set_head(10, 20)
+            await asyncio.sleep(0.1)
+            assert h.frames.set_head(-5, 30) and h.frames.set_head(-999, 999)   # coalesced, clamped
+            await asyncio.sleep(0.15)
+            yield frame_part(JPEG)
+            yield f"--{BOUNDARY}--\r\n".encode()
+        return body()
+    status, body = run(push(h, gen))
+    heads = [ln for ln in body["lines"] if ln.startswith("H ")]
+    assert status == 200 and heads == ["H 10 20", "H -128 87"] and body["frames"] == 2
+
+
+def test_head_route(sink_mod, no_kid_mode):
+    h = sink_mod.VisionSinkHandler({})
+
+    async def scenario():
+        async with stream_client(h) as c:
+            r = await c.post("/mcp/vision/stream/head", json={"yaw": 1, "pitch": 10})
+            assert r.status == 409 and (await r.json())["error"] == "not_streaming"
+            h.frames.open("dev-1")
+            assert (await c.post("/mcp/vision/stream/head", json={"yaw": 1, "pitch": 10})).status == 200
+            assert h.frames.take_head() == (1, 10)
+            for bad in ({"yaw": "1", "pitch": 10}, {"yaw": True, "pitch": 10}, {"yaw": 1}, [1, 2]):
+                assert (await c.post("/mcp/vision/stream/head", json=bad)).status == 400, bad
+    run(scenario())
+    assert run(h.handle_stream_head(types.SimpleNamespace(remote="192.168.1.9"))).status == 403
+
+
+def test_a_stalled_link_ends_the_stream_quickly(sink_mod, no_kid_mode, monkeypatch):
+    monkeypatch.setattr(sink_mod, "FRAME_GAP_TIMEOUT_S", 0.2)
+    h = sink_mod.VisionSinkHandler({})
+
+    def gen():
+        async def body():
+            yield frame_part(JPEG)
+            await asyncio.sleep(1.0)                        # Wi-Fi stalls: nothing arrives
+            yield frame_part(JPEG)
+        return body()
+    status, body = run(push(h, gen))
+    assert "stalled" in body["ended"] and body["lines"][0] == "S" and h.frames.status()["active"] is False
+    assert "stalled" in h.frames.status()["ended"]

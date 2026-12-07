@@ -29,6 +29,15 @@ newest frame, in memory. Loopback readers (the dashboard's MJPEG page, the ``rob
 * ``POST /mcp/vision/stream/stop`` -> the open upload is answered and closed at its next frame; the robot
   takes a failed write as "stop". Kid Mode turning on does the same (the state file is re-read every
   second, fail closed like the voice filter).
+
+**Encrypted, robot-only upload** (owner's decision 2026-12-07: nobody else on the Wi-Fi may see or fake the stream).
+The upload is accepted ONLY over TLS, on its own port (``STREAM_TLS_PORT``, 8443; ``http_server.py`` serves just this
+route there), with a certificate the Pi made for itself (``deploy/pi/stream-tls.sh``). The robot trusts exactly that
+certificate (pinned in her NVS ``hg/stream_ca``), so nobody can pose as the Pi. She proves herself with her **stream key**,
+``HMAC-SHA256(DOTTY_APPS_SECRET, "dotty-camera-stream-v1|" + device id)``, which is written to her NVS
+``hg/stream_key`` over USB (``deploy/robot/provision_stream_tls.py``) and only ever travels inside the TLS connection.
+Unlike her apps key (handed out in the plain-HTTP OTA reply), nobody listening can learn it. The head moves and the
+stop she reads from the reply travel inside the same TLS connection.
 Additions AI-drafted (Claude Opus 5.5); human review pending.
 """
 from __future__ import annotations
@@ -38,6 +47,7 @@ import hmac
 import json
 import os
 import secrets
+import ssl
 import time
 from typing import Optional
 
@@ -57,7 +67,12 @@ LOOPBACK = frozenset({"127.0.0.1", "::1"})
 _MAGIC = ((b"\xff\xd8\xff", "image/jpeg"), (b"\x89PNG\r\n\x1a\n", "image/png"))
 # Live stream limits. A 320x240 frame at quality 50 is ~8-15 KB; the cap leaves room for a busy scene.
 MAX_FRAME_BYTES = 256 * 1024
-FRAME_GAP_TIMEOUT_S = 10.0   # no frame for this long: the upload is treated as dead and answered
+STREAM_TLS_PORT = 8443       # the encrypted upload port (Jenny firmware hg_stream::kTlsPort)
+STREAM_TLS_DIR_ENV = "DOTTY_STREAM_TLS_DIR"    # holds cert.pem + key.pem (deploy/pi/stream-tls.sh)
+STREAM_KEY_LABEL = b"dotty-camera-stream-v1|"
+FRAME_GAP_TIMEOUT_S = 4.0    # no frame for this long (she sends ~5 a second): the link stalled, the stream ends
+HEAD_MIN_INTERVAL_S = 0.08   # head moves go to the robot at most this often (only the newest is sent)
+YAW_RANGE, PITCH_RANGE = (-128, 128), (3, 87)
 MAX_STREAM_S = 15 * 60       # the robot stops itself at 10 min at most; this is the server's backstop
 MAX_WAIT_S = 5.0
 KID_RECHECK_S = 1.0
@@ -135,6 +150,9 @@ class FrameStore:
         self._stop = False
         self._changed = asyncio.Event()
         self._wake: Optional[tuple[int, int, float]] = None   # (id, seconds, asked at)
+        self._head: Optional[tuple[int, int]] = None           # the newest head target not yet sent to her
+        self.signal = asyncio.Event()                          # wakes the open upload's reply writer
+        self.last_end = ""                                     # why the last stream ended, for the dashboard
 
     def open(self, device: str) -> int:
         self.generation += 1
@@ -147,9 +165,12 @@ class FrameStore:
     def owns(self, generation: int) -> bool:
         return self.active and generation == self.generation and not self._stop
 
-    def close(self, generation: int) -> None:
+    def close(self, generation: int, why: str = "") -> None:
         if generation == self.generation:
             self.active = False
+            self._head = None
+            if why:
+                self.last_end = why
             self._notify()
 
     def request_stop(self) -> bool:
@@ -157,7 +178,20 @@ class FrameStore:
         was = self.active
         self._stop = True
         self._wake = None
+        self.signal.set()
         return was
+
+    def set_head(self, yaw: int, pitch: int) -> bool:
+        """Queue a head move for the streaming robot (newest wins). False when no stream runs."""
+        if not self.active or self._stop:
+            return False
+        self._head = (min(max(int(yaw), YAW_RANGE[0]), YAW_RANGE[1]), min(max(int(pitch), PITCH_RANGE[0]), PITCH_RANGE[1]))
+        self.signal.set()
+        return True
+
+    def take_head(self) -> Optional[tuple[int, int]]:
+        got, self._head = self._head, None
+        return got
 
     def request_wake(self, seconds: int) -> int:
         """Ask the idle robot to start streaming at her next poll. Returns the request id (random, never 0, never the
@@ -216,22 +250,35 @@ class FrameStore:
         # a stream that was asked to stop reads as stopped at once (its upload ends at the next frame)
         return {"active": self.active and not self._stop, "seq": self.seq, "frames": self.frames, "fps": fps,
                 "started": round(self.started, 3), "last_frame": round(self.last_frame, 3),
-                "waking": self.pending_wake() is not None}
+                "waking": self.pending_wake() is not None, "ended": self.last_end}
 
     def _notify(self) -> None:
         self._changed.set()
 
 
-def _apps_key(device: str) -> Optional[str]:
-    """This device's apps key (robot_apps.derive_key), or None when the apps secret is unset or the id is malformed."""
+def stream_key(device: str, environ=os.environ) -> Optional[str]:
+    """This device's camera-stream key (64 hex), or None when the apps secret is unset or the id is malformed.
+    Written to the robot over USB only (provision_stream_tls.py); she sends it only inside the TLS upload."""
     try:
         from core.api import robot_apps
     except ImportError:  # pragma: no cover - outside the xiaozhi image
         return None
-    secret = robot_apps.apps_secret(os.environ)
+    secret = robot_apps.apps_secret(environ)
     if secret is None or not robot_apps.DEVICE_ID_RE.fullmatch(device or ""):
         return None
-    return robot_apps.derive_key(secret, device)
+    return hmac.new(secret.encode("utf-8"), STREAM_KEY_LABEL + device.lower().encode("utf-8"), "sha256").hexdigest()
+
+
+def stream_tls_context(environ=os.environ) -> Optional[ssl.SSLContext]:
+    """The server context for the encrypted upload port, or None when no certificate was made (no stream then)."""
+    folder = environ.get(STREAM_TLS_DIR_ENV, "")
+    cert, key = os.path.join(folder, "cert.pem"), os.path.join(folder, "key.pem")
+    if not folder or not (os.path.isfile(cert) and os.path.isfile(key)):
+        return None
+    ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cert, key)
+    return ctx
 
 
 def _fail(message: str, status: int = 200) -> web.Response:
@@ -329,8 +376,20 @@ class VisionSinkHandler(VisionHandler):
         except (AssertionError, KeyError, ValueError, web.HTTPException):
             return self._refuse(request, "expected a multipart stream")
         log = self.logger.bind(tag=TAG)
+        # Answer at once and keep the reply open while she uploads: it carries her head moves ("H <yaw> <pitch>") and the
+        # stop ("S"), so she needs no second connection and the Pi never has to reach her (hg_stream::ReplyReader).
+        reply = web.StreamResponse(status=200, headers={"Content-Type": "text/plain; charset=utf-8",
+                                                        "Cache-Control": "no-store", "Connection": "close"})
+        self._cors(reply)
+        reply.enable_chunked_encoding()
         generation = self.frames.open(device)
+        try:
+            await reply.prepare(request)
+        except (ConnectionError, aiohttp.ClientError) as exc:
+            self.frames.close(generation, "the upload broke off")
+            raise web.HTTPBadRequest() from exc
         log.info(f"camera stream: started by {device}")
+        writer = asyncio.create_task(self._reply_writer(reply, generation))
         why = "the robot ended it"
         kid_checked = time.monotonic()
         try:
@@ -357,32 +416,65 @@ class VisionSinkHandler(VisionHandler):
         except _Refused as exc:
             why = str(exc)
         except asyncio.TimeoutError:
-            why = f"no frame for {FRAME_GAP_TIMEOUT_S:.0f} s"
+            why = f"the link stalled (no frame for {FRAME_GAP_TIMEOUT_S:.0f} s)"
         except (AssertionError, ValueError, aiohttp.ClientError, ConnectionError):
             why = "the upload broke off"
         finally:
             status = self.frames.status()
-            self.frames.close(generation)
+            self.frames.close(generation, why)
+            writer.cancel()
+            try:
+                await writer
+            except (asyncio.CancelledError, ConnectionError, aiohttp.ClientError, RuntimeError):
+                pass
         log.info(f"camera stream: ended ({why}) after {status['frames']} frames, {status['fps']} fps")
-        body = {"success": True, "ended": why, "frames": status["frames"]}
-        return self._cors(web.Response(text=json.dumps(body, separators=(",", ":")),
-                                       content_type="application/json", headers={"Connection": "close"}))
+        try:
+            if why != "the robot ended it":
+                await reply.write(b"S\n")          # she stops at her next frame, even if the close is slow to reach her
+            await reply.write(f"E {why}\n".encode())
+            await reply.write_eof()
+        except (ConnectionError, aiohttp.ClientError, RuntimeError):
+            pass
+        return reply
+
+    async def _reply_writer(self, reply: web.StreamResponse, generation: int) -> None:
+        """Sends her the newest head target (at most every HEAD_MIN_INTERVAL_S) and "S" the moment the Pi stops it."""
+        sent_at = 0.0
+        while True:
+            await self.frames.signal.wait()
+            self.frames.signal.clear()
+            if not self.frames.owns(generation):
+                await reply.write(b"S\n")
+                return
+            wait = HEAD_MIN_INTERVAL_S - (time.monotonic() - sent_at)
+            if wait > 0:
+                await asyncio.sleep(wait)        # coalesce: a fast-moving pad sends only its newest position
+            head = self.frames.take_head()
+            if head is not None and self.frames.owns(generation):
+                await reply.write(f"H {head[0]} {head[1]}\n".encode())
+                sent_at = time.monotonic()
+
+    # Uploads only over TLS (the encrypted port). Only the tests' plain test server turns this off.
+    stream_tls_only = True
+    stream_tls_port = STREAM_TLS_PORT
+
+    @staticmethod
+    def stream_tls_context() -> Optional[ssl.SSLContext]:
+        """For http_server.py: the encrypted upload port's context (None: no certificate, no stream)."""
+        return stream_tls_context()
 
     def _stream_device(self, request: web.Request) -> tuple[Optional[str], str, int]:
-        """(device id, "", 200) for an upload the robot may make, else (None, why, status). Two credentials work:
-        the vision token the server gives her in a conversation (expires after an hour), or her per-device apps key
-        (robot_apps.py, the focus timer's key; never expires): woken from idle, she may hold no live vision token."""
+        """(device id, "", 200) for an upload the robot may make, else (None, why, status). Only over TLS, and only
+        with her stream key (see the module docstring): her apps key and the vision token travel in plain HTTP
+        elsewhere, so they are not accepted here."""
+        if self.stream_tls_only and not request.secure:
+            return None, f"the camera stream is accepted only over TLS (port {STREAM_TLS_PORT})", 403
         device = request.headers.get("Device-Id", "")
         auth = request.headers.get("Authorization", "")
         presented = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
-        key = _apps_key(device)
-        if key is not None and presented and hmac.compare_digest(presented.encode(), key.encode()):
-            return device, "", 200
-        valid, token_device = self._verify_auth_token(request)
-        if not valid:
-            return None, "invalid or expired token", 401
-        if device != token_device:
-            return None, "device id does not match the token", 200
+        key = stream_key(device)
+        if key is None or not presented or not hmac.compare_digest(presented.encode(), key.encode()):
+            return None, "wrong or missing stream key", 401
         return device, "", 200
 
     @staticmethod
@@ -421,6 +513,22 @@ class VisionSinkHandler(VisionHandler):
         if request.remote not in LOOPBACK:
             return web.json_response({"error": "loopback only"}, status=403)
         return web.json_response({"ok": True, "was_active": self.frames.request_stop()})
+
+    async def handle_stream_head(self, request: web.Request) -> web.Response:
+        """POST /mcp/vision/stream/head {"yaw": -128..128, "pitch": 3..87} (loopback only): move her head while she
+        streams. 409 when no stream runs. Values outside the ranges are clamped."""
+        if request.remote not in LOOPBACK:
+            return web.json_response({"error": "loopback only"}, status=403)
+        try:
+            body = await request.json()
+            yaw, pitch = (body.get("yaw"), body.get("pitch")) if isinstance(body, dict) else (None, None)
+            if any(isinstance(v, bool) or not isinstance(v, int) for v in (yaw, pitch)):
+                raise ValueError("yaw/pitch")
+        except ValueError:
+            return web.json_response({"ok": False, "error": "yaw and pitch must be integers"}, status=400)
+        if not self.frames.set_head(yaw, pitch):
+            return web.json_response({"ok": False, "error": "not_streaming"}, status=409)
+        return web.json_response({"ok": True})
 
     async def handle_stream_wake(self, request: web.Request) -> web.Response:
         """POST /mcp/vision/stream/wake {"seconds": 10..600} (loopback only): ask the robot to start streaming at her

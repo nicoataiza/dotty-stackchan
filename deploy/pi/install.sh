@@ -38,6 +38,8 @@ mkdir -p -m 700 "${HERMES_MEMORY_DIR:-$HOME/.hermes/profiles/stackchan/memories}
 # Dashboard directories: created as the Pi user (the dashboard runs as uid 1000 and writes state/backups).
 mkdir -p -m 700 data/memory-backups
 mkdir -p data/state data/health data/avatar
+# The camera stream's own TLS certificate (kept if it exists; the robot pins it): deploy/pi/stream-tls.sh
+bash ./stream-tls.sh
 
 # Host helper for the dashboard's health card: `vcgencmd get_throttled` -> data/health/throttled every 10 s.
 UNIT_DIR="$HOME/.config/systemd/user"

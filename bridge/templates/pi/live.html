@@ -2,6 +2,22 @@
    Open camera places a wake request: an idle robot picks it up from her next focus-timer poll (~5 s), a robot
    mid-conversation gets it at once. While waking, this card polls itself; while live, only the status line polls
    (reloading the card would restart the video). AI-drafted (Claude Opus 5.5); human review pending. #}
+{# The head pad: always shown on the Camera tab; it works only while the camera streams (her head is moved over the
+   stream's own connection), so otherwise it is greyed out and says so. #}
+{% macro head_pad(live) -%}
+<div class="flex flex-wrap items-center gap-4 border-t border-base-300 pt-3" data-field="head">
+  <div class="cam-pad{% if not live %} cam-pad-off{% endif %}" data-cam-pad data-yaw-max="100" role="slider"
+       {% if live %}tabindex="0"{% else %}aria-disabled="true"{% endif %}
+       aria-label="Move her head: drag, or use the arrow keys"><span class="cam-knob"></span></div>
+  <div class="flex flex-col gap-2">
+    <span class="text-sm font-medium">Move her head</span>
+    <button type="button" class="btn btn-sm" data-cam-center {% if not live %}disabled{% endif %}>Center</button>
+    <label class="flex items-center gap-2 cursor-pointer text-xs">
+      <input type="checkbox" class="toggle toggle-xs" data-cam-swap> Swap left/right</label>
+    <span class="text-xs text-base-content/50">{% if live %}Drag the pad, or use the arrow keys.{% else %}Open the camera to move her head.{% endif %}</span>
+  </div>
+</div>
+{%- endmacro %}
 <div class="flex flex-col gap-3" data-live="{{ 'on' if active else ('waking' if waking else 'off') }}">
   <div class="ft-head">
     <h3 class="ft-title">Camera</h3>
@@ -15,8 +31,10 @@
   {% elif not reachable %}
   <p class="text-sm text-base-content/60" data-field="live">The voice server's stream sink is not reachable.</p>
   {% elif active %}
-  <img src="/ui/pi/camera.mjpeg?t={{ stamp }}" alt="What the robot sees, live" width="320" height="240"
+  {# data-live-src, not src: the page script sets src only while the Camera tab is shown (no hidden download). #}
+  <img data-live-src="/ui/pi/camera.mjpeg?t={{ stamp }}" alt="What the robot sees, live" width="320" height="240"
        class="rounded-box w-full bg-base-200 object-contain aspect-[4/3]">
+
   <div class="flex items-center gap-3">
     <span hx-get="/ui/pi/live/status" hx-trigger="every 3s" hx-swap="innerHTML" hx-target="this"
           class="text-sm text-base-content/60">{% include "pi/live_status.html" %}</span>
@@ -35,6 +53,8 @@
   </form>
   {% else %}
   {% if error %}<div role="alert" class="alert alert-error text-sm py-2" data-field="error">{{ error }}</div>
+  {% elif ended_badly %}<div role="alert" class="alert alert-warning text-sm py-2" data-field="error">The last stream ended:
+    {{ ended }}. It stopped on its own; open the camera again when her Wi-Fi is better.</div>
   {% elif failed %}<div role="alert" class="alert alert-warning text-sm py-2" data-field="error">She didn't start the camera.
     Is she switched on and on Wi-Fi, with the light wake word on and the camera enabled in her Settings?</div>{% endif %}
   <form hx-post="/ui/pi/actions/live" hx-target="#pi-live" hx-swap="innerHTML" hx-disabled-elt="find button">
@@ -44,4 +64,5 @@
     while the camera streams; frames are kept in memory only, never saved. You can also say "Hey Jenny, turn on the
     camera" and "Hey Jenny, stop the camera".</p>
   {% endif %}
+  {% if reachable and not kid_mode %}{{ head_pad(active) }}{% endif %}
 </div>

@@ -141,18 +141,31 @@ mismatched backup, a different partition table, encryption, or a failed read-bac
 
 If the robot cannot reach the Pi it keeps trying the new URL; `--restore` returns it to the original server. If several serial ports are present, pass `--port /dev/ttyACMn`.
 
-## Dashboard (Phase 6): `http://<PI_IP>:8081/ui`
+## Dashboard (Phase 6): `https://<pi>.<tailnet>.ts.net/ui` (Tailscale only)
 
 Dotty's FastAPI + HTMX dashboard, run as the `dashboard` compose service in a Pi profile (`DOTTY_DASHBOARD_PROFILE=pi`). It
-shows the Kid Mode switch, robot controls (say, songs, head, LED, take a photo), the last photo, the **Camera app** on the Apps tab (Jenny firmware),
+shows the Kid Mode switch, robot controls (say, songs, head, LED, take a photo), the last photo, the **Camera tab** with a head pad (Jenny firmware),
 the **Hermes memory manager**,
 a Pi health card, recent voice turns, the tool inventory, and the avatar. Dotty's perception, security, smart-mode, story, dance
 and mood cards are not shown (no `dotty-behaviour` on the Pi), and `/admin/*`, `/api/voice/*` and `/metrics` are not served.
 
 **Login is required.** The container refuses to start unless `DASHBOARD_USER` and `DASHBOARD_PASS` are set (password at least 12
 characters, no placeholder words). The service is in the compose profile `dashboard`, so `docker compose up -d` never starts it
-without them. After 10 wrong attempts in 5 minutes a client address gets HTTP 429. The page is plain HTTP on the LAN: use a
-password you use nowhere else.
+without them. After 10 wrong attempts in 5 minutes a client address gets HTTP 429.
+
+**Reached only over Tailscale HTTPS** (owner's decision 2026-12-07). The dashboard listens on the Pi's loopback
+(`DOTTY_BRIDGE_HOST=127.0.0.1`), so the LAN cannot reach it, and the password and the camera video never cross the Wi-Fi in
+plain text. `tailscale serve` puts it on `https://<pi>.<tailnet>.ts.net/` with a real certificate, encrypted end to end
+by Tailscale. Every phone or laptop that opens it must run Tailscale and be in your tailnet. One-time owner steps on the Pi:
+
+1. HTTPS certificates must be on for the tailnet (Tailscale admin console > DNS > HTTPS Certificates; MagicDNS too).
+   Check with `tailscale status --json | grep -A2 CertDomains`.
+2. `sudo tailscale set --operator=$USER` (once; afterwards `tailscale serve` needs no sudo), then
+   `tailscale serve --bg --https=443 http://127.0.0.1:8081`. The setting survives reboots. Check it with `tailscale serve status`.
+3. Open `https://<pi>.<tailnet>.ts.net/ui` (the name is in `tailscale status --json`, `Self.DNSName`).
+
+To go back to LAN access (plain HTTP), set `DASHBOARD_BIND=0.0.0.0` and `DASHBOARD_HTTPS=0` in `deploy/pi/.env` and recreate the
+dashboard. Use a password you use nowhere else then.
 
 Owner steps:
 
@@ -180,11 +193,11 @@ Photos: voice `take_photo` and the robot tool `robot_what_do_you_see` both follo
 
 Hermes admin env: `hermes-profile/install.sh` copies `DOTTY_ADMIN_TOKEN` from `deploy/pi/.env` into the profile `.env` (mode 600, a rotated token is updated on the next run) and sets `DOTTY_ADMIN_URL=http://127.0.0.1:8003`. Restart the gateway afterwards (`systemctl --user restart hermes-gateway-stackchan`) so the MCP servers see it.
 
-### Camera app (Jenny firmware with `camera-stream.patch`, `jenny-stream-run4` or later)
+### Camera tab (Jenny firmware with `camera-stream.patch`, `jenny-stream-run7` or later)
 
 *AI-drafted (Claude Opus 5.5); human review pending.*
 
-Watch the robot's camera from the dashboard: **Apps > Camera > Open camera**. The Pi wakes her up, the card says "Waking her
+Watch the robot's camera from the dashboard: **Camera > Open camera** (its own tab). The Pi wakes her up, the card says "Waking her
 up", and the live picture appears in about 5-10 s. **Exit camera** ends it at once. Or say **"Hey Jenny, turn on the camera"**
 and **"Hey Jenny, stop the camera"**. It stops by itself after 5 minutes. When the camera ends, she **goes to sleep**: any open
 conversation closes (after the line she is saying, if any) and she shows her sleepy face in standby, still listening for
@@ -198,13 +211,50 @@ conversation closes (after the line she is saying, if any) and she shows her sle
     request id. A request nobody picked up expires after 30 s, so she never starts late (after a reboot, say).
   - **Stop**: the sink closes her upload (she stops at once, idle or not), and `self.camera.stream {on:false}` goes over her
     connection when she has one.
-- **She pushes, the Pi serves.** The robot opens one HTTP upload to xiaozhi (`POST /mcp/vision/stream`) and sends one 320x240
-  JPEG per part, about 5-7 a second. xiaozhi keeps only the newest frame, in memory. The dashboard re-serves it as MJPEG
-  (`/ui/pi/camera.mjpeg`) behind its login. The robot never listens on a port, so the LAN cannot reach the camera without the
-  dashboard password.
-- **Her credential** for the upload is her per-device apps key (the focus timer's key, `DOTTY_APPS_SECRET` on the Pi). It never
-  expires, so the button works hours after the last conversation or right after a reboot. Without that key she falls back to
-  the vision token from her last conversation, which expires after an hour.
+- **The camera and a conversation never run together.**
+  - **Started mid-conversation:** the conversation closes first. By voice she says her line ("Turning on the camera for 5
+    minutes..."), then closes; from the dashboard it closes at once. Frames start once she is idle.
+  - **"Hey Jenny" (or a tap) while streaming:** the camera stops at once (lights back, no sleepy face) and the
+    conversation goes ahead, so "Hey Jenny, stop the camera" still works.
+  - **By voice** the tool cannot wait for the first frame (the stream only starts after her reply), so she says
+    "Turning on the camera..." without that check. A refusal shows in her log and on the dashboard.
+- **Move her head while you watch**: drag the pad under the picture (left/right turns her, up/down tilts her; the knob
+  shows where she looks), or focus it and use the arrow keys; **Center** looks ahead. If left and right come out swapped
+  for your robot, tick **Swap left/right** (remembered in that browser). Her idle head fidgets pause while the camera runs.
+- **How the head moves reach her**: xiaozhi answers her upload at once and keeps that reply open. While she uploads it
+  sends her short text lines on it: `H <yaw> <pitch>` for a head move and `S` for stop. She reads them between frames,
+  without waiting, so a move takes about one frame (~0.2 s) and needs no second connection. The page sends at most one
+  move every 100 ms, and only the newest; xiaozhi coalesces again (at most one every 80 ms).
+  Route: `POST /ui/pi/camera/head` (the dashboard login) to `POST /mcp/vision/stream/head` (loopback).
+- **A weak or dropped link ends the stream cleanly**: if she cannot send one frame within 2 s, she stops (lights back,
+  asleep), and if xiaozhi gets no frame for 4 s, it ends the stream and sends her `S`. The Camera card then says why the
+  last stream ended.
+- **Performance**: the video downloads only while the Camera tab is shown and the page is visible; the dashboard
+  reuses one kept-alive connection to xiaozhi for frames, status and head moves.
+- **She pushes, the Pi serves.** The robot opens one upload to xiaozhi (`POST /mcp/vision/stream`) and sends one 320x240
+  JPEG per part, about 5 a second. xiaozhi keeps only the newest frame, in memory. The dashboard re-serves it as MJPEG
+  (`/ui/pi/camera.mjpeg`) behind its login. The robot never listens on a port.
+- **Only the robot, the Pi and your browser see the stream** (owner's decision 2026-12-07). Each hop is protected:
+  - **Robot to Pi: TLS on port 8443, with a pinned certificate.** The Pi makes its own certificate once
+    (`deploy/pi/stream-tls.sh`, in `deploy/pi/data/stream-tls/`; the key stays there, mode 600). The robot trusts exactly that
+    certificate (NVS `hg/stream_ca`), so nobody on the Wi-Fi can read the frames, pose as the Pi, or send her a head move or
+    a stop. xiaozhi serves only the upload route on 8443 and refuses the upload on the plain port.
+  - **Her credential is a stream key** (NVS `hg/stream_key`, `HMAC-SHA256(DOTTY_APPS_SECRET, "dotty-camera-stream-v1|" + id)`),
+    sent only inside TLS. Her apps key and the vision token are not accepted for the stream: both travel in plain HTTP elsewhere.
+    The stream key never expires, so the Camera tab works hours after the last conversation or right after a reboot.
+  - **On the Pi** the frame routes answer only the Pi itself (loopback; the containers use host networking, so a LAN
+    device cannot pose as loopback), and frames are never written to disk or sent to any cloud service.
+  - **Pi to browser**: the dashboard only over Tailscale HTTPS (above).
+- **One-time robot setup (USB)**: the certificate and the stream key are written to her over the USB cable, never over the
+  network. With the robot plugged in:
+
+      uv run --with esptool --with esp-idf-nvs-partition-gen deploy/robot/provision_stream_tls.py --pi nic@raspberrypi.local --backup
+      uv run --with esptool --with esp-idf-nvs-partition-gen deploy/robot/provision_stream_tls.py --pi nic@raspberrypi.local
+      uv run --with esptool --with esp-idf-nvs-partition-gen deploy/robot/provision_stream_tls.py --pi nic@raspberrypi.local \
+          --write --confirm-backup ~/stackchan-robot-backup/<ts>/full-flash.bin
+
+  The second command only shows the plan. Run it again if the Pi makes a new certificate or `DOTTY_APPS_SECRET` changes.
+  Without these two entries she refuses the camera (`not_provisioned`).
 - **By voice** she says one line ("The camera is on for 5 minutes...") and then ends the conversation, so Hermes is not kept busy;
   she is in standby and still hears "Hey Jenny".
 - **Her lights turn red** while the camera streams (she paints them back every few seconds while idle).
@@ -214,7 +264,7 @@ conversation closes (after the line she is saying, if any) and she shows her sle
   stops itself. When she refuses a wake request, the card says "She didn't start the camera" after about 30 s; the robot's log
   says why (`HgCamStream: refused: ...`).
 - Loopback-only routes on xiaozhi for the dashboard and the tool: `POST /mcp/vision/stream/wake {"seconds"}`,
-  `GET /mcp/vision/stream/latest?after=<seq>&wait=<s>`, `GET /mcp/vision/stream/status` (`active`, `waking`, `fps`, ...),
+  `GET /mcp/vision/stream/latest?after=<seq>&wait=<s>`, `GET /mcp/vision/stream/status` (`active`, `waking`, `fps`, `ended`, ...), `POST /mcp/vision/stream/head {"yaw","pitch"}`,
   `POST /mcp/vision/stream/stop`.
 
 ### Apps tab and the focus timer
@@ -225,7 +275,7 @@ Start and stop from either side, interchangeably: "Hey Jenny, start a 25 minute 
 
 **When it ends:** the dashboard process (it must be running: `docker compose --profile dashboard up -d dashboard`) announces it once. The phone shows "Time's up", changes the header chip, and, if the page is open and has been touched, beeps and vibrates (switch it off on the page). **On the robot** (firmware `jenny-timer-run1` or later, see `docs/nous-girl-firmware.md` section 10): while a timer runs a small countdown badge with a progress bar sits over her face, and at zero she shows "Time's up", chimes and pulses her LEDs **even when idle**; a tap dismisses it. She learns of the timer by polling `GET /xiaozhi/apps/focus-timer` on the xiaozhi HTTP port (:8003, the same one as the OTA URL she already has; read-only, needs her `Device-Id` header) about every 5 s, so a start or stop from the phone or by voice shows within about 5 s. From firmware `jenny-timer-run3` she can also start (5, 15, 25, 50 minutes) and stop the timer herself from **Settings > Focus timer**, through an authenticated write (`POST` to the same route with a per-device key the Pi hands her at boot): see "The robot's own timer menu" below and `docs/nous-girl-firmware.md` section 11. Until she is flashed with that firmware none of this appears. The robot says "Your 25 minute focus timer is done." **only if it is in a conversation**: its connection to the Pi opens when you say the wake word and closes after, and there is no server-side way to make an idle robot speak or light up (the admin `say` route answers 503). The phone then says the robot was asleep. A phone with the screen off or the tab in the background does not beep (browsers stop the page); opening it shows the finished timer.
 
-**Robot tab states.** The robot holds a connection to the Pi only during a conversation, so the Robot tab used to say "offline" whenever she was idle. It now tells three states apart. **Talking**: a live connection, so Talk, Head, LED, Songs and Camera work (the Camera app on the Apps tab also works while she is idle). **Idle · online**: no connection, but she polled the voice server (the focus-timer poll above) within the last 60 s; the tab shows "last seen Ns ago" and its controls are disabled with "Wake her (say Hey Jenny) to use these". **Offline**: not seen for 60 s or more, or never since the voice server started (that memory is in the server's RAM only, never written to disk, so right after a restart she reads offline for a few seconds until her next poll). The header dot follows the same rule ("idle, online"). It needs the robot firmware that polls (`jenny-timer-run1` or later, so `run2` and `run3` are fine); a robot on the stock or plain Jenny firmware does not poll and shows "offline" while idle, as before. The data comes from `GET /xiaozhi/admin/devices` (admin token), which now also returns `presence`: one entry per device id with `last_seen_s` (null if it never polled) and `ws`.
+**Robot tab states.** The robot holds a connection to the Pi only during a conversation, so the Robot tab used to say "offline" whenever she was idle. It now tells three states apart. **Talking**: a live connection, so Talk, Head, LED, Songs and Camera work (the Camera tab also works while she is idle). **Idle · online**: no connection, but she polled the voice server (the focus-timer poll above) within the last 60 s; the tab shows "last seen Ns ago" and its controls are disabled with "Wake her (say Hey Jenny) to use these". **Offline**: not seen for 60 s or more, or never since the voice server started (that memory is in the server's RAM only, never written to disk, so right after a restart she reads offline for a few seconds until her next poll). The header dot follows the same rule ("idle, online"). It needs the robot firmware that polls (`jenny-timer-run1` or later, so `run2` and `run3` are fine); a robot on the stock or plain Jenny firmware does not poll and shows "offline" while idle, as before. The data comes from `GET /xiaozhi/admin/devices` (admin token), which now also returns `presence`: one entry per device id with `last_seen_s` (null if it never polled) and `ws`.
 
 ### Flashcards: choosing the study deck
 

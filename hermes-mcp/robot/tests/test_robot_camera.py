@@ -54,13 +54,16 @@ class Base(unittest.TestCase):
 
 class TestArm(Base):
     def test_on_arms_with_default_minutes_and_ends_the_chat(self):
+        # mid-conversation by voice: the stream starts only after her reply closes the conversation (the camera and a
+        # conversation never run together), so the tool answers at once instead of waiting for a first frame
         res = tools.call("robot_camera", {"on": True}, 5.0)
         self.assertTrue(res["ok"], res)
+        self.assertTrue(res["data"]["starting"])
         self.assertIn("5 minutes", res["say"])
         self.assertIn("stop the camera", res["say"])
         self.assertEqual(self.arms(), [{"on": True, "seconds": 300, "end_chat": True}])
         self.assertEqual(self.wakes(), [{"seconds": 300}])
-        self.assertIn("/vision/stream/latest", self.paths())
+        self.assertNotIn("/vision/stream/latest", self.paths())
 
     def test_missing_on_means_on_and_minutes_are_clamped(self):
         res = tools.call("robot_camera", {"minutes": 99}, 5.0)
@@ -73,7 +76,7 @@ class TestArm(Base):
 
     def test_no_first_frame_is_a_failure_not_a_success(self):
         self.backend.stream_starts = False
-        res = tools.call("robot_camera", {"on": True}, 5.0)
+        res = tools.camera_stream(True, 5, 5.0)      # the waiting path (no conversation to end first)
         self.assertFalse(res["ok"])
         self.assertEqual(res["data"]["error"], "no_first_frame")
         self.assertEqual(len(self.arms()), 1)
