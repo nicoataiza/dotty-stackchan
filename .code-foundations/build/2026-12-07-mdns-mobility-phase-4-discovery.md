@@ -4,7 +4,7 @@
 pi-health.sh + its unit in install.sh (pattern), compose.yml (dashboard volumes), tests/test_deploy_pi.py, robot BOUNDARY VECTORS in test_hg_wifi_add.cc. tests/fixtures did not exist.
 
 ## Current State / Gaps
-- Pi: nmcli 1.52.1, bash 5.2, python3 present, NO jq (so JSON parsing uses `python3 -I`). Profiles are netplan-generated (`netplan-wlan0-WiFi-249E-5G`, `netplan-eth0`); /etc/NetworkManager/system-connections is root-only, so profiles added by nmcli persist there independent of netplan (not probed with writes).
+- Pi: nmcli 1.52.1, bash 5.2, python3 present, NO jq (so JSON parsing uses `python3 -I`). Profiles are netplan-generated (`netplan-wlan0-<HOME_SSID_5G>`, `netplan-eth0`); /etc/NetworkManager/system-connections is root-only, so profiles added by nmcli persist there independent of netplan (not probed with writes).
 - polkit action needed: `org.freedesktop.NetworkManager.settings.modify.system` (confirmed via pkaction). Also covers delete (cannot be split).
 - Password transport: `nmcli --ask connection add` (stdin) for new; `nmcli connection edit uuid U` with a stdin script for update. Neither is verifiable without the real nmcli write (DW-4.2 checks add only; update path unverified on-device).
 

@@ -118,8 +118,8 @@ def test_DW_1_3_default_address_plain_hostname(monkeypatch):
 @pytest.mark.parametrize("name", ["my_pi", "", "Pi Zero", "-bad", "bad-", "a" * 64, ".lan"])
 def test_DW_1_3_invalid_hostname_falls_back_to_detected_ip(monkeypatch, name):
     monkeypatch.setattr(rc.socket, "gethostname", lambda: name)
-    monkeypatch.setattr(rc, "detect_ip", lambda: "192.168.1.7")
-    assert rc.default_address() == "192.168.1.7" and rc.HOST_RE.match(rc.default_address())
+    monkeypatch.setattr(rc, "detect_ip", lambda: "192.0.2.7")
+    assert rc.default_address() == "192.0.2.7" and rc.HOST_RE.match(rc.default_address())
 
 
 def test_DW_1_3_63_char_label_is_valid(monkeypatch):
@@ -159,7 +159,7 @@ def test_DW_1_3_init_env_without_an_address_writes_hostname_local(tmp_path, monk
 
 
 def test_DW_1_3_ip_address_still_validates():
-    rc.validate({**VALUES, "PI_IP": "192.168.1.128"})
+    rc.validate({**VALUES, "PI_IP": "192.0.2.128"})
 
 
 def test_build_values_falls_back_to_hermes_profile_key(tmp_path):
@@ -176,7 +176,7 @@ def test_build_values_falls_back_to_hermes_profile_key(tmp_path):
 
 def test_main_renders_mode_600_and_never_prints_secrets(tmp_path, capsys):
     env, hermes, out = tmp_path / ".env", tmp_path / "h.env", tmp_path / "data" / ".config.yaml"
-    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.168.1.5\n")
+    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.0.2.5\n")
     hermes.write_text("API_SERVER_KEY=supersecretkey123\n")
     argv = ["--env", str(env), "--hermes-env", str(hermes), "--out", str(out)]
     assert rc.main(argv) == 0
@@ -749,7 +749,7 @@ def test_build_values_defaults_and_hermes_fallback_for_both_secrets(tmp_path):
 def test_main_writes_voice_env_mode_600_and_selects_the_provider(tmp_path, capsys):
     env, hermes = tmp_path / ".env", tmp_path / "h.env"
     out, venv = tmp_path / "data" / ".config.yaml", tmp_path / "data" / "voice.env"
-    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.168.1.5\nTZ=Australia/Adelaide\nLLM_PROVIDER=OpenAICompat\n")
+    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.0.2.5\nTZ=Australia/Adelaide\nLLM_PROVIDER=OpenAICompat\n")
     hermes.write_text("API_SERVER_KEY=hermeskey123\nDEEPSEEK_API_KEY=dsk-secret-456\n")
     argv = ["--env", str(env), "--hermes-env", str(hermes), "--out", str(out), "--voice-env-out", str(venv)]
     assert rc.main(argv) == 0
@@ -761,7 +761,7 @@ def test_main_writes_voice_env_mode_600_and_selects_the_provider(tmp_path, capsy
 
 def test_main_warns_when_there_is_no_deepseek_key(tmp_path, capsys):
     env, hermes = tmp_path / ".env", tmp_path / "h.env"
-    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.168.1.5\n")
+    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.0.2.5\n")
     hermes.write_text("API_SERVER_KEY=hermeskey123\n")
     argv = ["--env", str(env), "--hermes-env", str(hermes), "--out", str(tmp_path / "c"),
             "--voice-env-out", str(tmp_path / "v")]
@@ -770,7 +770,7 @@ def test_main_warns_when_there_is_no_deepseek_key(tmp_path, capsys):
 
 def test_main_refuses_an_unwritable_voice_secret_without_printing_it(tmp_path, capsys):
     env, hermes = tmp_path / ".env", tmp_path / "h.env"
-    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.168.1.5\n")
+    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.0.2.5\n")
     hermes.write_text("API_SERVER_KEY=bad value with spaces\n")
     argv = ["--env", str(env), "--hermes-env", str(hermes), "--out", str(tmp_path / "c"),
             "--voice-env-out", str(tmp_path / "v")]
@@ -787,7 +787,7 @@ def _switch_sandbox(tmp_path, monkeypatch):
     for name in ("render_config.py", "config.template.yaml", "switch-llm.sh"):
         shutil.copy(PI / name, deploy / name)
     (deploy / "switch-llm.sh").chmod(0o755)
-    (deploy / ".env").write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.168.1.5\nTZ=Australia/Adelaide\n"
+    (deploy / ".env").write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.0.2.5\nTZ=Australia/Adelaide\n"
                                  "LLM_PROVIDER=HermesVoiceLLM\nDOTTY_KID_MODE=false\n")
     (deploy / ".env").chmod(0o600)
     home = tmp_path / "home"

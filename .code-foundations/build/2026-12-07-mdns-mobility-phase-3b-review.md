@@ -10,7 +10,7 @@
 ## DW-3.4
 PREMISE: robot resolves a .local server host once, reuses the IPv4 for Pi connections (poll, camera stream, any other BaseFromOtaUrl user), re-resolving only after connect failure or long expiry; host tests cover cache hit, expiry, invalidate-on-failure, IP-literal pass-through; image jenny-wifi-run2 includes it.
 EVIDENCE: hg_host_cache_logic.h (Cache::Lookup/Store/Invalidate, kExpiryMs = 10 min); hg_host_cache.cc Resolve/Invalidate; hg_timer_overlay.cc:176,214; hg_cam_stream.cc:87-89 (built tree). Host tests TestMissThenHit, TestExpiry, TestInvalidate, TestPassThrough.
-TRACE: "stackchan-pi.local" first poll → Lookup=kResolve → getaddrinfo(AF_INET) → Store → connect to IP. Next polls → kUseCached, no lookup. Connect fails → Invalidate → next call resolves. 10 min after the store, Lookup returns kResolve. "192.168.1.5" → kPassThrough, returned as is.
+TRACE: "stackchan-pi.local" first poll → Lookup=kResolve → getaddrinfo(AF_INET) → Store → connect to IP. Next polls → kUseCached, no lookup. Connect fails → Invalidate → next call resolves. 10 min after the store, Lookup returns kResolve. "192.0.2.5" → kPassThrough, returned as is.
 Other BaseFromOtaUrl users: the only consumers are the timer overlay (Exchange covers poll, timer POST and deck/anki calls: lines 223/247/270), the camera stream endpoint (hg_stream_logic.h:125 → Open), and the upstream OTA/WebSocket. The doc 17f states the OTA/WebSocket paths are not cached; mqtt_protocol's gethostbyname is a separate broker, not the Pi server.
 VERDICT: PASS
 
