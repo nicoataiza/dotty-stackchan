@@ -112,7 +112,12 @@ MCP_CALL_TOOLS = {
     "self.servo.set_angles": {"yaw": int, "pitch": int},
     # Jenny firmware camera-stream.patch: arm/stop the live camera stream (frames go to /mcp/vision/stream).
     "self.camera.stream": {"on": bool, "seconds": int, "end_chat": bool},
+    # Jenny firmware wifi-add.patch: add-only; refuses the connected network, a bad SSID/password or a full list.
+    "self.wifi.add_network": {"ssid": str, "password": str},
 }
+# Tools whose call may set "wait": true on the route (the reply is returned). Only where the reply matters.
+MCP_CALL_WAIT_TOOLS = frozenset({"self.wifi.add_network"})
+WAIT_TIMEOUT_S = 5.0
 _MCP_CALL_REQUIRED = {
     "self.audio_speaker.set_volume": ("volume",),
     "self.screen.set_brightness": ("brightness",),
@@ -121,6 +126,7 @@ _MCP_CALL_REQUIRED = {
     "self.led.set_color": ("r", "g", "b"),
     "self.servo.set_angles": ("yaw", "pitch"),
     "self.camera.stream": ("on",),
+    "self.wifi.add_network": ("ssid", "password"),
 }
 # Inclusive (low, high) per argument, from the firmware's own input schema. Only the Nous-Girl tools are
 # enforced here; the stock tools keep passing out-of-range values through so the device's rejection shows.
@@ -194,6 +200,32 @@ async def call_tool(conn, tool: str, arguments: dict) -> int:
     request_id = next_request_id(conn)
     await send_serialized(conn, mcp_envelope(conn, tool, arguments, request_id))
     return request_id
+
+
+class NoMcpClient(RuntimeError):
+    """The connection has no upstream MCP client, so there is nothing to correlate a reply with."""
+
+
+async def call_tool_wait(conn, tool: str, arguments: dict, timeout=None) -> dict:
+    """Send one MCP tools/call and return the device's reply (the JSON-RPC `result` object).
+
+    Reuses upstream's reply futures (`mcp_client.register_call_result_future`, resolved by `handle_mcp_message`),
+    with the id taken from upstream's own counter so it cannot collide with a call it made. Raises
+    asyncio.TimeoutError when no reply arrives, NoMcpClient without an MCP client, and whatever upstream sets on
+    the future for an MCP error frame. The future is always released. Nothing here logs `arguments`: they may
+    carry a password (upstream logs the outgoing frame only at DEBUG).
+    """
+    client = getattr(conn, "mcp_client", None)
+    if client is None:
+        raise NoMcpClient("no MCP client on the connection")
+    request_id = await client.get_next_id()
+    future = asyncio.get_running_loop().create_future()
+    await client.register_call_result_future(request_id, future)
+    try:
+        await send_serialized(conn, mcp_envelope(conn, tool, arguments, request_id))
+        return await asyncio.wait_for(future, WAIT_TIMEOUT_S if timeout is None else timeout)
+    finally:
+        await client.cleanup_call_result(request_id)
 
 
 # ---------------------------------------------------------------------------

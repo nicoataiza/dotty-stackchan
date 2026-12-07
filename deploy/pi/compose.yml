@@ -148,6 +148,7 @@ services:
       - STACKCHAN_ACTIVE_TOOL_FILE=/data/state/active-tool.json   # HermesVoiceLLM writes it while a tool runs; the chip shows it
       - STACKCHAN_HEALTH_DIR=/data/health
       - STACKCHAN_AVATAR_DIR=/data/avatar
+      - STACKCHAN_WIFI_DIR=/data/wifi        # Add WiFi spool (the volume below); wifi-helper.sh answers here
       # The focus timer's state: Hermes's apps MCP server reads and writes the same file on the host (deploy/pi/data/state).
       # This process also runs the expiry watcher that has the robot say the timer is done.
       - STACKCHAN_FOCUS_TIMER_FILE=/data/state/focus-timer.json

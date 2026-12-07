@@ -262,6 +262,8 @@
 
 ---
 ## Notes
+- Follow-ups from Phase 5 review (non-blocking): a 503 from admin-auth misconfig also triggers a wake attempt; a non-OSError in the Pi worker thread would 500 the POST; add a xiaozhi-side log-capture test for the no-password-in-logs rule.
+- Follow-up from Phase 3: 4 pre-existing failures (anki-menu/anki-sync with `--no-sync-patch`, perf-diag `--diag` on top of the stream patch) appear only with `NOUS_GIRL_CHECKOUT` set; they fail the same on ba72186.
 - Rebased onto ba72186 (camera TLS, committed by the other session) on 2026-12-07; no conflicts. Facts it changed: the dashboard listens on loopback only and is reached via `tailscale serve` at the tailnet HTTPS name, so the "Add WiFi" form is phone-over-tailnet only and docs must not point users to `:8081` on the LAN. `compose.yml` and `install.sh` now carry the stream-TLS mount and `stream-tls.sh` step, so Phase 4 adds alongside them. If `deploy/pi/data/stream-tls/` is ever regenerated, the robot needs `provision_stream_tls.py` again (mention in `docs/travelling.md` recovery).
 - `xiaozhi` logs device→server MCP messages at INFO (seen in `docker logs`). The robot reply must not echo the password, and the server→device send path must be checked for logging.
 - Uncertainty order: Phases 3 and 4 have no dependencies, so build runs them first, alongside Phase 1. Phase 4 probes polkit on the real Pi early (DW-4.2). Phase 2 proves robot mDNS right after Phase 1. Phase 5 verifies the reply futures before building the UI.
@@ -286,6 +288,11 @@ _Filled by /code-foundations:build — one row per decision an agent made or que
 | 13 | 4 | Extra refusals (nmcli editor strips/splits): SSID with leading/trailing blanks or CR/LF → invalid_ssid; password with leading/trailing blanks → invalid_password. Phase 5 should mirror them server-side | discovery on Pi | assumed |
 | 14 | 4 | Request cap 4 KiB, `id` ≤128 chars; symlinked request.json deleted, not followed; connection name = SSID; JSON parsed with `python3 -I` (no jq on Pi) | default | assumed |
 | 15 | 4 | Polkit grants only `settings.modify.system` (it also permits delete; polkit can't split it — helper only adds/updates) | pkaction | assumed |
+| 16 | 5 | Dashboard routes `GET`/`POST /ui/pi/wifi`; CSRF via `X-CSRF-Token` header; card in the Robot panel outside the idle-disabled fieldset | plan + codebase | assumed |
+| 17 | 5 | Robot offline (404/503) → POST sink `/wake {"seconds":10}`, wait ≤12 s for her connection, retry once, always `/stop`; Kid Mode wake 403 → `not_connected` + "say Hey Jenny" hint. Whether a camera wake opens her WebSocket is unverified on hardware (Phase 6) | design | assumed |
+| 18 | 5 | Extra row statuses: `unreachable` (voice server down), `refused:spool_unavailable`, unknown codes → `refused:nmcli_failed` / `refused:device_error` | design | assumed |
+| 19 | 5 | Wait-path request ids come from upstream `mcp_client.get_next_id()` so futures can't collide; `wait` only for `MCP_CALL_WAIT_TOOLS` (just `self.wifi.add_network`) | design | assumed |
+| 20 | 5 | Dashboard log line is `wifi add: pi=<status> robot=<status>` only (no SSID, no password); compose gains `STACKCHAN_WIFI_DIR=/data/wifi` | design | assumed |
 | 8 | 3 | `wifi-add.patch` applies last (after `--diag`); build.sh header kept at 21 lines (pinned by a test) | discovery | assumed |
 ---
 ## Execution Log
@@ -311,3 +318,10 @@ Summary: Pi renamed to `stackchan-pi` (owner) and the live server now hands out 
 - [x] Committed
 Commit: (this commit)
 Summary: `deploy/pi/wifi-helper.sh` (user unit `stackchan-pi-wifi`, created by install.sh) turns `data/wifi/request.json {id,ssid,password,anchor?}` into a saved NM profile (anchor → priority -10) and writes `result.json {id,ok,error?}`; polkit rule installed on the Pi by the owner; live-probed add/update OK without sudo; dashboard mounts `./data/wifi:/data/wifi`. Helper staged on the Pi but not yet installed as a unit (Phase 6 deploys).
+
+### Phase 5: Dashboard "Add WiFi" form (Gate: Standard, security-sensitive)
+- [x] BUILD: Discovery + design + implementation complete
+- [x] REVIEW: Verification passed
+- [x] Committed
+Commit: (this commit)
+Summary: `/ui/pi/wifi` card validates once (shared vectors + helper's extra rules), writes the 0600 spool request for the Pi helper and calls `self.wifi.add_network` on the robot through `/xiaozhi/admin/mcp-call` with new `wait: true` (upstream reply futures, 5 s), waking an idle robot via the camera wake path once; shows one result row per device; nothing deployed to the Pi yet (Phase 6).

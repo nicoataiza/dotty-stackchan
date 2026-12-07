@@ -175,6 +175,19 @@ def _dotty_not_advertised(conn, tool: str):
     return web.json_response({"error": "tool not advertised by the device", "tool": tool}, status=409)
 
 
+async def _dotty_mcp_call_wait(conn, tool: str, arguments: dict):
+    """The "wait": true half of /xiaozhi/admin/mcp-call (see _dotty_mcp_call). Never logs `arguments`."""
+    try:
+        result = await _dotty_device_command.call_tool_wait(conn, tool, arguments)
+    except asyncio.TimeoutError:
+        return web.json_response({"ok": False, "error": "timeout"}, status=504)
+    except _dotty_device_command.NoMcpClient:
+        return web.json_response({"ok": False, "error": "device has no MCP client", "tool": tool}, status=409)
+    except Exception as exc:  # an MCP error frame, or a send that failed: say which kind, never the arguments
+        return web.json_response({"ok": False, "error": "device_error", "kind": type(exc).__name__}, status=502)
+    return web.json_response({"ok": True, "result": result})
+
+
 def _dotty_conn_device_id(conn, fallback: str = "") -> str:
     return (getattr(conn, "headers", {}) or {}).get("device-id", "") or fallback
 
@@ -584,7 +597,7 @@ class SimpleHttpServer:
 
     async def _dotty_mcp_call(self, request: "web.Request") -> "web.Response":
         """POST /xiaozhi/admin/mcp-call
-        Body: {"device_id": "<optional>", "tool": "self.x.y", "arguments": {...}}
+        Body: {"device_id": "<optional>", "tool": "self.x.y", "arguments": {...}, "wait": <optional bool>}
 
         Allow-listed firmware MCP tools that have no dedicated admin route
         (device status, volume, brightness, theme, LEDs, reminders). Fire and
@@ -592,6 +605,11 @@ class SimpleHttpServer:
         `session_id`, and the device's reply is logged by xiaozhi's MCP
         handler as an `id`-matched result frame that scripts/dotty_mcp_check.py
         reads back. See device_command.MCP_CALL_TOOLS for the allow-list.
+
+        With "wait": true (only tools in device_command.MCP_CALL_WAIT_TOOLS) the route returns the device's reply:
+        200 {"ok": true, "result": <JSON-RPC result>}; 504 {"ok": false, "error": "timeout"} after
+        device_command.WAIT_TIMEOUT_S; 404 when no device is connected; 409 when the device does not advertise the
+        tool (or has no MCP client); 502 when the device answers with an MCP error. `arguments` are never logged.
         """
         try:
             data = await request.json()
@@ -602,13 +620,20 @@ class SimpleHttpServer:
         problem = _dotty_device_command.validate_mcp_call(tool, arguments)
         if problem:
             return web.json_response({"error": problem}, status=400)
+        wait = data.get("wait", False)
+        if wait is not False and (wait is not True or tool not in _dotty_device_command.MCP_CALL_WAIT_TOOLS):
+            return web.json_response({"error": f"wait is not allowed for {tool}"}, status=400)
         device_id = (data.get("device_id") or "").strip()
         conn, err = _dotty_resolve_conn(device_id)
         if err is not None:
+            if wait:
+                return web.json_response({"ok": False, "error": "no device connected"}, status=404)
             return err
         err = _dotty_not_advertised(conn, tool)
         if err is not None:
             return err
+        if wait:
+            return await _dotty_mcp_call_wait(conn, tool, arguments)
         request_id = await _dotty_device_command.call_tool(conn, tool, arguments)
         return web.json_response({
             "ok": True,

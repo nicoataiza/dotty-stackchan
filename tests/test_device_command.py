@@ -53,6 +53,147 @@ class _FakeConn:
         self.websocket = ws or _RecordingWS()
 
 
+class _FakeMcpClient:
+    """The slice of upstream's MCPClient the wait path uses (same futures table, same methods)."""
+
+    def __init__(self, name_mapping=None, first_id=100):
+        self.name_mapping = name_mapping or {}
+        self.call_results: dict = {}
+        self._next = first_id
+
+    async def get_next_id(self):
+        self._next += 1
+        return self._next - 1
+
+    async def register_call_result_future(self, id, future):
+        self.call_results[id] = future
+
+    async def resolve_call_result(self, id, result):
+        future = self.call_results.pop(id, None)
+        if future is not None and not future.done():
+            future.set_result(result)
+
+    async def reject_call_result(self, id, exception):
+        future = self.call_results.pop(id, None)
+        if future is not None and not future.done():
+            future.set_exception(exception)
+
+    async def cleanup_call_result(self, id):
+        self.call_results.pop(id, None)
+
+
+class _AnsweringWS(_RecordingWS):
+    """Plays the robot: answers each frame through the client's futures (like handle_mcp_message does)."""
+
+    def __init__(self, client, answer):
+        super().__init__()
+        self.client, self.answer = client, answer
+
+    async def send(self, message):
+        await super().send(message)
+        if self.answer is not None:
+            payload = json.loads(message)["payload"]
+            asyncio.get_running_loop().call_soon(
+                lambda: asyncio.ensure_future(self.answer(self.client, payload["id"])))
+
+
+WIFI_TEXT = json.dumps({"ok": True, "saved": 3})
+WIFI_RESULT = {"content": [{"type": "text", "text": WIFI_TEXT}], "isError": False}
+
+
+async def _reply_ok(client, rid):
+    await client.resolve_call_result(rid, WIFI_RESULT)
+
+
+class TestWifiAddNetworkAllowList(unittest.TestCase):
+    """DW-5.2: self.wifi.add_network is allow-listed with both keys required, strings only."""
+
+    def test_DW_5_2_valid_input_is_accepted(self):
+        v = dc.validate_mcp_call
+        self.assertIsNone(v("self.wifi.add_network", {"ssid": "Venue", "password": "password1"}))
+        self.assertIsNone(v("self.wifi.add_network", {"ssid": "Open", "password": ""}))
+        self.assertIn("self.wifi.add_network", dc.MCP_CALL_WAIT_TOOLS)
+
+    def test_DW_5_2_missing_keys_and_non_strings_are_rejected(self):
+        v = dc.validate_mcp_call
+        self.assertIn("'password' required", v("self.wifi.add_network", {"ssid": "Venue"}))
+        self.assertIn("'ssid' required", v("self.wifi.add_network", {"password": "password1"}))
+        self.assertIn("'ssid' required", v("self.wifi.add_network", {}))
+        for bad in ({"ssid": "V", "password": 12345678}, {"ssid": 5, "password": "password1"},
+                    {"ssid": "V", "password": None}, {"ssid": "V", "password": True},
+                    {"ssid": "V", "password": ["password1"]}):
+            self.assertIn("must be str", v("self.wifi.add_network", bad), bad)
+        self.assertIn("unknown argument", v("self.wifi.add_network", {"ssid": "V", "password": "password1", "x": "y"}))
+        self.assertIn("must be an object", v("self.wifi.add_network", "ssid"))
+
+    def test_the_error_text_never_carries_the_password(self):
+        secret = "S3cretValue!"
+        for bad in ({"ssid": 5, "password": secret}, {"password": secret}, {"ssid": "V", "password": secret, "z": secret}):
+            self.assertNotIn(secret, dc.validate_mcp_call("self.wifi.add_network", bad))
+
+
+class TestCallToolWait(unittest.TestCase):
+
+    def _conn(self, answer, **kw):
+        client = _FakeMcpClient(**kw)
+        conn = _FakeConn(_AnsweringWS(client, answer))
+        conn.mcp_client = client
+        return conn, client
+
+    def test_reply_is_returned_and_the_future_released(self):
+        async def go():
+            conn, client = self._conn(_reply_ok)
+            got = await dc.call_tool_wait(conn, "self.wifi.add_network", {"ssid": "V", "password": "password1"}, 1.0)
+            self.assertEqual(got, WIFI_RESULT)
+            frame = json.loads(conn.websocket.sent[0])
+            self.assertEqual(frame["payload"]["id"], 100, "the id comes from upstream's counter")
+            self.assertEqual(frame["payload"]["params"]["arguments"]["password"], "password1")
+            self.assertEqual(client.call_results, {})
+        asyncio.run(go())
+
+    def test_no_reply_times_out_and_cleans_up(self):
+        async def go():
+            conn, client = self._conn(None)
+            with self.assertRaises(asyncio.TimeoutError):
+                await dc.call_tool_wait(conn, "self.wifi.add_network", {"ssid": "V", "password": ""}, 0.05)
+            self.assertEqual(client.call_results, {})
+        asyncio.run(go())
+
+    def test_an_error_frame_propagates_and_cleans_up(self):
+        async def reject(client, rid):
+            await client.reject_call_result(rid, RuntimeError("tool failed"))
+        async def go():
+            conn, client = self._conn(reject)
+            with self.assertRaises(RuntimeError):
+                await dc.call_tool_wait(conn, "self.wifi.add_network", {"ssid": "V", "password": ""}, 1.0)
+            self.assertEqual(client.call_results, {})
+        asyncio.run(go())
+
+    def test_a_failed_send_releases_the_future(self):
+        class Broken(_RecordingWS):
+            async def send(self, message):
+                raise ConnectionError("closed")
+        async def go():
+            client = _FakeMcpClient()
+            conn = _FakeConn(Broken())
+            conn.mcp_client = client
+            with self.assertRaises(ConnectionError):
+                await dc.call_tool_wait(conn, "self.wifi.add_network", {"ssid": "V", "password": ""}, 1.0)
+            self.assertEqual(client.call_results, {})
+        asyncio.run(go())
+
+    def test_without_an_mcp_client_nothing_is_sent(self):
+        async def go():
+            conn = _FakeConn()
+            with self.assertRaises(dc.NoMcpClient):
+                await dc.call_tool_wait(conn, "self.wifi.add_network", {"ssid": "V", "password": ""})
+            self.assertEqual(conn.websocket.sent, [])
+        asyncio.run(go())
+
+    def test_default_timeout_is_five_seconds(self):
+        self.assertEqual(dc.WAIT_TIMEOUT_S, 5.0)
+
+
 class TestRequestIds(unittest.TestCase):
 
     def test_ids_are_monotonic_and_collision_free(self):
@@ -328,6 +469,96 @@ class TestHttpServerWiring(unittest.TestCase):
                 refused = await srv._dotty_mcp_call(self._request(bad))
                 self.assertEqual(refused.status, 400)
             self.assertEqual(len(conn.websocket.sent), 1)  # refusals send nothing
+        asyncio.run(go())
+
+    def test_DW_5_3_wait_true_returns_the_robot_reply_through_the_reply_future(self):
+        async def go():
+            conn, client = TestCallToolWait._conn(self, _reply_ok)
+            conn.headers = {"device-id": "dev-1"}
+            type(self).active["dev-1"] = conn
+            srv = self._server()
+            r = await srv._dotty_mcp_call(self._request(
+                {"tool": "self.wifi.add_network", "arguments": {"ssid": "Venue", "password": "password1"}, "wait": True}))
+            self.assertEqual(r.status, 200)
+            self.assertEqual(json.loads(r.text), {"ok": True, "result": WIFI_RESULT})
+            self.assertEqual(client.call_results, {})
+        asyncio.run(go())
+
+    def test_DW_5_3_wait_true_is_504_when_no_reply_arrives(self):
+        async def go():
+            conn, client = TestCallToolWait._conn(self, None)
+            conn.headers = {"device-id": "dev-1"}
+            type(self).active["dev-1"] = conn
+            with patch.object(dc, "WAIT_TIMEOUT_S", 0.05):
+                r = await self._server()._dotty_mcp_call(self._request(
+                    {"tool": "self.wifi.add_network", "arguments": {"ssid": "V", "password": "password1"}, "wait": True}))
+            self.assertEqual((r.status, json.loads(r.text)), (504, {"ok": False, "error": "timeout"}))
+            self.assertEqual(client.call_results, {})
+        asyncio.run(go())
+
+    def test_wait_true_is_404_with_no_robot_and_the_plain_call_stays_503(self):
+        async def go():
+            srv = self._server()
+            call = {"tool": "self.wifi.add_network", "arguments": {"ssid": "V", "password": "password1"}}
+            waited = await srv._dotty_mcp_call(self._request({**call, "wait": True}))
+            plain = await srv._dotty_mcp_call(self._request(call))
+            self.assertEqual((waited.status, json.loads(waited.text)["ok"], plain.status), (404, False, 503))
+        asyncio.run(go())
+
+    def test_wait_true_is_409_when_the_robot_does_not_advertise_the_tool(self):
+        async def go():
+            conn, client = TestCallToolWait._conn(self, _reply_ok, name_mapping={"self_led_off": "self.led.off"})
+            conn.headers = {"device-id": "dev-1"}
+            type(self).active["dev-1"] = conn
+            r = await self._server()._dotty_mcp_call(self._request(
+                {"tool": "self.wifi.add_network", "arguments": {"ssid": "V", "password": "password1"}, "wait": True}))
+            self.assertEqual(r.status, 409)
+            self.assertEqual(conn.websocket.sent, [])
+        asyncio.run(go())
+
+    def test_wait_true_is_409_without_an_mcp_client_and_502_on_an_error_frame(self):
+        async def reject(client, rid):
+            await client.reject_call_result(rid, RuntimeError("secret-bearing text"))
+        async def go():
+            call = {"tool": "self.wifi.add_network", "arguments": {"ssid": "V", "password": "password1"}, "wait": True}
+            bare = _FakeConn()
+            bare.headers = {"device-id": "dev-1"}
+            type(self).active["dev-1"] = bare
+            r = await self._server()._dotty_mcp_call(self._request(call))
+            self.assertEqual(r.status, 409)
+            conn, _ = TestCallToolWait._conn(self, reject)
+            conn.headers = {"device-id": "dev-1"}
+            type(self).active["dev-1"] = conn
+            r = await self._server()._dotty_mcp_call(self._request(call))
+            self.assertEqual(r.status, 502)
+            self.assertNotIn("secret-bearing", r.text)
+            self.assertNotIn("password1", r.text)
+        asyncio.run(go())
+
+    def test_wait_is_refused_for_tools_that_do_not_allow_it_and_for_non_booleans(self):
+        async def go():
+            conn = _FakeConn()
+            conn.headers = {"device-id": "dev-1"}
+            type(self).active["dev-1"] = conn
+            srv = self._server()
+            for body in ({"tool": "self.get_device_status", "arguments": {}, "wait": True},
+                         {"tool": "self.wifi.add_network", "arguments": {"ssid": "V", "password": "password1"}, "wait": "yes"},
+                         {"tool": "self.wifi.add_network", "arguments": {"ssid": "V", "password": "password1"}, "wait": 1}):
+                r = await srv._dotty_mcp_call(self._request(body))
+                self.assertEqual(r.status, 400, body)
+            ok = await srv._dotty_mcp_call(self._request({"tool": "self.get_device_status", "arguments": {}, "wait": False}))
+            self.assertEqual(ok.status, 200)
+            self.assertEqual(len(conn.websocket.sent), 1)  # only the wait:false call was sent
+        asyncio.run(go())
+
+    def test_wifi_call_without_wait_is_fire_and_forget_like_the_others(self):
+        async def go():
+            conn = _FakeConn()
+            conn.headers = {"device-id": "dev-1"}
+            type(self).active["dev-1"] = conn
+            r = await self._server()._dotty_mcp_call(self._request(
+                {"tool": "self.wifi.add_network", "arguments": {"ssid": "V", "password": "password1"}}))
+            self.assertEqual((r.status, json.loads(r.text)["request_id"]), (200, 1))
         asyncio.run(go())
 
     def test_routes_answer_409_instead_of_ok_for_a_tool_the_device_did_not_advertise(self):

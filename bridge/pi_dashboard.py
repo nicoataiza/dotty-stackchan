@@ -11,6 +11,10 @@ only exists here:
 * Live camera (Jenny firmware ``camera-stream.patch``): start/stop through ``stackchan_robot.tools.camera_stream``
   and an MJPEG view (``/ui/pi/camera.mjpeg``) re-served from the sink's loopback stream routes, so the frames
   are only ever reachable behind this dashboard's login.
+* Add WiFi: one form that adds a network to the Pi (the ``wifi-helper.sh`` spool, ``data/wifi``) and to the robot
+  (``self.wifi.add_network`` through the admin route's ``wait``), each device's result on its own row. The password
+  lives only in the request body, the spool file until the helper picks it up, and the robot call: never in a log,
+  a response or a file left behind.
 * Hermes memory: ``bridge.hermes_memory.HermesMemory`` behind forms (edit, delete, compress, restore).
 * Pi health, recent voice turns, tools inventory, the avatar, and ``/active-tool``, the hook where
   Phase 7's tool-use indicator will show what Hermes is doing.
@@ -26,6 +30,7 @@ import importlib
 import json
 import logging
 import os
+import secrets
 import sys
 import time
 from dataclasses import dataclass
@@ -51,6 +56,12 @@ ACTIVE_TOOL_FRESH_S = 30.0
 LIVE_MINUTES = 5
 LIVE_MAX_VIEW_S = 11 * 60     # one MJPEG response never outlives the robot's own 10-minute cap
 LIVE_BOUNDARY = "stackchanframe"
+WIFI_PI_WAIT_S = 5.0          # the host helper answers within ~1 s; this is the patience for a stopped one
+WIFI_POLL_S = 0.1
+WIFI_ROBOT_HTTP_S = 8.0       # the admin route waits 5 s for her reply; a little more for the hop
+WIFI_WAKE_S = 10              # the sink's shortest wake request; the stream is stopped again as soon as we are done
+WIFI_WAKE_WAIT_S = 12.0       # her poll is ~5 s; allow for it plus her connecting
+WIFI_MAX_RESULT_BYTES = 4096
 # One kept-alive connection pool to xiaozhi's loopback stream routes: a frame, a status read or a head move is one request
 # on an open connection, not a new TCP handshake each time (urllib3's pool is thread-safe).
 _SINK = requests.Session()
@@ -68,6 +79,7 @@ class PiSettings:
     active_tool_file: Path
     tools_manifest: Path
     vision_url: str
+    wifi_dir: Path = Path("/data/wifi")
 
     @property
     def stream_url(self) -> str:
@@ -90,6 +102,7 @@ class PiSettings:
             active_tool_file=Path(env.get("STACKCHAN_ACTIVE_TOOL_FILE", "/data/state/active-tool.json")),
             tools_manifest=Path(env.get("STACKCHAN_TOOLS_MANIFEST", str(REPO / "docs" / "stock-firmware-tools.json"))),
             vision_url=env.get("DOTTY_VISION_LATEST_URL", "http://127.0.0.1:8003/mcp/vision/latest"),
+            wifi_dir=Path(env.get("STACKCHAN_WIFI_DIR", "/data/wifi")),
         )
 
 
@@ -98,8 +111,8 @@ _photo_lock = asyncio.Lock()
 _last_photo_at = [float("-inf")]
 
 
-def _render(request: Request, name: str, **ctx: Any) -> HTMLResponse:
-    return dash.templates.TemplateResponse(request, f"pi/{name}", ctx)
+def _render(request: Request, name: str, status: int = 200, **ctx: Any) -> HTMLResponse:
+    return dash.templates.TemplateResponse(request, f"pi/{name}", ctx, status_code=status)
 
 
 def _result(request: Request, ok: bool, message: str) -> HTMLResponse:
@@ -359,6 +372,178 @@ async def camera_mjpeg() -> Response:
         raise HTTPException(403, "Kid Mode is on")
     return StreamingResponse(_mjpeg_frames(), media_type=f"multipart/x-mixed-replace; boundary={LIVE_BOUNDARY}",
                              headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
+# --- Add WiFi -----------------------------------------------------------------------------------------
+# Same rules as the Pi helper (deploy/pi/wifi-helper.sh) and the robot tool; the shared vectors are
+# tests/fixtures/wifi_credential_cases.json. The Pi helper is stricter than the robot about blanks and CR/LF
+# (nmcli's editor cannot carry them), so the form refuses them before either device is asked.
+def wifi_problem(ssid: str, password: str) -> tuple[str, str] | None:
+    """(field, message) for the first thing wrong with the credentials, or None. Messages never contain them."""
+    raw = ssid.encode("utf-8", "surrogatepass")
+    if not 1 <= len(raw) <= 32:
+        return "ssid", "The network name must be 1 to 32 bytes long."
+    if "\0" in ssid or "\r" in ssid or "\n" in ssid:
+        return "ssid", "The network name cannot contain line breaks or NUL."
+    if ssid != ssid.strip(" \t"):
+        return "ssid", "The network name cannot start or end with a space."
+    if password != password.strip(" \t"):
+        return "password", "The password cannot start or end with a space."
+    if password and (not 8 <= len(password) <= 63 or not all(" " <= ch <= "~" for ch in password)):
+        return "password", "The password must be 8 to 63 printable ASCII characters, or empty for an open network."
+    return None
+
+
+_WIFI_REASONS = {
+    "current_network": "That is the network it is on now; it was left alone.",
+    "list_full": "Its saved list is full. Remove one on the robot first.",
+    "invalid_ssid": "It did not accept the network name.",
+    "invalid_password": "It did not accept the password.",
+    "invalid_request": "It could not read the request.",
+    "nmcli_failed": "It could not save the network.",
+    "device_error": "It reported an error.",
+    "spool_unavailable": "The WiFi folder is not writable.",
+    "unauthorized": "The voice server refused the admin token.",
+}
+_WIFI_NOTES = {
+    "saved": "Saved.",
+    "not_connected": "Not connected right now. Wake her (say Hey Jenny) and try again.",
+    "not_supported": "This firmware has no Add WiFi tool.",
+    "timeout": "No answer in time. Check its Settings > Wi-Fi to see whether it saved.",
+    "unreachable": "The voice server is not reachable.",
+}
+
+
+def _wifi_row(device: str, status: str) -> dict[str, str]:
+    code = status.partition(":")[2]
+    note = _WIFI_REASONS.get(code, "It refused.") if status.startswith("refused:") else _WIFI_NOTES.get(status, "")
+    if device == "pi" and status == "timeout":
+        note = "The WiFi helper did not answer. Is stackchan-pi-wifi.service running?"
+    return {"device": device, "status": status, "note": note}
+
+
+def _wifi_pi(ssid: str, password: str, anchor: bool) -> str:
+    """Hand the request to the host helper through the spool folder and wait for its answer (by request id)."""
+    spool = settings.wifi_dir
+    request_id = secrets.token_hex(8)
+    body = json.dumps({"id": request_id, "ssid": ssid, "password": password, "anchor": anchor}).encode()
+    tmp, target = spool / f"request.{request_id}.tmp", spool / "request.json"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(body)
+        os.replace(tmp, target)
+    except OSError:
+        log.warning("wifi: the spool folder is not writable")
+        return "refused:spool_unavailable"
+    finally:
+        tmp.unlink(missing_ok=True)
+    deadline = time.monotonic() + WIFI_PI_WAIT_S
+    while True:
+        try:
+            result = json.loads((spool / "result.json").read_bytes()[:WIFI_MAX_RESULT_BYTES])
+        except (OSError, ValueError):
+            result = None
+        if isinstance(result, dict) and result.get("id") == request_id:
+            if result.get("ok") is True:
+                return "saved"
+            error = result.get("error")
+            return f"refused:{error}" if isinstance(error, str) and error in _WIFI_REASONS else "refused:nmcli_failed"
+        if time.monotonic() >= deadline:
+            target.unlink(missing_ok=True)   # nobody picked it up: the password does not stay in a file
+            return "timeout"
+        time.sleep(WIFI_POLL_S)
+
+
+def _robot_add(url: str, headers: dict[str, str], ssid: str, password: str) -> str:
+    """One admin ``mcp-call`` with ``wait``: the robot's own answer, as a row status."""
+    body = {"tool": "self.wifi.add_network", "arguments": {"ssid": ssid, "password": password}, "wait": True}
+    try:
+        resp = requests.post(f"{url}/xiaozhi/admin/mcp-call", json=body, headers=headers, timeout=WIFI_ROBOT_HTTP_S)
+    except requests.RequestException:
+        return "unreachable"
+    if resp.status_code in (404, 503):      # 503: a server that predates the wait route's 404
+        return "not_connected"
+    failed = {409: "not_supported", 504: "timeout", 401: "refused:unauthorized"}.get(resp.status_code)
+    if failed:
+        return failed
+    if resp.status_code != 200:
+        return "refused:device_error"
+    try:
+        result = resp.json()["result"]
+        if result.get("isError") is True:
+            return "refused:device_error"
+        reply = json.loads(result["content"][0]["text"])
+        ok, error = reply["ok"], reply.get("error")
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return "refused:device_error"
+    if ok is True:
+        return "saved"
+    return f"refused:{error}" if isinstance(error, str) and error in _WIFI_REASONS else "refused:device_error"
+
+
+def _wake_and_retry(url: str, headers: dict[str, str], ssid: str, password: str) -> str:
+    """She holds no WebSocket while idle: ask the Camera app's wake path (loopback sink) to rouse her, wait for her to
+    connect, try once more, and always stop the wake again so the camera never stays on for this."""
+    try:
+        woke = _SINK.post(settings.stream_url + "/wake", json={"seconds": WIFI_WAKE_S}, timeout=3)
+    except requests.RequestException:
+        return "not_connected"
+    if woke.status_code != 200:             # 403: Kid Mode keeps the wake path shut
+        return "not_connected"
+    try:
+        deadline = time.monotonic() + WIFI_WAKE_WAIT_S
+        while time.monotonic() < deadline:
+            try:
+                got = requests.get(f"{url}/xiaozhi/admin/devices", headers=headers, timeout=3)
+                if got.status_code == 200 and got.json().get("devices"):
+                    return _robot_add(url, headers, ssid, password)
+            except (requests.RequestException, ValueError, AttributeError):
+                pass
+            time.sleep(1.0)
+        return "not_connected"
+    finally:
+        try:
+            _SINK.post(settings.stream_url + "/stop", json={}, timeout=3)
+        except requests.RequestException:
+            log.warning("wifi: could not reach the stream sink to drop the wake request")
+
+
+def _wifi_robot(ssid: str, password: str) -> str:
+    url, headers = _admin()
+    if not url:
+        return "unreachable"
+    status = _robot_add(url, headers, ssid, password)
+    return _wake_and_retry(url, headers, ssid, password) if status == "not_connected" else status
+
+
+_wifi_lock = asyncio.Lock()   # one request spool: a double submit runs twice in turn (both devices treat a repeat as an update)
+
+
+def _wifi_page(request: Request, status: int = 200, ssid: str = "", field: str = "", error: str | None = None,
+               rows: list | None = None, anchor: bool = False) -> HTMLResponse:
+    """The card: the form (the SSID kept after an error, the password never) and, after a submit, the results."""
+    return _render(request, "wifi.html", status, ssid=ssid, field=field, error=error, rows=rows, anchor=anchor)
+
+
+@router.get("/wifi", response_class=HTMLResponse, include_in_schema=False)
+async def wifi_card(request: Request) -> Any:
+    return _wifi_page(request)
+
+
+@router.post("/wifi", response_class=HTMLResponse, include_in_schema=False)
+async def wifi_add(request: Request, ssid: str = Form(""), password: str = Form(""), anchor: str = Form("")) -> Any:
+    """Add a WiFi network to the Pi and to the robot, and report each separately. Validation first (400 with the
+    form); a refusal by one device never stops the other. The password is never logged nor rendered."""
+    is_anchor = anchor.lower() in ("1", "on", "true", "yes")
+    problem = wifi_problem(ssid, password)
+    if problem:
+        return _wifi_page(request, 400, ssid=ssid, field=problem[0], error=problem[1], anchor=is_anchor)
+    async with _wifi_lock:
+        pi, robot = await asyncio.gather(asyncio.to_thread(_wifi_pi, ssid, password, is_anchor),
+                                         asyncio.to_thread(_wifi_robot, ssid, password))
+    log.info("wifi add: pi=%s robot=%s", pi, robot)
+    return _wifi_page(request, rows=[_wifi_row("pi", pi), _wifi_row("robot", robot)], anchor=is_anchor)
 
 
 # --- Hermes memory ----------------------------------------------------------------------------------
