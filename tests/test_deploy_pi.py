@@ -110,6 +110,45 @@ def test_DW_1_3_default_address_is_short_hostname_dot_local(monkeypatch):
     assert rc.default_address() == "stackchan-pi.local" and rc.HOST_RE.match(rc.default_address())
 
 
+def test_DW_1_3_default_address_plain_hostname(monkeypatch):
+    monkeypatch.setattr(rc.socket, "gethostname", lambda: "stackchan-pi")
+    assert rc.default_address() == "stackchan-pi.local"
+
+
+@pytest.mark.parametrize("name", ["my_pi", "", "Pi Zero", "-bad", "bad-", "a" * 64, ".lan"])
+def test_DW_1_3_invalid_hostname_falls_back_to_detected_ip(monkeypatch, name):
+    monkeypatch.setattr(rc.socket, "gethostname", lambda: name)
+    monkeypatch.setattr(rc, "detect_ip", lambda: "192.168.1.7")
+    assert rc.default_address() == "192.168.1.7" and rc.HOST_RE.match(rc.default_address())
+
+
+def test_DW_1_3_63_char_label_is_valid(monkeypatch):
+    monkeypatch.setattr(rc.socket, "gethostname", lambda: "a" * 63)
+    assert rc.default_address() == "a" * 63 + ".local" and rc.HOST_RE.match(rc.default_address())
+
+
+def test_DW_1_3_invalid_hostname_and_no_ip_is_a_clear_error(monkeypatch, tmp_path):
+    monkeypatch.setattr(rc.socket, "gethostname", lambda: "my_pi")
+    monkeypatch.setattr(rc, "detect_ip", lambda: "")
+    with pytest.raises(rc.ConfigError, match="PI_IP"):
+        rc.default_address()
+    env = tmp_path / ".env"
+    assert rc.main(["--env", str(env), "--init-env"]) == 2 and not env.exists()
+
+
+def test_detect_ip_rejects_loopback_and_errors(monkeypatch):
+    class S:
+        def __init__(self, *a): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def connect(self, addr): pass
+        def getsockname(self): return ("127.0.0.1", 1)
+    monkeypatch.setattr(rc.socket, "socket", S)
+    assert rc.detect_ip() == ""
+    monkeypatch.setattr(S, "connect", lambda self, a: (_ for _ in ()).throw(OSError("unreachable")))
+    assert rc.detect_ip() == ""
+
+
 def test_DW_1_3_init_env_without_an_address_writes_hostname_local(tmp_path, monkeypatch):
     monkeypatch.setattr(rc.socket, "gethostname", lambda: "stackchan-pi")
     env = tmp_path / ".env"

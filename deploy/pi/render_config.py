@@ -159,9 +159,31 @@ def write_private(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+LABEL_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")   # RFC 1123 label, 1-63 chars
+
+
+def detect_ip() -> str:
+    """First non-loopback IPv4 of this host (no packets are sent by a UDP connect); "" when there is none."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))
+            ip = s.getsockname()[0]
+    except OSError:
+        return ""
+    return "" if ip.startswith("127.") or ip == "0.0.0.0" else ip
+
+
 def default_address() -> str:
-    """The Pi's mDNS name (short hostname + .local). It survives a WiFi or DHCP change, unlike an IP."""
-    return socket.gethostname().split(".")[0] + ".local"
+    """The Pi's mDNS name (short hostname + .local), which survives a WiFi or DHCP change, unlike an IP. A hostname
+    that is not a valid DNS label (`my_pi`, empty, `Pi Zero`) falls back to the detected IPv4; with neither, ConfigError."""
+    label = socket.gethostname().split(".")[0]
+    if LABEL_RE.fullmatch(label):
+        return label + ".local"
+    ip = detect_ip()
+    if ip and HOST_RE.fullmatch(ip):
+        return ip
+    raise ConfigError(f"hostname {label!r} is not a valid DNS name and no IPv4 was detected; "
+                      "set PI_IP in deploy/pi/.env to the Pi's IP or <name>.local")
 
 
 def init_env(env_path: Path, example_path: Path, detect=default_address) -> bool:
@@ -214,7 +236,11 @@ def main(argv=None) -> int:
     ap.add_argument("--init-env", action="store_true", help="create .env if missing, then exit")
     args = ap.parse_args(argv)
     if args.init_env:
-        created = init_env(args.env, HERE / ".env.example")
+        try:
+            created = init_env(args.env, HERE / ".env.example")
+        except ConfigError as exc:
+            print(f"render_config: {exc}", file=sys.stderr)
+            return 2
         print(f"{'created' if created else 'kept'} {args.env} (mode 600)")
         return 0
     try:

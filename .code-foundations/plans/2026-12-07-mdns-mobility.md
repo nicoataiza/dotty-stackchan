@@ -342,3 +342,5 @@ Summary: robot `ota_url` is `http://stackchan-pi.local:8003/xiaozhi/ota/` and sh
 Commit: (this commit)
 Summary: `mdns-cache.patch` makes her timer/apps polls and camera stream resolve `stackchan-pi.local` once (10 min, re-resolve on connect failure) instead of an mDNS query every ~12 s; image `jenny-wifi-run2` (SHA256SUMS 5ec7c200…, 4.80% app free). Note: decision #8's "after --diag" does not hold on the full chain (`--diag` already fails there on the base commit; follow-up).
 - Batch review 1 (phases 1-2, 2026-12-08): Phase 2 PASS; Phase 1 FAIL on the invalid-hostname edge case, fix forward in progress.
+- Flash 2026-12-08 01:25 (owner's go): `flash_firmware.py --update --backup-now` with jenny-wifi-run2 (SUMS 5ec7c200…), app written + verified, NVS/otadata/phy_init byte-identical; backup `~/stackchan-robot-backup/20261208-012502` (sha256 fd393a1c…). She reached the Pi by name 9 s later. mDNS capture: 1 query in 60 s (was 5 per 60 s).
+- Phase 1 fix-forward (batch review 1 issue): `default_address()` validates the short hostname as an RFC 1123 label; invalid → detected IPv4; neither → clear `ConfigError`, `--init-env` exits 2 without writing `.env`.
