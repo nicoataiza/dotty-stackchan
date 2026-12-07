@@ -2,7 +2,7 @@
 # AI-drafted (Claude Sonnet 5.5); human review pending.
 # Prepare a copy of the nous-girl-stackchan v3.6.7-dj7 firmware tree and build it. Never flashes anything.
 #
-# usage: IDF_PATH=<esp-idf v6.1 checkout> build.sh <nous-girl-stackchan checkout> <work dir> [--prepare-only] [--no-patch] [--no-timer-patch] [--no-menu-patch] [--no-anki-patch] [--no-sync-patch] [--no-perf-patch] [--no-mww-patch] [--no-stream-patch] [--no-wifi-add-patch] [--diag]
+# usage: IDF_PATH=<esp-idf v6.1 checkout> build.sh <nous-girl-stackchan checkout> <work dir> [--prepare-only] [--no-patch] [--no-timer-patch] [--no-menu-patch] [--no-anki-patch] [--no-sync-patch] [--no-perf-patch] [--no-mww-patch] [--no-stream-patch] [--no-wifi-add-patch] [--no-mdns-cache-patch] [--diag]
 #
 #   <work dir>/fw   is created as a COPY of <checkout>/firmware-src/v3.6.7-dj7 (the checkout is only read).
 #   The personal-use tribute art is overlaid if, and only if, the checkout has faces/tribute/nous-girl/.
@@ -17,7 +17,7 @@
 #   ../mww-training/models/hey_jenny.json); pmic-i2c.patch (the power-key poll no longer reboots her on one I2C timeout) comes with
 #   them. --no-mww-patch leaves all four out (i.e. jenny-camfix-run1). They need perf-tune.patch.
 #   camera-stream.patch (self.camera.stream: the live camera to the Pi dashboard, only with the light wake word) comes
-#   last, after pmic-i2c.patch; --no-stream-patch leaves it out (i.e. jenny-mww-run2). It needs the mww patches.
+#   last, after pmic-i2c.patch; --no-stream-patch leaves it out (i.e. jenny-mww-run2). It needs the mww patches. mdns-cache.patch (a .local server resolved once, reused) goes after every other patch and needs the full chain; --no-mdns-cache-patch leaves it out (i.e. jenny-wifi-run1).
 #   --diag additionally applies diag-measure.patch (the measurement build: HgDiag log lines every 10 s; needs the overlay patch).
 #   --prepare-only stops before the build, so you can diff the tree.
 set -euo pipefail
@@ -26,7 +26,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${IDF_PATH:?set IDF_PATH to your ESP-IDF v6.1 checkout (the one install.sh esp32s3 was run in)}"
 [[ $# -ge 2 ]] || { sed -n '2,21p' "${BASH_SOURCE[0]}" >&2; exit 2; }
 checkout="$(cd "$1" && pwd)"; work="$(realpath -m "$2")"; shift 2   # absolute: the lock check below runs from inside $fw
-prepare_only=0; patch_it=1; timer_patch=1; menu_patch=1; anki_patch=1; sync_patch=1; perf_patch=1; mww_patch=1; stream_patch=1; diag_patch=0; wifi_add_patch=1
+prepare_only=0; patch_it=1; timer_patch=1; menu_patch=1; anki_patch=1; sync_patch=1; perf_patch=1; mww_patch=1; stream_patch=1; diag_patch=0; wifi_add_patch=1; mdns_cache_patch=1
 for a in "$@"; do
   case "$a" in
     --prepare-only) prepare_only=1 ;;
@@ -39,6 +39,7 @@ for a in "$@"; do
     --no-mww-patch) mww_patch=0 ;;
     --no-stream-patch) stream_patch=0 ;;
     --no-wifi-add-patch) wifi_add_patch=0 ;;
+    --no-mdns-cache-patch) mdns_cache_patch=0 ;;
     --diag) diag_patch=1 ;;
     *) echo "unknown option $a" >&2; exit 2 ;;
   esac
@@ -93,6 +94,12 @@ if [[ $patch_it -eq 1 ]]; then
   # wifi-add.patch: the MCP tool self.wifi.add_network (adds a network to her saved list, never switches or removes;
   # see docs/nous-girl-firmware.md). Applied after --diag, whose hunks sit next to its anchors; it needs none of the other patches.
   [[ $wifi_add_patch -eq 0 ]] || (cd "$fw" && patch -p1 < "$here/wifi-add.patch")
+  # mdns-cache.patch: hg_host_cache (a ".local" server is resolved once, reused until it expires or a connect fails); hooks the
+  # overlay's Exchange and camera-stream's Open, so it needs the whole chain (see docs/nous-girl-firmware.md). Applied last.
+  if [[ $mdns_cache_patch -eq 1 ]]; then
+    [[ $timer_patch -eq 1 && $menu_patch -eq 1 && $anki_patch -eq 1 && $sync_patch -eq 1 && $perf_patch -eq 1 && $mww_patch -eq 1 && $stream_patch -eq 1 ]] || { echo "mdns-cache.patch needs the full chain incl. camera-stream.patch (or pass --no-mdns-cache-patch)" >&2; exit 2; }
+    (cd "$fw" && patch -p1 < "$here/mdns-cache.patch")
+  fi
 fi
 [[ $prepare_only -eq 0 ]] || { echo "prepared $fw"; exit 0; }
 

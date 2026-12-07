@@ -139,7 +139,7 @@ def test_DW_3_1_host_test_pins_the_boundary_vectors():
 def test_DW_3_2_applies_cleanly_to_pristine_dj7_in_build_sh_order(tmp_path, extra):
     work = tmp_path / "work"
     env = {**os.environ, "IDF_PATH": str(tmp_path)}
-    run = subprocess.run(["bash", str(BUILD / "build.sh"), os.environ["NOUS_GIRL_CHECKOUT"], str(work), "--prepare-only", *extra],
+    run = subprocess.run(["bash", str(BUILD / "build.sh"), os.environ["NOUS_GIRL_CHECKOUT"], str(work), "--prepare-only", "--no-mdns-cache-patch", *extra],
                          capture_output=True, text=True, env=env)
     assert run.returncode == 0, run.stdout + run.stderr
     assert "hg_wifi_add.cc" in run.stdout and "fuzz" not in run.stdout.lower() and "FAILED" not in run.stdout   # an offset is fine, fuzz or a reject is not

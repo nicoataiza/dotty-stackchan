@@ -861,3 +861,7 @@ Older firmware cannot stream to this Pi, because the plain upload is refused.
 1. Flash `jenny-stream-run6`.
 2. Restore the Pi side from before this change.
 3. The two NVS entries can stay; old firmware ignores them.
+
+### 17f. The `.local` server is resolved once (`mdns-cache.patch`, `jenny-wifi-run2`)
+
+Her NVS `wifi.ota_url` points at `stackchan-pi.local` so she survives a change of Wi-Fi. lwIP does not cache an mDNS answer, so every focus-timer/apps poll (5-12 s) asked the Wi-Fi again, and camera streams broke off after 7-14 s at 3.3-3.9 fps (with an IP: steady 4.6-4.9 fps). `mdns-cache.patch` (applied last by `build.sh`; `--no-mdns-cache-patch` leaves it out, i.e. `jenny-wifi-run1`; it needs the whole chain through `camera-stream.patch`) adds `hg_host_cache`: a `.local` name is resolved once (IPv4 only) and the address reused for 10 minutes, or until a connect to it fails, when the next attempt resolves again. Used by the plain-HTTP exchange of the timer overlay (the poll, the timer POST, Settings > Flashcards) and by the camera stream's TLS connect (pinned certificate, so the IP is fine). IPv4 literals and ordinary DNS names pass through untouched. One INFO log line (`server <name> is at <ip>`) when the address changes, nothing per poll. Not cached: the boot OTA check and the per-conversation WebSocket (upstream code, one lookup each).

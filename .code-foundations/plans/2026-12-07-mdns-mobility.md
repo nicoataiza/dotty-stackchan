@@ -8,7 +8,7 @@
 **Check-ins:** checkpoints
 ---
 ## Context
-**Problem:** The Pi's LAN IP (192.168.1.128) is fixed in three places: the robot's NVS `wifi.ota_url`, and `server.websocket` + `server.vision_explain` in the Pi's rendered `deploy/pi/data/.config.yaml`. A new WiFi means a new IP, so the robot loses the server. Joining a new venue's WiFi is also a separate manual step on each device.
+**Problem:** The Pi's LAN IP (<PI_LAN_IP>) is fixed in three places: the robot's NVS `wifi.ota_url`, and `server.websocket` + `server.vision_explain` in the Pi's rendered `deploy/pi/data/.config.yaml`. A new WiFi means a new IP, so the robot loses the server. Joining a new venue's WiFi is also a separate manual step on each device.
 
 **Success criteria:**
 - At home, the robot connects through `stackchan-pi.local`, and voice and camera stream work. No IP appears in the robot's `ota_url` or the server config.
@@ -115,7 +115,7 @@
 **Done when:**
 - [ ] DW-3.1: host tests cover each refusal and the accept and update paths, and pass under `g++ -Wall -Wextra -Werror -fsanitize=address,undefined`
 - [ ] DW-3.2: Python patch tests pin the files the patch touches and that no log line formats the password; the "applies cleanly to pristine dj7" test runs when `NOUS_GIRL_CHECKOUT` is set and is skipped with a reason otherwise (the build in DW-3.3 applies it for real either way)
-- [ ] DW-3.4 (added 2026-12-08 after Phase 2): the robot resolves a `.local` server host once and reuses the IPv4 address for her Pi connections (focus-timer/apps poll, camera stream endpoint, any other `BaseFromOtaUrl` user), re-resolving only after a connect failure or a long expiry. Measured before the fix: a fresh mDNS query every ~12 s and camera streams breaking off after 7-14 s at 3.3-3.9 fps (vs steady 4.6-4.9 fps with an IP). Host tests cover cache hit, expiry, invalidate-on-failure and IP-literal pass-through; the image `jenny-wifi-run2` includes it
+- [x] DW-3.4 (added 2026-12-08 after Phase 2): the robot resolves a `.local` server host once and reuses the IPv4 address for her Pi connections (focus-timer/apps poll, camera stream endpoint, any other `BaseFromOtaUrl` user), re-resolving only after a connect failure or a long expiry. Measured before the fix: a fresh mDNS query every ~12 s and camera streams breaking off after 7-14 s at 3.3-3.9 fps (vs steady 4.6-4.9 fps with an IP). Host tests cover cache hit, expiry, invalidate-on-failure and IP-literal pass-through; the image `jenny-wifi-run2` includes it
 - [ ] DW-3.3: `build.sh` builds the image with every existing patch plus `wifi-add.patch`; `jenny-wifi-run1` is collected with `SHA256SUMS`, and app partition free space is ≥ 2% (was 4.96%)
 
 **Difficulty:** MEDIUM
@@ -269,7 +269,7 @@
 - `xiaozhi` logs device→server MCP messages at INFO (seen in `docker logs`). The robot reply must not echo the password, and the server→device send path must be checked for logging.
 - Uncertainty order: Phases 3 and 4 have no dependencies, so build runs them first, alongside Phase 1. Phase 4 probes polkit on the real Pi early (DW-4.2). Phase 2 proves robot mDNS right after Phase 1. Phase 5 verifies the reply futures before building the UI.
 - Phases 1, 2 and 6 wait on the owner (sudo, USB test at the robot, flash go, hotspot password typed into the form).
-- The 2026-12-07 collision scan showed `raspberrypi.local` → 192.168.1.128 only, with no Docker or tailnet address leaking.
+- The 2026-12-07 collision scan showed `raspberrypi.local` → <PI_LAN_IP> only, with no Docker or tailnet address leaking.
 ---
 ## Decided During Build
 _Filled by /code-foundations:build — one row per decision an agent made or question it raised:_
@@ -294,6 +294,8 @@ _Filled by /code-foundations:build — one row per decision an agent made or que
 | 18 | 5 | Extra row statuses: `unreachable` (voice server down), `refused:spool_unavailable`, unknown codes → `refused:nmcli_failed` / `refused:device_error` | design | assumed |
 | 19 | 5 | Wait-path request ids come from upstream `mcp_client.get_next_id()` so futures can't collide; `wait` only for `MCP_CALL_WAIT_TOOLS` (just `self.wifi.add_network`) | design | assumed |
 | 20 | 5 | Dashboard log line is `wifi add: pi=<status> robot=<status>` only (no SSID, no password); compose gains `STACKCHAN_WIFI_DIR=/data/wifi` | design | assumed |
+| 21 | 3b | `mdns-cache.patch` caches only `.local` names (others pass to lwIP DNS), one slot, 10-min expiry, invalidate when connect/TLS setup never completes; applied last, full chain required, `--no-mdns-cache-patch` | design | assumed |
+| 22 | 3b | Boot OTA check and per-conversation WebSocket stay uncached (upstream esp-network; one lookup each) | design | assumed |
 | 8 | 3 | `wifi-add.patch` applies last (after `--diag`); build.sh header kept at 21 lines (pinned by a test) | discovery | assumed |
 ---
 ## Execution Log
@@ -334,3 +336,9 @@ Summary: `/ui/pi/wifi` card validates once (shared vectors + helper's extra rule
 Commit: (this commit)
 Evidence: backup `~/stackchan-robot-backup/20261208-004715` (dir 700, files 600; holds WiFi passwords, stays local). `--plan` diff: exactly one key changed (`wifi.ota_url` 'http://<old IP>:8003/xiaozhi/ota/' → 'http://stackchan-pi.local:8003/xiaozhi/ota/'), `hg.stream_ca` and every other key unchanged. `--write`: "NVS written and verified byte-for-byte" (00:47:43). Server log 00:48:36: OTA request from her device id, WebSocket config + apps key issued → she resolved `stackchan-pi.local` herself. Owner home test: voice PASS; Camera app starts and streams PASS, but streams broke off after 7-14 s (3.3-3.9 fps) vs 4.6-4.9 fps steady with the IP; LAN capture: she re-queries mDNS every ~12 s → fix tracked as DW-3.4 (Phase 3 follow-up, image jenny-wifi-run2). Undo: `set_ota_url.py --restore ~/stackchan-robot-backup/20261208-004715`.
 Summary: robot `ota_url` is `http://stackchan-pi.local:8003/xiaozhi/ota/` and she connects by name (voice verified); camera stream stability depends on DW-3.4's resolver cache.
+
+### Phase 3b: robot `.local` address cache (DW-3.4, Gate: Standard, blocking review)
+- [x] BUILD  - [x] REVIEW: pass  - [x] Committed
+Commit: (this commit)
+Summary: `mdns-cache.patch` makes her timer/apps polls and camera stream resolve `stackchan-pi.local` once (10 min, re-resolve on connect failure) instead of an mDNS query every ~12 s; image `jenny-wifi-run2` (SHA256SUMS 5ec7c200…, 4.80% app free). Note: decision #8's "after --diag" does not hold on the full chain (`--diag` already fails there on the base commit; follow-up).
+- Batch review 1 (phases 1-2, 2026-12-08): Phase 2 PASS; Phase 1 FAIL on the invalid-hostname edge case, fix forward in progress.
