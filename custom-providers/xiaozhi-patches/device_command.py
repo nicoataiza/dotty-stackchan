@@ -175,8 +175,15 @@ def validate_mcp_call(tool, arguments):
 
 def advertised_tools(conn):
     """Original names of the tools the device listed in its MCP tools/list, or None while unknown (no MCP
-    client on the connection, or the list has not arrived yet)."""
-    mapping = getattr(getattr(conn, "mcp_client", None), "name_mapping", None)
+    client on the connection, or the list has not fully arrived yet).
+
+    The firmware sends its list in pages (`nextCursor`) and upstream fills `name_mapping` page by page, setting
+    `mcp_client.ready` only after the last one. A partial list must count as unknown: on 2026-12-08 a dashboard
+    call 3 s after the robot connected got 409 for `self.wifi.add_network`, which was on a page still in flight."""
+    client = getattr(conn, "mcp_client", None)
+    if getattr(client, "ready", True) is not True:
+        return None
+    mapping = getattr(client, "name_mapping", None)
     if not isinstance(mapping, dict) or not mapping:
         return None
     return set(mapping.values()) | set(mapping)

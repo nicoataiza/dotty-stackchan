@@ -362,6 +362,20 @@ class TestAdvertised(unittest.TestCase):
             self.assertIsNone(dc.advertised_tools(conn))
             self.assertTrue(dc.is_advertised(conn, "self.anything"))
 
+    def test_partial_list_while_pages_arrive_means_proceed(self):
+        # upstream sets mcp_client.ready only after the last tools/list page; until then the list is incomplete
+        conn = self._conn({"self_led_set_color": "self.led.set_color"})
+        conn.mcp_client.ready = False
+        self.assertIsNone(dc.advertised_tools(conn))
+        self.assertTrue(dc.is_advertised(conn, "self.wifi.add_network"))
+        conn.mcp_client.ready = True
+        self.assertFalse(dc.is_advertised(conn, "self.wifi.add_network"))
+
+    def test_non_bool_ready_is_not_treated_as_complete(self):
+        conn = self._conn({"self_led_set_color": "self.led.set_color"})
+        conn.mcp_client.ready = "yes"
+        self.assertIsNone(dc.advertised_tools(conn))
+
     def test_known_list_gates_by_original_or_sanitised_name(self):
         conn = self._conn({"self_led_set_color": "self.led.set_color"})
         self.assertEqual(dc.advertised_tools(conn), {"self_led_set_color", "self.led.set_color"})
