@@ -965,6 +965,8 @@ uv run --with esptool deploy/robot/flash_firmware.py --update --backup-now \
 uv run --with esptool deploy/robot/flash_firmware.py --restore ~/stackchan-robot-backup/<timestamp>   # rollback
 ```
 
+**Flashed 2026-12-09 00:12** (backup `~/stackchan-robot-backup/20261209-001145`). First run: UDP offered and taken on every stream; one stream ran 00:19:59 onward at a steady 5.0 fps for 900+ frames with about 2% of datagrams dropped, while 10-30% of pings to her were lost each minute. On TLS, that much loss ended the stream within about a minute. The one early end (00:17:32) was a conversation starting, which is by design.
+
 Check after flashing: her log says `streaming encrypted UDP frames (control over TLS)` and every 10 s
 `frame N over UDP, M datagrams dropped so far`; the Pi logs `camera stream: started by ... (frames over UDP)`; during a
 Wi-Fi stall the dashboard picture pauses and carries on instead of the stream ending.
