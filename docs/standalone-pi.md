@@ -359,6 +359,19 @@ When a tool starts (a Hermes tool, or one of the router's direct tools) the robo
 
 Voice turns spend about 1.5-2 s in the LLM before the first reply chunk. While a filler is out and the reply is not, the mic is ignored (at most 15 s), so a stray sound cannot count as a barge-in and drop the answer. If no reply text has reached the TTS 600 ms after the words were handed to the LLM, the robot plays one short phrase that Piper rendered earlier ("Hmm...", "Let me think...", "One sec...", "Good question..."), so it sounds responsive; the answer follows right after it. A fast reply never hears it, it plays at most once per turn, it never plays after the reply text has arrived, and a barge-in silences it. It is not used for greeting-only utterances ("hey Jenny", "good morning"), server-injected turns (greeter, dashboard say) or the state/goodbye/help prompts. The phrases are rendered once per server process, a few seconds after the first robot connects; a turn before that simply has no filler. It is audio only (never LLM text), so the face-emoji rule is untouched: the face stays on the turn-start thinking frame until the reply's own emoji arrives. Config in `data/.config.yaml`, under `TTS.LocalPiper.filler`: `enabled` (true), `delay_ms` (600, 0-5000), `phrases` (ASCII, up to 60 characters each). `docker logs` shows `filler: played 'Hmm...'` per use. Code: `custom-providers/piper_local/filler.py`; arming in `receiveAudioHandle.startToChat`. AI-drafted (Claude Sonnet 5.5); human review pending.
 
+## Ethernet at home (optional)
+
+A cable from the Pi to the same router the robot uses takes the Pi's half of every audio and camera packet off the air. With `deploy/pi/wired-wifi-handoff.sh` installed as a NetworkManager dispatcher script, the Pi drops WiFi while the cable is up, so `stackchan-pi.local` has only the wired address, and reconnects WiFi when the cable is unplugged (travel is unchanged). The robot needs nothing: a failed connect drops her cached address and she looks the name up again.
+
+```bash
+# (Pi, sudo once)
+sudo install -m 755 -o root -g root ~/stackchan-repo/deploy/pi/wired-wifi-handoff.sh \
+  /etc/NetworkManager/dispatcher.d/70-stackchan-wired-wifi
+journalctl -t stackchan-wired-wifi -f        # watch it act when the cable goes in or out
+```
+
+The cable must go into the robot's network (the same router, not a separate switch or a venue port), or the Pi is cut off from her. Remove: `sudo rm /etc/NetworkManager/dispatcher.d/70-stackchan-wired-wifi && nmcli device connect wlan0`.
+
 ## Reboot behaviour (DW-2.1)
 
 Docker is enabled at boot and the container is `restart: unless-stopped`; the Hermes-generated gateway service (`Restart=always`) is enabled and linger is on, so after a
