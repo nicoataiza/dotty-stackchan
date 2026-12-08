@@ -30,7 +30,7 @@ PLACEHOLDER = re.compile(r"\$\{([A-Z0-9_]+)\}")
 FIRMWARES = ("stock", "nous-girl")   # STACKCHAN_FIRMWARE: which robot firmware the LED/head tools address
 LLM_PROVIDERS = ("HermesVoiceLLM", "OpenAICompat")   # selected_module.LLM; OpenAICompat is the rollback
 DEFAULTS = {"TZ": "UTC", "TZ_OFFSET": "auto", "LLM_PROVIDER": "HermesVoiceLLM", "DOTTY_KID_MODE": "false",
-            "STACKCHAN_FIRMWARE": "stock", "VOICE_TRANSPORT": "websocket"}
+            "STACKCHAN_FIRMWARE": "stock", "VOICE_TRANSPORT": "websocket", "VOICE_TLS": "false"}
 TZ_OFFSET_RE = re.compile(r"[+-]?\d{1,2}(\.\d+)?")
 BOOL_WORDS = {"true", "false", "1", "0", "yes", "no", "on", "off"}
 # Secrets handed to the xiaozhi container (and nothing else from the Hermes profile .env).
@@ -40,6 +40,7 @@ APPS_SECRET_KEY = "DOTTY_APPS_SECRET"   # server secret behind the robot's per-d
 MQTT_KEY = "MQTT_SIGNATURE_KEY"   # signs the robot's MQTT login to the relay; the relay accepts anyone without one
 TRANSPORTS = ("websocket", "udp")   # VOICE_TRANSPORT: how the robot's voice reaches the server
 MQTT_PORT = 1883                   # the relay's MQTT (tcp) and audio (udp) port, published by compose
+MQTT_TLS_PORT = 8883               # the relay's MQTT over TLS (VOICE_TLS=true); the robot needs voice-tls.patch
 RELAY_WEAK = ("test", "1234", "admin", "password", "qwerty", "xiaozhi")   # substrings the relay refuses in its key
 HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 
@@ -91,6 +92,11 @@ def validate(values: dict[str, str]) -> None:
     transport = values.get("VOICE_TRANSPORT", "websocket")
     if transport not in TRANSPORTS:
         raise ConfigError(f"VOICE_TRANSPORT must be one of {', '.join(TRANSPORTS)}")
+    voice_tls = values.get("VOICE_TLS", "false")
+    if voice_tls not in ("true", "false"):
+        raise ConfigError("VOICE_TLS must be true or false")
+    if voice_tls == "true" and transport != "udp":
+        raise ConfigError("VOICE_TLS=true needs VOICE_TRANSPORT=udp (it encrypts the relay's MQTT link)")
     if transport == "udp" and not relay_key_ok(values.get(MQTT_KEY, "")):
         raise ConfigError(f"VOICE_TRANSPORT=udp needs {MQTT_KEY} in .env (run render_config.py --init-env to generate it)")
     tz = values.get("TZ_OFFSET", "")
@@ -141,7 +147,8 @@ def render(template_text: str, values: dict[str, str]) -> str:
     validate(values)
     tree = substitute(yaml.safe_load(template_text), values)
     if values.get("VOICE_TRANSPORT") == "udp":
-        tree["server"]["mqtt_gateway"] = f"{values['PI_IP']}:{MQTT_PORT}"
+        port = MQTT_TLS_PORT if values.get("VOICE_TLS") == "true" else MQTT_PORT
+        tree["server"]["mqtt_gateway"] = f"{values['PI_IP']}:{port}"
         tree["server"]["mqtt_signature_key"] = values[MQTT_KEY]
     return yaml.safe_dump(tree, sort_keys=False, allow_unicode=True, width=1000)
 
@@ -307,7 +314,7 @@ def main(argv=None) -> int:
     if not values.get("DEEPSEEK_API_KEY"):
         print("render_config: DEEPSEEK_API_KEY not found; think_hard will say it cannot reason", file=sys.stderr)
     print(f"rendered {args.out} and {args.voice_env_out} (mode 600), LLM={values['LLM_PROVIDER']}, "
-          f"voice={values['VOICE_TRANSPORT']}")
+          f"voice={values['VOICE_TRANSPORT']}{' (control over TLS)' if values.get('VOICE_TLS') == 'true' else ''}")
     return 0
 
 

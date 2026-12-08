@@ -115,13 +115,16 @@ services:
     environment:
       - MQTT_PORT=1883
       - UDP_PORT=1883
+      - MQTT_TLS_PORT=8883              # voice control over TLS; the robot pins the camera stream's certificate
     extra_hosts:
       - "host.docker.internal:host-gateway"   # the voice server (host network) on :8000
     ports:
       - "1883:1883/tcp"
       - "1883:1883/udp"
+      - "8883:8883/tcp"
     volumes:
       - ./mqtt-gateway/mqtt.json:/app/config/mqtt.json:ro
+      - ./data/stream-tls:/app/tls:ro   # the camera upload's certificate + key (stream-tls.sh), reused for MQTT TLS
     logging:
       driver: json-file
       options: {max-size: "10m", max-file: "3"}

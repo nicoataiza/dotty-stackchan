@@ -20,6 +20,7 @@ anything. The runbook, toolchain record and image checksums are in [`docs/nous-g
 | `camera-stream.patch` | applied last: `self.camera.stream`, the live camera pushed to the Pi dashboard (only with the light wake word; red lights while it runs; `end_chat` ends the conversation after her reply); `--no-stream-patch` leaves it out (see `docs/nous-girl-firmware.md` section 17) |
 | `link-resilience.patch` | applied last, with `robot-status.patch`: the camera's frame send deadline 2 s -> 6 s, and `hg_link_watchdog` (a Wi-Fi link that is up but has answered no gateway ping for 60 s is dropped so she reconnects); `--no-link-resilience-patch` leaves it out (see `docs/nous-girl-firmware.md` section 17i) |
 | `cam-udp.patch` | applied after `link-resilience.patch`: camera frames as AES-256-GCM UDP datagrams (key over the pinned TLS link; a lost datagram skips a frame instead of stalling the stream); `--no-cam-udp-patch` leaves it out (see `docs/nous-girl-firmware.md` section 17j) |
+| `voice-tls.patch` | applied after `cam-udp.patch`: her voice-control MQTT link over TLS, trusting only the pinned certificate, when the Pi says port 8883 (`VOICE_TLS=true`); `--no-voice-tls-patch` leaves it out (section 17k) |
 | `diag-measure.patch` | optional measurement build (`build.sh ... --diag`, never applied by default): an `HgDiag` log line set every 10 s with per-task CPU, LVGL refresh/flush timing, touch-to-frame latency, scheduler lateness and heap low-water marks, plus the flushed area per refresh and a top-N table of LVGL functions by self time (LVGL's profiler hooks, `main/display/hg_prof_hooks.h`) (section 13) |
 | `host-tests/test_hg_timer.cc` | host-side (g++) test of the overlay's pure logic; run by `tests/test_focus_timer_firmware_patch.py` |
 | `host-tests/test_hg_timer_menu.cc` | host-side test of the menu's pure logic (request, reply classes, page text, queue); run by `tests/test_focus_timer_menu_patch.py` |
@@ -27,6 +28,7 @@ anything. The runbook, toolchain record and image checksums are in [`docs/nous-g
 | `host-tests/test_hg_diag.cc` | host-side test of the measurement build's pure logic (statistics, CPU-share arithmetic, integer formatting, the profiler table); run by `tests/test_perf_diag_patches.py` |
 | `host-tests/test_hg_perf.cc` | host-side test of `perf-tune.patch`'s idle-throttle logic; run by `tests/test_perf_diag_patches.py` |
 | `host-tests/test_hg_cam_udp.cc` | host-side test of the UDP frame rules (`ParseUdpLine`, header and nonce packing); run by `tests/test_cam_udp_patch.py` |
+| `host-tests/test_hg_mqtt_tls.cc` | host-side test of the MQTT transport rule; run by `tests/test_voice_tls_patch.py` |
 | `host-tests/test_hg_link_watchdog.cc` | host-side test of the watchdog's decision (`hg_link_watchdog_logic.h`); run by `tests/test_link_resilience_patch.py` |
 | `host-tests/test_hg_stream.cc` | host-side test of the live camera's pure logic (`hg_stream_logic.h`: start check, stream URL, header safety, framing, pacing, session; `hg_end_chat.h`); run by `tests/test_camera_stream_patch.py` |
 

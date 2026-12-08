@@ -970,3 +970,21 @@ uv run --with esptool deploy/robot/flash_firmware.py --restore ~/stackchan-robot
 Check after flashing: her log says `streaming encrypted UDP frames (control over TLS)` and every 10 s
 `frame N over UDP, M datagrams dropped so far`; the Pi logs `camera stream: started by ... (frames over UDP)`; during a
 Wi-Fi stall the dashboard picture pauses and carries on instead of the stream ending.
+
+### 17k. Voice control over pinned TLS (`voice-tls.patch`, `jenny-vtls-run1`)
+
+With voice over UDP the audio key travels in the MQTT hello, and stock firmware on port 8883 trusts only the public CA
+list, which a self-signed Pi is not on. This patch (applied after `cam-udp.patch`, only with it; `--no-voice-tls-patch`
+leaves it out, i.e. `jenny-camudp-run1`) gives her board its own network object (`HgNetwork`, upstream's `EspNetwork`
+except for MQTT). Its MQTT client `HgMqtt` is adapted from esp-ml307's `EspMqtt` (Apache-2.0). On port 8883 with a
+pinned certificate in NVS `hg/stream_ca` (the one the camera trusts) it trusts only that certificate and dials the
+cached address of a `.local` name. Any other port is upstream's plain MQTT. No library or protocol file is changed.
+Rule `hg_mqtt_tls::Choose` in `hg_mqtt_tls_logic.h`, host test `host-tests/test_hg_mqtt_tls.cc`;
+`tests/test_voice_tls_patch.py`. Pi side: `VOICE_TLS=true` (`docs/standalone-pi.md`).
+
+Image `jenny-vtls-run1` = `jenny-camudp-run1` + `voice-tls.patch`, `SHA256SUMS` sha256
+`68a3d7532f1dae95a0c705fb4f883633b5dc36c746863a3c94a8070cab65da0a`, `xiaozhi.bin` sha256
+`7bf29d94e7722d3955a893b812ba39de5d03b8a6ef795df0f5e3b1b94960a428`, app partition 5% free. Flashed 2026-12-09 00:44
+(backup `~/stackchan-robot-backup/20261209-004312`). On plain 1883 it connected as before. With `VOICE_TLS=true` her
+first TLS attempt after boot timed out on a weak link (-69 dBm; the same boot phase where her plain-HTTP OTA check had
+timed out on the previous boot); the client's own retry connected, and the relay showed her session on 8883.

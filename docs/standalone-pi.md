@@ -400,6 +400,24 @@ docker compose restart xiaozhi
 # then reboot the robot: at boot the OTA reply sends her the MQTT details instead of the WebSocket URL
 ```
 
+**Control link over TLS (`VOICE_TLS=true`, needs firmware with `voice-tls.patch`, e.g. `jenny-vtls-run1`).** The UDP
+audio is encrypted, but its key arrives in the MQTT hello, and plain MQTT on 1883 can be read by anyone on the Wi-Fi. With
+`VOICE_TLS=true` the OTA reply sends the robot to the relay's port **8883** instead: MQTT over TLS with the camera
+stream's certificate (`data/stream-tls`, made by `stream-tls.sh`), which she already pins, so nobody else on the Wi-Fi
+can read the key, pose as the Pi or inject commands. The relay keeps 1883 open for robots without the patch.
+
+```bash
+cd ~/stackchan-repo/deploy/pi
+echo VOICE_TLS=true >> .env                    # or edit the line
+python3 render_config.py                       # prints voice=udp (control over TLS)
+docker compose up -d --build mqtt-gateway      # logs "MQTT over TLS listening on port 8883"
+docker compose restart xiaozhi
+# reboot the robot; her log shows "HgMqtt: voice control over TLS to ...:8883, pinned certificate"
+```
+
+Rollback: `VOICE_TLS=false`, render, restart xiaozhi, reboot the robot. A robot without the patch cannot connect while it
+is true (her stock client trusts only the public CA list).
+
 Rollback: `VOICE_TRANSPORT=websocket`, render, restart xiaozhi, reboot the robot (she uses whichever the OTA reply names).
 
 Checks: `docker logs stackchan-mqtt-gateway` shows `连接数: 1` (one device) once she is up; her serial log shows

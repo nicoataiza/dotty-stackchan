@@ -12,9 +12,11 @@ RUN tar -xzf /tmp/gw.tgz --strip-components=1 -C /app && rm /tmp/gw.tgz
 # build if the line moved, so a newer pin is checked rather than silently noisy.
 RUN grep -q 'console.log(`收到UDP音频数据' app.js && sed -i 's/console.log(`收到UDP音频数据/debug(`收到UDP音频数据/' app.js \
     && ! grep -q 'console.log(`收到UDP音频数据' app.js
+COPY add-tls-listener.js /tmp/
+RUN node /tmp/add-tls-listener.js app.js && rm /tmp/add-tls-listener.js
 COPY package.json package-lock.json /app/
 RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 
 USER node
-# 1883/tcp MQTT (control), 1883/udp audio. The admin API (8007) is not published by compose.
+# 1883/tcp MQTT (control), 8883/tcp MQTT over TLS (control; when MQTT_TLS_PORT is set), 1883/udp audio. The admin API (8007) is not published by compose.
 CMD ["node", "app.js"]

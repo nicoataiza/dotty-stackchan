@@ -1,0 +1,273 @@
+diff --git a/main/boards/m5stack/core-s3/m5stack_core_s3.cc b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
+index 901984c..1808981 100644
+--- a/main/boards/m5stack/core-s3/m5stack_core_s3.cc
++++ b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
+@@ -37,6 +37,7 @@
+ #include "hg_follow_tool.h"   // v3.6.3 voice switch for follow faces
+ #include "hg_wifi_add.h"   // wifi-add.patch: self.wifi.add_network
+ #include "hg_link_watchdog.h"   // link-resilience.patch: reconnect a Wi-Fi link that passes nothing
++#include "hg_pinned_mqtt.h"   // voice-tls.patch: voice control over TLS to the pinned Pi
+ #include "hg_dj_logic.h"   // v3.6.7-dj tap vs swipe, DJ buttons
+ #include "hg_meme_overlay.h"   // v3.6.7-dj6 full-screen meme (self.screen.show_image)
+ #include "hg_timer_overlay.h"  // focus-timer badge + alert (polls the Pi)
+@@ -2280,6 +2281,12 @@ public:
+         return display_;
+     }
+ 
++    // voice-tls.patch: upstream's network, except that MQTT (voice control) can pin the Pi's certificate.
++    virtual NetworkInterface* GetNetwork() override {
++        static HgNetwork network;
++        return &network;
++    }
++
+     virtual Camera* GetCamera() override {
+         return camera_;
+     }
+diff --git a/main/boards/m5stack/core-s3/hg_mqtt_tls_logic.h b/main/boards/m5stack/core-s3/hg_mqtt_tls_logic.h
+new file mode 100644
+index 0000000..c905061
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_mqtt_tls_logic.h
+@@ -0,0 +1,20 @@
++// voice-tls.patch: which transport her voice-control MQTT link uses. Pure (host-tested by test_hg_mqtt_tls.cc).
++// AI-drafted (Claude Opus 5.5); human review pending.
++#pragma once
++
++namespace hg_mqtt_tls {
++
++constexpr int kTlsPort = 8883;   // the upstream rule: 8883 means TLS, anything else plain MQTT
++
++enum class Transport {
++    kPlain,      // plain MQTT (the Pi did not ask for TLS)
++    kPinned,     // TLS trusting ONLY the certificate pinned in NVS hg/stream_ca (the one her camera trusts)
++    kPublicCa,   // TLS against the public CA bundle (upstream behaviour; a self-signed Pi will not verify)
++};
++
++inline Transport Choose(int port, bool have_pin) {
++    if (port != kTlsPort) return Transport::kPlain;
++    return have_pin ? Transport::kPinned : Transport::kPublicCa;
++}
++
++}  // namespace hg_mqtt_tls
+diff --git a/main/boards/m5stack/core-s3/hg_pinned_mqtt.h b/main/boards/m5stack/core-s3/hg_pinned_mqtt.h
+new file mode 100644
+index 0000000..330e51d
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_pinned_mqtt.h
+@@ -0,0 +1,43 @@
++// voice-tls.patch: her MQTT client (voice control) with certificate pinning, and the network that hands it out.
++// Adapted from 78/esp-ml307 3.7.4 src/esp/esp_mqtt.cc (Apache-2.0, Copyright 78/xiaozhi authors); the change is
++// Connect(): on port 8883 with a pinned certificate (NVS hg/stream_ca) she trusts only that certificate and connects
++// to the cached address of a ".local" name. Everything else is upstream's behaviour.
++// AI-drafted (Claude Opus 5.5); human review pending.
++#pragma once
++
++#include <esp_network.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/event_groups.h>
++#include <mqtt.h>
++#include <mqtt_client.h>
++
++#include <memory>
++#include <string>
++
++class HgMqtt : public Mqtt {
++public:
++    HgMqtt();
++    ~HgMqtt() override;
++    NetworkResult<> Connect(const std::string broker_address, int broker_port, const std::string client_id,
++                            const std::string username, const std::string password) override;
++    void Disconnect() override;
++    bool Publish(const std::string topic, const std::string payload, int qos = 0) override;
++    bool Subscribe(const std::string topic, int qos = 0) override;
++    bool Unsubscribe(const std::string topic) override;
++    bool IsConnected() override;
++
++private:
++    bool connected_ = false;
++    EventGroupHandle_t event_group_handle_;
++    std::string message_payload_;
++    std::string ca_der_;    // must outlive the client: esp-tls keeps a pointer to it
++    std::string target_;    // the address actually dialled (esp-mqtt copies it, kept for clarity)
++    esp_mqtt_client_handle_t mqtt_client_handle_ = nullptr;
++    void MqttEventCallback(esp_event_base_t base, int32_t event_id, void* event_data);
++};
++
++// Upstream's network, except that MQTT links are HgMqtt.
++class HgNetwork : public EspNetwork {
++public:
++    std::unique_ptr<Mqtt> CreateMqtt(int connect_id = -1) override;
++};
+diff --git a/main/boards/m5stack/core-s3/hg_pinned_mqtt.cc b/main/boards/m5stack/core-s3/hg_pinned_mqtt.cc
+new file mode 100644
+index 0000000..52b5824
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_pinned_mqtt.cc
+@@ -0,0 +1,167 @@
++// voice-tls.patch: see hg_pinned_mqtt.h. Adapted from 78/esp-ml307 3.7.4 src/esp/esp_mqtt.cc (Apache-2.0).
++// AI-drafted (Claude Opus 5.5); human review pending.
++#include "hg_pinned_mqtt.h"
++
++#include <esp_crt_bundle.h>
++#include <esp_log.h>
++#include <nvs.h>
++
++#include "hg_host_cache.h"
++#include "hg_mqtt_tls_logic.h"
++#include "hg_stream_logic.h"
++
++namespace {
++constexpr const char* TAG = "HgMqtt";
++constexpr int kConnectTimeoutMs = 10000;
++constexpr EventBits_t kConnected = BIT1, kDisconnected = BIT2, kError = BIT3;
++
++// NVS hg/stream_ca: the Pi's certificate (DER), the same one her camera stream pins. "" when missing.
++std::string PinnedCert() {
++    std::string out;
++    nvs_handle_t h;
++    if (nvs_open("hg", NVS_READONLY, &h) != ESP_OK) return out;
++    size_t n = 0;
++    if (nvs_get_blob(h, "stream_ca", nullptr, &n) == ESP_OK && n > 0 && n <= 2048) {
++        out.resize(n);
++        if (nvs_get_blob(h, "stream_ca", out.data(), &n) != ESP_OK) out.clear();
++    }
++    nvs_close(h);
++    if (!hg_stream::CertLooksDer(out)) out.clear();
++    return out;
++}
++}  // namespace
++
++std::unique_ptr<Mqtt> HgNetwork::CreateMqtt(int) { return std::make_unique<HgMqtt>(); }
++
++HgMqtt::HgMqtt() { event_group_handle_ = xEventGroupCreate(); }
++
++HgMqtt::~HgMqtt() {
++    Disconnect();
++    if (event_group_handle_ != nullptr) vEventGroupDelete(event_group_handle_);
++}
++
++NetworkResult<> HgMqtt::Connect(const std::string broker_address, int broker_port, const std::string client_id,
++                                const std::string username, const std::string password) {
++    if (mqtt_client_handle_ != nullptr) Disconnect();
++
++    esp_mqtt_client_config_t cfg = {};
++    cfg.task.stack_size = 4096;
++    cfg.broker.address.port = broker_port;
++    target_ = broker_address;
++    ca_der_ = broker_port == hg_mqtt_tls::kTlsPort ? PinnedCert() : std::string();
++    const auto transport = hg_mqtt_tls::Choose(broker_port, !ca_der_.empty());
++    switch (transport) {
++    case hg_mqtt_tls::Transport::kPinned:
++        cfg.broker.address.transport = MQTT_TRANSPORT_OVER_SSL;
++        cfg.broker.verification.certificate = ca_der_.data();
++        cfg.broker.verification.certificate_len = ca_der_.size();
++        cfg.broker.verification.skip_cert_common_name_check = true;   // pinned: only this exact certificate verifies
++        // mdns-cache.patch's cache: dial the cached IPv4 of a ".local" name (esp-mqtt's own lookup timed out once)
++        if (!hg_hostcache::Resolve(broker_address, &target_)) target_ = broker_address;
++        ESP_LOGI(TAG, "voice control over TLS to %s:%d, pinned certificate", target_.c_str(), broker_port);
++        break;
++    case hg_mqtt_tls::Transport::kPublicCa:
++        cfg.broker.address.transport = MQTT_TRANSPORT_OVER_SSL;
++        cfg.broker.verification.crt_bundle_attach = esp_crt_bundle_attach;
++        ESP_LOGW(TAG, "port %d but no pinned certificate: TLS against the public CA bundle", broker_port);
++        break;
++    case hg_mqtt_tls::Transport::kPlain:
++        cfg.broker.address.transport = MQTT_TRANSPORT_OVER_TCP;
++        break;
++    }
++    cfg.broker.address.hostname = target_.c_str();
++    cfg.credentials.client_id = client_id.c_str();
++    cfg.credentials.username = username.c_str();
++    cfg.credentials.authentication.password = password.c_str();
++    cfg.session.keepalive = keep_alive_seconds_;
++
++    mqtt_client_handle_ = esp_mqtt_client_init(&cfg);
++    if (mqtt_client_handle_ == nullptr) return Fail(NetworkError::Timeout());
++    esp_mqtt_client_register_event(
++        mqtt_client_handle_, MQTT_EVENT_ANY,
++        [](void* args, esp_event_base_t base, int32_t id, void* data) {
++            static_cast<HgMqtt*>(args)->MqttEventCallback(base, id, data);
++        },
++        this);
++    esp_mqtt_client_start(mqtt_client_handle_);
++
++    auto bits = xEventGroupWaitBits(event_group_handle_, kConnected | kDisconnected | kError, pdTRUE, pdFALSE,
++                                    pdMS_TO_TICKS(kConnectTimeoutMs));
++    if (bits & kConnected) return {};
++    if (transport == hg_mqtt_tls::Transport::kPinned) hg_hostcache::Invalidate(broker_address);   // maybe the Pi moved
++    if (bits & kError) return std::unexpected(last_error_);
++    if (bits & kDisconnected) return Fail(NetworkError::ServerDisconnected());
++    return Fail(NetworkError::Timeout());
++}
++
++void HgMqtt::MqttEventCallback(esp_event_base_t, int32_t event_id, void* event_data) {
++    auto event = static_cast<esp_mqtt_event_t*>(event_data);
++    switch (event_id) {
++    case MQTT_EVENT_CONNECTED:
++        if (!connected_) {
++            connected_ = true;
++            if (on_connected_callback_) on_connected_callback_();
++        }
++        xEventGroupSetBits(event_group_handle_, kConnected);
++        break;
++    case MQTT_EVENT_DISCONNECTED:
++        if (connected_) {
++            connected_ = false;
++            if (on_disconnected_callback_) on_disconnected_callback_();
++        }
++        xEventGroupSetBits(event_group_handle_, kDisconnected);
++        break;
++    case MQTT_EVENT_DATA: {
++        auto topic = std::string(event->topic, event->topic_len);
++        auto payload = std::string(event->data, event->data_len);
++        if (event->data_len == event->total_data_len) {
++            if (on_message_callback_) on_message_callback_(topic, payload);
++        } else {
++            message_payload_.append(payload);
++            if (message_payload_.size() >= static_cast<size_t>(event->total_data_len) && on_message_callback_) {
++                on_message_callback_(topic, message_payload_);
++                message_payload_.clear();
++            }
++        }
++        break;
++    }
++    case MQTT_EVENT_ERROR: {
++        last_error_ = NetworkError::FromEsp(event->error_handle->esp_tls_last_esp_err);
++        xEventGroupSetBits(event_group_handle_, kError);
++        const char* name = esp_err_to_name(event->error_handle->esp_tls_last_esp_err);
++        ESP_LOGI(TAG, "MQTT error occurred: %s", name);
++        if (on_error_callback_) on_error_callback_(name ? name : "MQTT error");
++        break;
++    }
++    default:
++        break;
++    }
++}
++
++void HgMqtt::Disconnect() {
++    if (mqtt_client_handle_ != nullptr) {
++        esp_mqtt_client_stop(mqtt_client_handle_);
++        esp_mqtt_client_destroy(mqtt_client_handle_);
++        mqtt_client_handle_ = nullptr;
++    }
++    connected_ = false;
++    xEventGroupClearBits(event_group_handle_, kConnected | kDisconnected | kError);
++}
++
++bool HgMqtt::Publish(const std::string topic, const std::string payload, int qos) {
++    if (!connected_) return false;
++    int id = esp_mqtt_client_publish(mqtt_client_handle_, topic.c_str(), payload.data(), payload.size(), qos, 0);
++    return (qos == 0) ? (id == 0) : (id > 0);
++}
++
++bool HgMqtt::Subscribe(const std::string topic, int qos) {
++    if (!connected_) return false;
++    return esp_mqtt_client_subscribe_single(mqtt_client_handle_, topic.c_str(), qos) > 0;
++}
++
++bool HgMqtt::Unsubscribe(const std::string topic) {
++    if (!connected_) return false;
++    return esp_mqtt_client_unsubscribe(mqtt_client_handle_, topic.c_str()) > 0;
++}
++
++bool HgMqtt::IsConnected() { return connected_; }

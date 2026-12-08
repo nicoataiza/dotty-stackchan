@@ -11,6 +11,9 @@ import os
 import stat
 from pathlib import Path
 
+import shutil
+import subprocess
+
 import pytest
 import yaml
 
@@ -103,10 +106,11 @@ def test_main_writes_the_relay_env_private_and_prints_no_key(tmp_path, capsys):
 
 def test_compose_service_publishes_only_the_robot_ports():
     svc = yaml.safe_load((PI / "compose.yml").read_text())["services"]["mqtt-gateway"]
-    assert sorted(svc["ports"]) == ["1883:1883/tcp", "1883:1883/udp"]          # admin API 8007 stays inside
+    assert sorted(svc["ports"]) == ["1883:1883/tcp", "1883:1883/udp", "8883:8883/tcp"]   # admin API 8007 stays inside
     assert "network_mode" not in svc
     assert svc["env_file"] == ["./data/mqtt-gateway.env"]
-    assert svc["volumes"] == ["./mqtt-gateway/mqtt.json:/app/config/mqtt.json:ro"]
+    assert svc["volumes"] == ["./mqtt-gateway/mqtt.json:/app/config/mqtt.json:ro", "./data/stream-tls:/app/tls:ro"]
+    assert "MQTT_TLS_PORT=8883" in svc["environment"]
     assert "host.docker.internal:host-gateway" in svc["extra_hosts"]
     assert svc["restart"] == "unless-stopped"
     assert svc["logging"]["options"] == {"max-size": "10m", "max-file": "3"}   # the SD card never fills
@@ -131,3 +135,49 @@ def test_relay_source_is_pinned_by_commit_and_checksum():
     assert "npm ci --omit=dev" in df and "USER node" in df
     lock = json.loads((PI / "mqtt-gateway" / "package-lock.json").read_text())
     assert lock["lockfileVersion"] >= 2 and "node_modules/ws" in lock["packages"]
+
+
+def test_voice_tls_sends_the_robot_to_the_tls_port_only_when_asked():
+    assert render(VOICE_TRANSPORT="udp", MQTT_SIGNATURE_KEY=KEY)["server"]["mqtt_gateway"] == "pi-name.local:1883"
+    server = render(VOICE_TRANSPORT="udp", VOICE_TLS="true", MQTT_SIGNATURE_KEY=KEY)["server"]
+    assert server["mqtt_gateway"] == "pi-name.local:8883"
+    assert rc.DEFAULTS["VOICE_TLS"] == "false"
+
+
+@pytest.mark.parametrize("extra", [{"VOICE_TLS": "yes", "VOICE_TRANSPORT": "udp"}, {"VOICE_TLS": "true"}])
+def test_voice_tls_refuses_a_bad_value_or_websocket(extra):
+    with pytest.raises(rc.ConfigError):
+        render(MQTT_SIGNATURE_KEY=KEY, **extra)
+
+
+FAKE_APP = """// header
+class MQTTServer {
+    start() {
+        this.mqttServer = net.createServer((socket) => {
+            const connectionId = this.generateNewConnectionId();
+            new MQTTConnection(socket, connectionId, this);
+        });
+
+        this.mqttServer.listen(this.mqttPort, () => {
+            console.warn('x');
+        });
+    }
+}
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_tls_listener_build_step_patches_once_and_refuses_moved_code(tmp_path):
+    script = PI / "mqtt-gateway" / "add-tls-listener.js"
+    app = tmp_path / "app.js"
+    app.write_text(FAKE_APP)
+    assert subprocess.run(["node", str(script), str(app)], capture_output=True).returncode == 0
+    out = app.read_text()
+    assert out.startswith("const fs = require('fs');") and "require('tls').createServer" in out
+    assert "minVersion: 'TLSv1.2'" in out and out.count("new MQTTConnection(socket, connectionId, this);") == 2
+    assert subprocess.run(["node", "--check", str(app)], capture_output=True).returncode == 0
+    assert subprocess.run(["node", str(script), str(app)], capture_output=True).returncode != 0   # anchor now twice
+    app.write_text("// upstream moved\n")
+    assert subprocess.run(["node", str(script), str(app)], capture_output=True).returncode != 0
+    df = (PI / "mqtt-gateway" / "Dockerfile").read_text()
+    assert "RUN node /tmp/add-tls-listener.js app.js" in df
