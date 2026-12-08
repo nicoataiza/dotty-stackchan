@@ -21,6 +21,9 @@ from tests.test_asr_name_corrections import _module
     "Stop listening, please.", "Thanks, bye", "okay bye", "Okay, bye bye Jenny!", "thank you very much, goodbye",
     "Thanks, that's all. Bye!", "talk to you later", "see you next time", "Cheerio",
     "Okay, by Jenny", "by", "by by",   # ASR mishearings of "bye"
+    # 2026-12-09 real turns that did not end before:
+    "I think we're done", "Okay, I'm done guy.", "I'm done for the night.", "thanks and bye",
+    "We are done for today.", "I'm finished", "Let's call it a night, Jenny.", "Let's stop here.",
 ])
 def test_goodbye_phrases_match(text):
     assert _module._is_goodbye(text) is True
@@ -32,6 +35,8 @@ def test_goodbye_phrases_match(text):
     "Jenny", "tell me a story", "good morning", "stop", "that's all wrong", "see you in the mirror",
     "can you say goodbye in French", "goodbye kisses are nice", "don't say goodbye",
     "by the way", "by Jenny the way", "by " * 13,   # longer than the word cap
+    "that's it", "yes that's it", "I think", "for today", "here", "I'm done with this card",
+    "I'm done eating", "we're done with chapter one", "let's stop the timer", "and",
 ])
 def test_non_goodbyes_do_not_match(text):
     assert _module._is_goodbye(text) is False
@@ -110,6 +115,8 @@ def test_soul_tells_jenny_how_to_answer_a_goodbye():
     "That was fun; see you later",
     "Great job today - goodbye",
     "No more questions, that's all for now.",
+    "That's it, thanks and bye.",                       # 2026-12-09 real turns
+    "Uh can we spread? I'm done for the night.",
 ])
 def test_trailing_goodbye_matches(text):
     assert _module._trailing_goodbye(text) is True
@@ -125,6 +132,8 @@ def test_trailing_goodbye_matches(text):
     "I loved the movie, Goodbye Eri.",                  # last phrase is a title, not a goodbye
     "goodbye", "Thanks, bye",                           # whole-utterance goodbyes take the plain path
     "", None, "tell me a story",
+    "Yes, that's it!",                                  # a flashcard answer, not a goodbye
+    "Wait, I think", "O of n, I'm done with this card",
 ])
 def test_trailing_goodbye_does_not_match(text):
     assert _module._trailing_goodbye(text) is False

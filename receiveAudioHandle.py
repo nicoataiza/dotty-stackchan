@@ -347,6 +347,10 @@ _GOODBYE_CORES: frozenset[tuple[str, ...]] = frozenset(
         "talk to you later", "talk to you soon", "catch you later", "talk later",
         "thats all", "that is all", "thats all for now", "thats all for today",
         "that will be all", "thatll be all", "stop listening", "stop listening now",
+        # 2026-12-09, from real turns that did not end ("I think we're done", "I'm done for the night"):
+        "im done", "i am done", "were done", "we are done", "im finished", "i am finished",
+        "lets stop", "lets stop here", "lets call it a night", "lets call it a day", "call it a night",
+        "call it a day",
     )
 )
 # Words that may surround a goodbye without changing it ("okay bye Jenny", "thanks, bye for now").
@@ -355,6 +359,8 @@ _GOODBYE_FILLERS: frozenset[tuple[str, ...]] = frozenset(
         "ok", "okay", "alright", "all right", "well", "so", "right", "um", "uh", "oh", "yeah",
         "thanks", "thank you", "thank you very much", "cheers", "please", "now", "for now",
         "jenny", "jennie", "jenni", "jeni", "dotty", "stackchan", "stack chan", "robot",
+        # 2026-12-09: "thanks and bye", "I think we're done", "done for the night", "I'm done guy" (= bye)
+        "and", "i think", "for today", "for tonight", "for the night", "for the day", "here", "guy", "guys",
     )
 )
 _GOODBYE_MAX_WORDS = 12
