@@ -393,6 +393,33 @@ def _is_goodbye(text: str) -> bool:
     return parse(0, False)
 
 
+# A goodbye can also close a longer utterance as its own last phrase: "I just wanted to check on you,
+# goodbye" (seen 2026-12-08: it went to the brain, which said bye and kept listening). The ASR's
+# punctuation marks the phrase: the text after the last , . ! ? ; : or dash must be a whole goodbye by
+# _is_goodbye, and something must come before it. "How do you say goodbye?", "the movie Goodbye Eri"
+# and "I watched Goodbye Eri, it was sad" stay ordinary conversation.
+_CLAUSE_SPLIT_RE = re.compile(r"[,.!?;:\u2014\u2013\u3002\uff0c\uff01\uff1f]+|\s-\s")
+
+
+def _trailing_goodbye(text: str) -> bool:
+    """True when the utterance is something else followed by a goodbye phrase of its own."""
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(text or "")]
+    clauses = [c for c in clauses if c]
+    if len(clauses) < 2 or not _is_goodbye(clauses[-1]):
+        return False
+    return not _is_goodbye(text)   # a whole-utterance goodbye takes the plain path
+
+
+def _goodbye_after_prompt(text: str) -> str:
+    """The brain's instruction for "<something>, goodbye": answer the rest briefly, then say goodbye."""
+    said = " ".join((text or "").split())[:300]
+    return (
+        f"[GOODBYE] The user said: {said!r} and the conversation ends after your reply. If the first "
+        "part needs a quick answer or a quick action, give it in one short sentence; then add ONE short, "
+        "warm goodbye line that reminds them they can wake you again. Do not ask a question."
+    )
+
+
 GOODBYE_PROMPT = (
     "[GOODBYE] The user just said goodbye, and the conversation ends after your reply. Reply with "
     "ONE short, warm goodbye line (under 12 words) that reminds them they can wake you again "
@@ -1424,6 +1451,13 @@ async def startToChat(conn: "ConnectionHandler", text, injected: bool = False):
         conn.close_after_chat = True
         conn._dotty_goodbye_pending = True
         conn.executor.submit(conn.chat, GOODBYE_PROMPT)
+        return
+
+    if _trailing_goodbye(user_text):
+        conn.logger.bind(tag=TAG).info(f"Goodbye at the end detected: {user_text[:60]}")
+        conn.close_after_chat = True
+        conn._dotty_goodbye_pending = True
+        conn.executor.submit(conn.chat, _goodbye_after_prompt(user_text))
         return
 
     if _is_help_request(user_text):
