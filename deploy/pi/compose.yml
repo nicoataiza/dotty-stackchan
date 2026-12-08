@@ -68,6 +68,7 @@ services:
       - ./data/.config.yaml:/opt/xiaozhi-esp32-server/data/.config.yaml:ro
       - ${MODELS_DIR:?set MODELS_DIR}/sv:/opt/xiaozhi-esp32-server/models/SenseVoiceSmall-onnx:ro
       - ${MODELS_DIR}/piper:/opt/xiaozhi-esp32-server/models/piper:ro
+      - ${MODELS_DIR}/parakeet:/opt/xiaozhi-esp32-server/models/parakeet:ro   # optional (fetch-parakeet.sh, ASR_MODE)
       # providers
       - ../../custom-providers/hermes_voice:/opt/xiaozhi-esp32-server/core/providers/llm/hermes_voice:ro
       - ../../custom-providers/openai_compat:/opt/xiaozhi-esp32-server/core/providers/llm/openai_compat:ro

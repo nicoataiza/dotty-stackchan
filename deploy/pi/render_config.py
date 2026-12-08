@@ -30,7 +30,7 @@ PLACEHOLDER = re.compile(r"\$\{([A-Z0-9_]+)\}")
 FIRMWARES = ("stock", "nous-girl")   # STACKCHAN_FIRMWARE: which robot firmware the LED/head tools address
 LLM_PROVIDERS = ("HermesVoiceLLM", "OpenAICompat")   # selected_module.LLM; OpenAICompat is the rollback
 DEFAULTS = {"TZ": "UTC", "TZ_OFFSET": "auto", "LLM_PROVIDER": "HermesVoiceLLM", "DOTTY_KID_MODE": "false",
-            "STACKCHAN_FIRMWARE": "stock", "VOICE_TRANSPORT": "websocket", "VOICE_TLS": "false"}
+            "STACKCHAN_FIRMWARE": "stock", "VOICE_TRANSPORT": "websocket", "VOICE_TLS": "false", "ASR_MODE": "sensevoice"}
 TZ_OFFSET_RE = re.compile(r"[+-]?\d{1,2}(\.\d+)?")
 BOOL_WORDS = {"true", "false", "1", "0", "yes", "no", "on", "off"}
 # Secrets handed to the xiaozhi container (and nothing else from the Hermes profile .env).
@@ -92,6 +92,8 @@ def validate(values: dict[str, str]) -> None:
     transport = values.get("VOICE_TRANSPORT", "websocket")
     if transport not in TRANSPORTS:
         raise ConfigError(f"VOICE_TRANSPORT must be one of {', '.join(TRANSPORTS)}")
+    if values.get("ASR_MODE", "sensevoice") not in ("sensevoice", "shadow", "parakeet"):
+        raise ConfigError("ASR_MODE must be sensevoice, shadow or parakeet")
     voice_tls = values.get("VOICE_TLS", "false")
     if voice_tls not in ("true", "false"):
         raise ConfigError("VOICE_TLS must be true or false")
@@ -144,6 +146,7 @@ def substitute(node, values: dict[str, str]):
 
 
 def render(template_text: str, values: dict[str, str]) -> str:
+    values = {**DEFAULTS, **values}   # a setting added later (e.g. ASR_MODE) has its default even if .env predates it
     validate(values)
     tree = substitute(yaml.safe_load(template_text), values)
     if values.get("VOICE_TRANSPORT") == "udp":
