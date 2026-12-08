@@ -29,6 +29,7 @@ import asyncio
 import importlib
 import json
 import logging
+import math
 import os
 import secrets
 import sys
@@ -285,16 +286,58 @@ def _live_context(status: dict | None, now: float | None = None) -> dict:
             "ended_badly": any(w in (status.get("ended") or "") for w in _BAD_ENDS)}
 
 
+# Auto-reconnect (2026-12-08). Her firmware ends the stream after any 2 s WiFi stall and does not retry, and on the
+# home 2.4 GHz link stalls come in bursts. While a viewer has the camera open (Open camera pressed, no Exit, session
+# time left) and a stream that was live ended badly, the card asks her to stream again, at most every
+# LIVE_RETRY_GAP_S and LIVE_RETRY_MAX times a session. A stop by Exit, time up or a conversation is never retried.
+LIVE_RETRY_GAP_S = 8.0
+LIVE_RETRY_MAX = 15
+_live_session: dict[str, float] = {"until": 0.0, "retries": 0, "last": 0.0, "seen_live": 0}
+
+
+def _live_opened(now: float) -> None:
+    _live_session.update(until=now + LIVE_MINUTES * 60, retries=0, last=now, seen_live=0)
+
+
+def _live_closed() -> None:
+    _live_session.update(until=0.0, seen_live=0)
+
+
+def _should_reconnect(ctx: dict, now: float) -> bool:
+    return bool(ctx.get("reachable") and not ctx.get("active") and not ctx.get("waking") and ctx.get("ended_badly")
+                and _live_session["seen_live"] and now < _live_session["until"]
+                and _live_session["retries"] < LIVE_RETRY_MAX and now - _live_session["last"] >= LIVE_RETRY_GAP_S)
+
+
 @router.get("/live", response_class=HTMLResponse, include_in_schema=False)
 async def live_card(request: Request, waiting: str = "", error: str = "") -> Any:
     """The Camera app. ``waiting=1`` is the page polling after Open camera: when the sink no longer holds a wake
-    request and no stream runs, she did not start, and the card says so instead of going back to Ready silently."""
+    request and no stream runs, she did not start, and the card says so instead of going back to Ready silently.
+    A stream that stalled while the camera is open is restarted here (see _should_reconnect)."""
     ctx = _live_context(await asyncio.to_thread(_live_status))
+    now = time.time()
+    reconnecting = 0
+    if ctx.get("active"):
+        _live_session["seen_live"] = 1
+    elif not _kid_mode_on() and _should_reconnect(ctx, now):
+        _live_session["retries"] += 1
+        _live_session["last"] = now
+        reconnecting = int(_live_session["retries"])
+        minutes = max(1, math.ceil((_live_session["until"] - now) / 60))
+        result = await asyncio.to_thread(_robot_tools().camera_stream, True, minutes, 6.0, False)
+        log.info("camera: stream ended (%s); reconnect %d/%d %s", ctx.get("ended"), reconnecting, LIVE_RETRY_MAX,
+                 "requested" if result.get("ok") else f"refused: {result.get('say')}")
+        ctx = _live_context(await asyncio.to_thread(_live_status))
+    elif waiting == "1" and int(_live_session["retries"]) and now < _live_session["until"] \
+            and _live_session["retries"] < LIVE_RETRY_MAX and ctx.get("ended_badly") and not ctx.get("active"):
+        reconnecting = int(_live_session["retries"])     # between tries: keep saying "reconnecting", not "failed"
     sink_kid = ctx.pop("kid_mode", False)
     kid = _kid_mode_on() or sink_kid
-    failed = waiting == "1" and ctx["reachable"] and not ctx["active"] and not ctx.get("waking")
+    failed = waiting == "1" and not reconnecting and ctx["reachable"] and not ctx["active"] and not ctx.get("waking")
+    if reconnecting and not ctx["active"]:
+        ctx["waking"] = True                              # the card polls until she is back
     return _render(request, "live.html", kid_mode=kid, minutes=LIVE_MINUTES, stamp=time.time(),
-                   failed=failed, error=error, **ctx)
+                   failed=failed, error=error, reconnecting=reconnecting, retry_max=LIVE_RETRY_MAX, **ctx)
 
 
 @router.get("/live/status", response_class=HTMLResponse, include_in_schema=False)
@@ -317,6 +360,10 @@ async def live_action(request: Request, on: str = Form("")) -> Any:
         return await live_card(request)          # the card itself says Kid Mode
     # wait=False: the request is placed (and sent at once if she is mid-conversation); an idle robot picks it up
     # from her next poll (~5 s), so the card shows "Waking up" and polls the sink's status instead of blocking here.
+    if start:
+        _live_opened(time.time())
+    else:
+        _live_closed()
     result = await asyncio.to_thread(_robot_tools().camera_stream, start, LIVE_MINUTES, 6.0, False)
     if not result["ok"]:
         data = result["data"]
