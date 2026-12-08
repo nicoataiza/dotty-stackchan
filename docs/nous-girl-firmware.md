@@ -933,3 +933,38 @@ uv run --with esptool deploy/robot/flash_firmware.py --restore ~/stackchan-robot
 ```
 
 Check after flashing: the camera survives a few-second stall (the dashboard's fps dips, the picture continues); her serial log shows no `HgLinkWatch` line while the link is fine; robot health RAM stays near the 55-65 KB she had before.
+
+### 17j. Camera frames over UDP (`cam-udp.patch`, `jenny-camudp-run1`)
+
+On TCP one lost Wi-Fi packet held back every later frame until she resent it, and her resend wait doubles each time:
+on 2026-12-08 the stream still ended after a stall of more than 6 s (23:39:14), even with link-resilience's deadline.
+With this patch (applied after `link-resilience.patch`, only with it; `--no-cam-udp-patch` leaves it out, i.e.
+`jenny-link-run1`) she adds `X-HG-Transport: udp` to her TLS upload. A Pi that agrees (`vision_sink.py`, "Frames over
+UDP") answers first with `U <port> <session> <key>`: a fresh AES-256 key for this stream, inside the pinned TLS link. She
+imports it into PSA (the line is wiped), and sends each frame as datagrams of at most 1230 bytes to the Pi's UDP port 8444:
+
+    "HGV1" | session | frame number | part | parts | AES-256-GCM(part) + tag     (nonce from the header, header = AAD)
+
+A datagram the Wi-Fi stack cannot take now is dropped (`MSG_DONTWAIT`), never waited for; the Pi drops any frame with a
+missing part, and anything that does not authenticate. Head moves, the stop and the end stay on the TLS link. The Pi ends a
+UDP stream after 20 s with no complete frame (a stall alone no longer ends it). An older Pi never sends `U`: after 3 s she
+streams over TLS as before. Same protection as before: nobody else on the Wi-Fi can read, forge or replay frames.
+Pure rules in `hg_stream_logic.h` (`ParseUdpLine`, `PackUdpHeader`, `UdpNonce`, `UdpParts`, `ReplyReader::TakeUdp`), host
+test `host-tests/test_hg_cam_udp.cc` (ASan/UBSan; `tests/test_cam_udp_patch.py` also checks its bytes against the Pi's).
+
+Image `jenny-camudp-run1` = `jenny-link-run1` + `cam-udp.patch`. In `~/stackchan-fw-build/out/jenny-camudp-run1/`:
+`SHA256SUMS` sha256 `ba19f65ab035f84b801d3d27e0f0c6eff5ee8ccc06ad39b7d012756dbcc560c3`, `xiaozhi.bin` sha256
+`042931e88f63cf04b54942b5a4c948c7a07381c85ebcd1fa6c263dbfb863c28a`, app partition 5% free, no compiler warnings in the
+changed files. The tree `build.sh --prepare-only` makes from pristine dj7 is identical to the one built.
+
+```bash
+uv run --with esptool deploy/robot/flash_firmware.py --plan --images ~/stackchan-fw-build/out/jenny-camudp-run1
+uv run --with esptool deploy/robot/flash_firmware.py --update --backup-now \
+  --images ~/stackchan-fw-build/out/jenny-camudp-run1 \
+  --expect-sums-sha256 ba19f65ab035f84b801d3d27e0f0c6eff5ee8ccc06ad39b7d012756dbcc560c3
+uv run --with esptool deploy/robot/flash_firmware.py --restore ~/stackchan-robot-backup/<timestamp>   # rollback
+```
+
+Check after flashing: her log says `streaming encrypted UDP frames (control over TLS)` and every 10 s
+`frame N over UDP, M datagrams dropped so far`; the Pi logs `camera stream: started by ... (frames over UDP)`; during a
+Wi-Fi stall the dashboard picture pauses and carries on instead of the stream ending.

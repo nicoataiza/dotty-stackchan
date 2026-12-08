@@ -84,7 +84,8 @@ jobs:
             'httpx>=0.27,<1' \
             'icalendar>=6,<8' \
             'recurring-ical-events>=3,<4' \
-            'anki>=25,<27'
+            'anki>=25,<27' \
+            'cryptography>=42,<47'
       - name: Run bridge + provider + hermes-mcp unit tests
         run: |
           pytest tests/ custom-providers/pi_voice/tests/ custom-providers/hermes_voice/tests/ \

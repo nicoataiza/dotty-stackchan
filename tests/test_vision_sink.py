@@ -682,3 +682,181 @@ def test_a_stalled_link_ends_the_stream_quickly(sink_mod, no_kid_mode, monkeypat
     status, body = run(push(h, gen))
     assert "stalled" in body["ended"] and body["lines"][0] == "S" and h.frames.status()["active"] is False
     assert "stalled" in h.frames.status()["ended"]
+
+
+# --- frames over UDP (cam-udp.patch, 2026-12-08) ---------------------------------------------
+
+def udp_datagrams(mod, session: int, key: bytes, frame: int, jpeg: bytes, part_bytes: int | None = None):
+    """What her firmware sends for one frame (hg_stream::PackUdpHeader + AES-256-GCM)."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    size = part_bytes or mod.UDP_PART_BYTES
+    chunks = [jpeg[i:i + size] for i in range(0, len(jpeg), size)] or [b""]
+    out = []
+    for i, chunk in enumerate(chunks):
+        header = mod.UDP_HEADER.pack(mod.UDP_MAGIC, session, frame, i, len(chunks))
+        out.append(header + AESGCM(key).encrypt(header[4:] + b"\0\0", chunk, header))
+    return out
+
+
+def big_jpeg(n: int, tag: int = 0) -> bytes:
+    return b"\xff\xd8\xff\xe0" + bytes([tag]) * n + b"\xff\xd9"
+
+
+def test_udp_assembler_rebuilds_frames_in_any_part_order(sink_mod):
+    got = []
+    a = sink_mod.UdpFrameAssembler(7, b"k" * 32, got.append)
+    jpeg = big_jpeg(3000)
+    parts = udp_datagrams(sink_mod, 7, b"k" * 32, 1, jpeg)
+    assert len(parts) == 3
+    assert not a.datagram(parts[2]) and not a.datagram(parts[0]) and a.datagram(parts[1])
+    assert got == [jpeg] and a.last_frame == 1 and a.dropped == 0
+
+
+def test_udp_frame_missing_a_part_is_dropped_and_the_next_frame_still_shows(sink_mod):
+    got = []
+    a = sink_mod.UdpFrameAssembler(7, b"k" * 32, got.append)
+    f1, f2 = big_jpeg(2500, 1), big_jpeg(2500, 2)
+    p1, p2 = udp_datagrams(sink_mod, 7, b"k" * 32, 1, f1), udp_datagrams(sink_mod, 7, b"k" * 32, 2, f2)
+    a.datagram(p1[0])                                   # frame 1 loses its other parts on the Wi-Fi
+    for d in p2:
+        a.datagram(d)
+    assert got == [f2]
+    for d in p1[1:]:                                    # frame 1's parts arriving late are not shown (older)
+        assert not a.datagram(d)
+    assert got == [f2]
+
+
+def test_udp_refuses_forged_tampered_replayed_and_foreign_datagrams(sink_mod):
+    got = []
+    key = b"k" * 32
+    a = sink_mod.UdpFrameAssembler(7, key, got.append)
+    good = udp_datagrams(sink_mod, 7, key, 5, JPEG)[0]
+    flipped = good[:-1] + bytes([good[-1] ^ 1])
+    moved = sink_mod.UDP_HEADER.pack(sink_mod.UDP_MAGIC, 7, 6, 0, 1) + good[sink_mod.UDP_HEADER.size:]  # other frame no.
+    wrong_key = udp_datagrams(sink_mod, 7, b"x" * 32, 5, JPEG)[0]
+    other_session = udp_datagrams(sink_mod, 8, key, 5, JPEG)[0]
+    for bad in (flipped, moved, wrong_key, other_session, b"HGV1" + b"\0" * 10, b"junk", good[:20]):
+        assert not a.datagram(bad)
+    assert got == [] and a.dropped == 7
+    assert a.datagram(good) and got == [JPEG]
+    assert not a.datagram(good) and got == [JPEG]      # a replay of the same frame is not shown again
+
+
+def test_udp_caps_pending_frames_and_frame_size(sink_mod, monkeypatch):
+    got = []
+    key = b"k" * 32
+    a = sink_mod.UdpFrameAssembler(7, key, got.append)
+    for f in range(1, 10):                              # many first parts, never completed: memory stays bounded
+        a.datagram(udp_datagrams(sink_mod, 7, key, f, big_jpeg(2500, f))[0])
+    assert len(a._pending) == sink_mod.UDP_PENDING_FRAMES
+    monkeypatch.setattr(sink_mod, "MAX_FRAME_BYTES", 2000)
+    for d in udp_datagrams(sink_mod, 7, key, 20, big_jpeg(2500)):
+        a.datagram(d)
+    assert got == []
+
+
+def test_udp_server_routes_by_session_and_forgets_removed_streams(sink_mod):
+    srv = sink_mod.UdpFrameServer()
+    got = []
+    session, key, stream = srv.add(got.append)
+    assert len(key) == 32 and session != 0 and srv.streams[session] is stream
+    for d in udp_datagrams(sink_mod, session, key, 1, JPEG):
+        srv.datagram_received(d, ("192.0.2.1", 5000))
+    assert got == [JPEG]
+    srv.remove(session)
+    for d in udp_datagrams(sink_mod, session, key, 2, JPEG):
+        srv.datagram_received(d, ("192.0.2.1", 5000))
+    assert got == [JPEG]
+    srv.datagram_received(b"nope", ("192.0.2.1", 5000))      # not ours: ignored
+
+
+async def raw_upload(c, headers):
+    """Opens the upload the way her firmware does: a raw chunked POST whose reply is read while the body stays open."""
+    reader, writer = await asyncio.open_connection(c.server.host, c.server.port)
+    head = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+    writer.write(f"POST /mcp/vision/stream HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n{head}\r\n".encode())
+    await writer.drain()
+    while (await reader.readline()) not in (b"\r\n", b""):
+        pass                                              # the reply's status line and headers
+    return reader, writer
+
+
+async def reply_lines(reader, until=None, timeout=5.0):
+    """The reply body's text lines (chunk-size lines skipped), up to the line ``until`` or the end."""
+    lines = []
+    while True:
+        raw = await asyncio.wait_for(reader.readline(), timeout)
+        if not raw:
+            return lines
+        text = raw.decode().strip()
+        if not text or all(ch in "0123456789abcdef" for ch in text):
+            continue
+        lines.append(text)
+        if until is not None and text.startswith(until):
+            return lines
+
+
+def end_body(writer):
+    tail = f"--{BOUNDARY}--\r\n".encode()
+    writer.write(f"{len(tail):x}\r\n".encode() + tail + b"\r\n0\r\n\r\n")
+
+
+def test_stream_in_udp_mode_hands_the_key_over_tls_and_takes_udp_frames(sink_mod, no_kid_mode):
+    """The whole path: she asks for UDP on the (TLS) upload, the first reply line carries the port, session and key, her
+    frames arrive as datagrams, and the stream ends when she closes the upload."""
+    h = sink_mod.VisionSinkHandler({})
+    h.stream_udp_port = 0                                 # any free port for the test
+    h.stream_tls_only = False
+    f1, f2 = big_jpeg(3000, 1), big_jpeg(100, 2)
+
+    async def full():
+        async with stream_client(h) as c:
+            reader, writer = await raw_upload(c, {**robot_headers(), "X-HG-Transport": "udp"})
+            (first,) = await reply_lines(reader, until="U ")
+            tag, port, session_hex, key_hex = first.split()
+            assert int(port) == h.udp_port and len(key_hex) == 64
+            transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+                asyncio.DatagramProtocol, remote_addr=("127.0.0.1", int(port)))
+            for n, jpeg in ((1, f1), (2, f2)):
+                for d in udp_datagrams(sink_mod, int(session_hex, 16), bytes.fromhex(key_hex), n, jpeg):
+                    transport.sendto(d)
+            for _ in range(100):
+                if h.frames.frames == 2:
+                    break
+                await asyncio.sleep(0.02)
+            transport.close()
+            end_body(writer)
+            rest = await reply_lines(reader, until="E ")
+            writer.close()
+            return rest
+
+    rest = run(full())
+    assert h.frames.frames == 2 and h.frames.latest() == (f2, 2)
+    assert "E the robot ended it" in rest
+    assert h.udp.streams == {}                            # the session (and its key) is gone
+
+
+def test_stream_without_the_udp_header_still_takes_tls_frames(sink_mod, no_kid_mode):
+    h = sink_mod.VisionSinkHandler({})
+    h.stream_udp_port = 0
+    status, body = run(push(h, frames_then_end(JPEG)))
+    assert status == 200 and body["frames"] == 1 and not any(ln.startswith("U ") for ln in body["lines"])
+    assert h.udp is None                                  # the UDP port is opened only when a robot asks for it
+
+
+def test_udp_stream_ends_when_no_frame_completes_in_time(sink_mod, no_kid_mode, monkeypatch):
+    monkeypatch.setattr(sink_mod, "UDP_GAP_TIMEOUT_S", 0.3)
+    h = sink_mod.VisionSinkHandler({})
+    h.stream_udp_port = 0
+    h.stream_tls_only = False
+
+    async def go():
+        async with stream_client(h) as c:
+            reader, writer = await raw_upload(c, {**robot_headers(), "X-HG-Transport": "udp"})
+            lines = await reply_lines(reader, until="E ")
+            writer.close()
+            return lines
+
+    lines = run(go())
+    assert lines[0].startswith("U ") and "S" in lines and lines[-1] == "E no frames for 0 s"
+    assert h.frames.status()["active"] is False and h.udp.streams == {}
