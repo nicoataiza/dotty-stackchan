@@ -741,6 +741,37 @@ def _submit_chat(conn: "ConnectionHandler", text: str) -> None:
     conn.executor.submit(conn.chat, _with_room_view_marker(conn, text))
 
 
+# ---------- Thinking filler ----------
+# The TTS provider (piper_local + filler.py) can play a pre-rendered "Hmm..." when the reply is slow
+# to start. This decides which turns are worth it; the timer, the abort check and the one-shot rule
+# live in the provider. Greeting-only utterances ("hey Dotty", "good morning") are skipped, since
+# "Good question..." before "How can I help?" is wrong; so are injected (server-originated) turns
+# and bracketed server markers ([STATE_WAKE], [GOODBYE], ...).
+_GREETING_WORDS = frozenset({
+    "hi", "hello", "hey", "hiya", "yo", "ok", "okay", "there", "you", "again", "please",
+    "good", "morning", "afternoon", "evening", "night", "dotty", "jenny", "stackchan", "stack", "chan",
+})
+
+
+def _wants_thinking_filler(text: str, injected: bool) -> bool:
+    text = text.strip()
+    if injected or not text or text.startswith("["):
+        return False
+    words = re.findall(r"[a-z']+", text.lower())
+    return bool(words) and not all(word in _GREETING_WORDS for word in words)
+
+
+def _arm_thinking_filler(conn: "ConnectionHandler") -> None:
+    """Start the provider's filler timer, if the TTS has one. Never raises into the turn."""
+    filler = getattr(getattr(conn, "tts", None), "thinking_filler", None)
+    if filler is None:
+        return
+    try:
+        filler.arm()
+    except Exception:  # a filler must never break a voice turn
+        conn.logger.bind(tag=TAG).warning("thinking filler could not be armed")
+
+
 # ---------- Dance / singing mode ----------
 # Singing and dancing are unified — both route to _handle_dance(), which plays
 # the choreography and (if a matching audio_file exists in DANCE_REGISTRY)
@@ -1419,6 +1450,8 @@ async def startToChat(conn: "ConnectionHandler", text, injected: bool = False):
         await _handle_dance(conn, dance_name)
         return
 
+    if _wants_thinking_filler(user_text, injected):
+        _arm_thinking_filler(conn)
     _submit_chat(conn, actual_text)
 
 

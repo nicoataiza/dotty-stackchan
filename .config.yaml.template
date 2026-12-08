@@ -113,6 +113,12 @@ TTS:
     model_path: /opt/xiaozhi-esp32-server/models/piper/en_GB-cori-medium.onnx
     config_path: /opt/xiaozhi-esp32-server/models/piper/en_GB-cori-medium.onnx.json
     output_dir: tmp/
+    # Thinking filler: when the reply has not started `delay_ms` after your words reach the LLM, play one
+    # pre-rendered phrase so the robot sounds responsive. Fast replies never hear it. (filler.py)
+    filler:
+      enabled: true
+      delay_ms: 600
+      phrases: ["Hmm...", "Let me think...", "One sec...", "Good question..."]
 
 LLM:
   # PiVoiceLLM — routes voice turns to the `dotty-pi` container via

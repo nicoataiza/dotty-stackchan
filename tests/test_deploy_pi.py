@@ -43,6 +43,27 @@ def mode(p):
 
 # ---- render_config -------------------------------------------------------------------
 
+def test_templates_ship_the_thinking_filler_defaults():
+    """Both templates carry the filler block, and it parses to exactly the module's defaults."""
+    spec = importlib.util.spec_from_file_location("piper_filler_cfg", ROOT / "custom-providers" / "piper_local" / "filler.py")
+    filler = importlib.util.module_from_spec(spec)
+    sys.modules["piper_filler_cfg"] = filler
+    spec.loader.exec_module(filler)
+    rendered = yaml.safe_load(rc.render((PI / "config.template.yaml").read_text(), VALUES))
+    root = yaml.safe_load((ROOT / ".config.yaml.template").read_text())
+    for cfg in (rendered, root):
+        raw = cfg["TTS"]["LocalPiper"]["filler"]
+        assert raw == {"enabled": True, "delay_ms": 600, "phrases": list(filler.DEFAULT_PHRASES)}
+        parsed = filler.parse_config(raw)
+        assert (parsed.enabled, parsed.delay_s, parsed.phrases) == (True, 0.6, filler.DEFAULT_PHRASES)
+
+
+def test_compose_files_mount_the_filler_helper_next_to_piper_local():
+    mount = "custom-providers/piper_local/filler.py:/opt/xiaozhi-esp32-server/core/providers/tts/piper_filler.py:ro"
+    for name in ("deploy/pi/compose.yml", "docker-compose.yml.template", "compose.all-in-one.yml"):
+        assert mount in (ROOT / name).read_text(), name
+
+
 def test_render_selects_the_pi_stack_and_fills_placeholders():
     cfg = yaml.safe_load(rc.render((PI / "config.template.yaml").read_text(), VALUES))
     sel = cfg["selected_module"]

@@ -222,6 +222,7 @@ Container volume mounts for `xiaozhi-esp32-server`:
 | `custom-providers/edge_stream/edge_stream.py` | `/opt/xiaozhi-esp32-server/core/providers/tts/edge_stream.py` | Streaming EdgeTTS provider (file mount) |
 | `custom-providers/piper_local/piper_local.py` | `/opt/xiaozhi-esp32-server/core/providers/tts/piper_local.py` | Local Piper TTS provider (file mount) |
 | `custom-providers/piper_local/clause_chunker.py` | `/opt/xiaozhi-esp32-server/core/providers/tts/clause_chunker.py` | Clause-first chunking helper used by `piper_local.py` (file mount) |
+| `custom-providers/piper_local/filler.py` | `/opt/xiaozhi-esp32-server/core/providers/tts/piper_filler.py` | Thinking-filler timer and clip cache used by `piper_local.py` (file mount) |
 | `custom-providers/asr/fun_local.py` | `/opt/xiaozhi-esp32-server/core/providers/asr/fun_local.py` | Patched FunASR — adds `language` config key so SenseVoiceSmall can be pinned to English |
 
 The full file inventory lives in [architecture.md](./architecture.md#deployment-files-this-repo).

@@ -39,6 +39,10 @@ def _load_provider():
     spec = importlib.util.spec_from_file_location("clause_chunker_t", PROVIDERS / "clause_chunker.py")
     chunker = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(chunker)
+    spec = importlib.util.spec_from_file_location("piper_filler_pcl", PROVIDERS / "filler.py")
+    filler = importlib.util.module_from_spec(spec)
+    sys.modules["piper_filler_pcl"] = filler   # dataclasses look their module up here
+    spec.loader.exec_module(filler)
     stubs = {
         "numpy": _mod("numpy"),
         "scipy": _mod("scipy", signal=_mod("scipy.signal")),
@@ -56,6 +60,7 @@ def _load_provider():
         "core.providers.tts.dto.dto": _mod(
             "core.providers.tts.dto.dto", ContentType=_Enum, InterfaceType=_Enum, SentenceType=_Enum),
         "core.providers.tts.piper_clause_chunker": chunker,
+        "core.providers.tts.piper_filler": filler,
         "core.utils": _mod("core.utils", opus_encoder_utils=object,
                            textUtils=_mod("textUtils", get_string_no_punctuation_or_emoji=_strip)),
         "core.utils.tts": _mod("core.utils.tts", MarkdownCleaner=object),
