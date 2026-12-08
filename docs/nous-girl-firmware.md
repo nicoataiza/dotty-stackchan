@@ -988,3 +988,20 @@ Image `jenny-vtls-run1` = `jenny-camudp-run1` + `voice-tls.patch`, `SHA256SUMS` 
 (backup `~/stackchan-robot-backup/20261209-004312`). On plain 1883 it connected as before. With `VOICE_TLS=true` her
 first TLS attempt after boot timed out on a weak link (-69 dBm; the same boot phase where her plain-HTTP OTA check had
 timed out on the previous boot); the client's own retry connected, and the relay showed her session on 8883.
+
+### 17l. A bus error no longer reboots her (`i2c-no-abort.patch`, `jenny-i2c-run1`)
+
+2026-12-09 01:23 she rebooted mid-conversation: the status bar's battery read (`Axp2101::IsCharging` ->
+`I2cDevice::ReadReg`) timed out after 100 ms and `ESP_ERROR_CHECK` called `abort()`. This patch (applied last;
+`--no-i2c-no-abort-patch` leaves it out, i.e. `jenny-vtls-run1`) makes `ReadReg`, `ReadRegs`, `WriteReg` and
+`WriteRegs` in `boards/common/i2c_device.cc` try 3 times with a 200 ms timeout. If all three fail, the error is logged
+(`I2cDevice: read 0x.. reg 0x.. failed after 3 tries`; the first 5 failures, then 1 in 100) and she carries on: a
+failed read returns zeros (for the battery: "not charging" for one status refresh). Rule in `i2c_retry_logic.h`, host
+test `host-tests/test_i2c_retry.cc`, `tests/test_i2c_no_abort_patch.py`.
+
+Image `jenny-i2c-run1` = `jenny-vtls-run1` + this patch, `SHA256SUMS` sha256
+`f4f2159224fe7f7b31a048549cace661b8a42ff094b7207696d16a117ada4bcb`, `xiaozhi.bin` sha256
+`6f92e092f2bd30325ca2a27ab66b42cdaa2809eb9adb832150f598b3bfa66af1`. Flashed 2026-12-09 01:44 (backup
+`~/stackchan-robot-backup/20261209-014406`); booted cleanly, voice control reconnected over TLS (first attempt after
+boot timed out, the retry connected; seen on both TLS boots so far).
+

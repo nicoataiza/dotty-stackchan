@@ -1,0 +1,115 @@
+diff --git a/main/boards/common/i2c_device.cc b/main/boards/common/i2c_device.cc
+index d5b79c5..cd8ae5a 100644
+--- a/main/boards/common/i2c_device.cc
++++ b/main/boards/common/i2c_device.cc
+@@ -1,11 +1,29 @@
+ #include "i2c_device.h"
+ 
+ #include <esp_log.h>
++#include <atomic>
++
++#include "i2c_retry_logic.h"   // i2c-no-abort.patch
+ #include <stdlib.h>
+ #include <string.h>
+ 
+ #define TAG "I2cDevice"
+ 
++// i2c-no-abort.patch: a bus error is retried, then logged and survived (a read yields zeros) - never abort().
++namespace {
++std::atomic<uint32_t> g_failures{0};
++
++esp_err_t Survive(const char* what, uint8_t addr, uint8_t reg, esp_err_t err) {
++    if (err == ESP_OK) return err;
++    const uint32_t n = ++g_failures;
++    if (i2c_retry::ShouldLog(n)) {
++        ESP_LOGW(TAG, "%s 0x%02x reg 0x%02x failed after %d tries: %s (bus failures so far: %u)", what, addr, reg,
++                 i2c_retry::kAttempts, esp_err_to_name(err), (unsigned)n);
++    }
++    return err;
++}
++}  // namespace
++
+ I2cDevice::I2cDevice(i2c_master_bus_handle_t i2c_bus, uint8_t addr)
+     : i2c_bus_(i2c_bus), device_address_(addr) {
+     i2c_device_config_t i2c_device_cfg = {
+@@ -24,7 +42,9 @@ I2cDevice::I2cDevice(i2c_master_bus_handle_t i2c_bus, uint8_t addr)
+ 
+ void I2cDevice::WriteReg(uint8_t reg, uint8_t value) {
+     uint8_t buffer[2] = {reg, value};
+-    ESP_ERROR_CHECK(i2c_master_transmit(i2c_device_, buffer, 2, 100));
++    Survive("write", device_address_, reg, i2c_retry::WithRetry([&] {
++        return (int)i2c_master_transmit(i2c_device_, buffer, 2, i2c_retry::kTimeoutMs);
++    }));
+ }
+ 
+ void I2cDevice::WriteRegs(uint8_t reg, const uint8_t* buffer, size_t length) {
+@@ -34,18 +54,28 @@ void I2cDevice::WriteRegs(uint8_t reg, const uint8_t* buffer, size_t length) {
+     }
+     tx[0] = reg;
+     memcpy(tx + 1, buffer, length);
+-    ESP_ERROR_CHECK(i2c_master_transmit(i2c_device_, tx, length + 1, 100));
++    Survive("write", device_address_, reg, i2c_retry::WithRetry([&] {
++        return (int)i2c_master_transmit(i2c_device_, tx, length + 1, i2c_retry::kTimeoutMs);
++    }));
+     free(tx);
+ }
+ 
+ uint8_t I2cDevice::ReadReg(uint8_t reg) {
+-    uint8_t buffer[1];
+-    ESP_ERROR_CHECK(i2c_master_transmit_receive(i2c_device_, &reg, 1, buffer, 1, 100));
++    uint8_t buffer[1] = {0};
++    if (Survive("read", device_address_, reg, i2c_retry::WithRetry([&] {
++            return (int)i2c_master_transmit_receive(i2c_device_, &reg, 1, buffer, 1, i2c_retry::kTimeoutMs);
++        })) != ESP_OK) {
++        return 0;
++    }
+     return buffer[0];
+ }
+ 
+ void I2cDevice::ReadRegs(uint8_t reg, uint8_t* buffer, size_t length) {
+-    ESP_ERROR_CHECK(i2c_master_transmit_receive(i2c_device_, &reg, 1, buffer, length, 100));
++    if (Survive("read", device_address_, reg, i2c_retry::WithRetry([&] {
++            return (int)i2c_master_transmit_receive(i2c_device_, &reg, 1, buffer, length, i2c_retry::kTimeoutMs);
++        })) != ESP_OK) {
++        memset(buffer, 0, length);
++    }
+ }
+ 
+ // ★ 不 abort 的版本（★ 修「I2C 偶发失败 ⇒ abort ⇒ 设备重启」）
+diff --git a/main/boards/common/i2c_retry_logic.h b/main/boards/common/i2c_retry_logic.h
+new file mode 100644
+index 0000000..e4f0a43
+--- /dev/null
++++ b/main/boards/common/i2c_retry_logic.h
+@@ -0,0 +1,31 @@
++// i2c-no-abort.patch: retry rule for the shared I2C bus. Pure (host-tested by test_i2c_retry.cc).
++// A single timed-out read (bus busy, a glitch) used to abort() the whole robot via ESP_ERROR_CHECK; seen 2026-12-09
++// 01:23 in the battery status read mid-conversation. Now: a few tries, then the caller degrades instead of rebooting.
++// AI-drafted (Claude Opus 5.5); human review pending.
++#pragma once
++
++#include <cstdint>
++
++namespace i2c_retry {
++
++constexpr int kAttempts = 3;        // first try + 2 retries
++constexpr int kTimeoutMs = 200;     // per try (the fork's TryReadRegs found 100 ms too short while a GIF decodes)
++
++// Runs op() up to kAttempts times; returns the last result (0 = success, like esp_err_t ESP_OK).
++template <typename Op>
++int WithRetry(Op op, int* tries_used = nullptr) {
++    int err = -1;
++    int n = 0;
++    while (n < kAttempts) {
++        ++n;
++        err = op();
++        if (err == 0) break;
++    }
++    if (tries_used != nullptr) *tries_used = n;
++    return err;
++}
++
++// Log the first few failures, then one in every 100, so a sick bus cannot flood the log.
++inline bool ShouldLog(uint32_t failures) { return failures <= 5 || failures % 100 == 0; }
++
++}  // namespace i2c_retry
