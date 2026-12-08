@@ -17,7 +17,12 @@ Goal: the Pi (voice server and dashboard) and the robot work at any venue with n
 
 Deviations from the planned test: the router was not unplugged. Its 5 GHz network stayed up, so the Pi was moved by hand
 (`sudo nmcli connection up <hotspot>`), because NetworkManager does not leave a working network for a lower-priority one.
-Only the robot's move was automatic. The return leg (router back, hotspot off) was not run.
+Only the robot's move was automatic.
+
+Return leg (17:47, home 2.4 GHz back on, hotspot switched off): both devices noticed at 17:47:18 and rejoined home on
+their own, with no commands: the Pi at 17:47:36 (home 5 GHz), the robot at 17:47:40 (full scan, home 2.4 GHz,
+-64 dBm). After a restart she checked in with the Pi at 17:48:45. On the home 2.4 GHz network (channel 2) pings to
+her took 134-324 ms, against 22-100 ms on the hotspot.
 
 Two things learned:
 - **The robot sticks to her last network.** At boot she first scans only the channel she last used, and joins her old
