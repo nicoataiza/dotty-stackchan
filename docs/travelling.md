@@ -38,6 +38,8 @@ Add WiFi results, one row per device:
 
 Constraints: the robot is **2.4 GHz only** (on an iPhone turn on "Maximise Compatibility"). Add WiFi never overwrites the network a device is currently on.
 
+**The network name must match exactly**, byte for byte. An iPhone's hotspot is named after the phone, and the default name uses a curly apostrophe (`Name’s iPhone`) that a computer keyboard cannot type: a name typed as `Name's iPhone` saves fine and then never matches. Easiest fix: rename the phone without an apostrophe (Settings > General > About > Name, e.g. `Name-iPhone`), toggle the hotspot off and on, and save that name. Each device also refuses only *its own* current network: the Pi on a dual-band router may be on the 5 GHz name while the robot uses the 2.4 GHz one.
+
 ## 3. Four ways to change the Pi's WiFi
 
 1. **Dashboard form** (Add WiFi, above).
