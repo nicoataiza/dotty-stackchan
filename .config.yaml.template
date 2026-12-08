@@ -118,7 +118,7 @@ TTS:
     filler:
       enabled: true
       delay_ms: 600
-      phrases: ["Hmm...", "Let me think...", "One sec...", "Good question..."]
+      phrases: ["Hmm, let me think..."]
 
 LLM:
   # PiVoiceLLM — routes voice turns to the `dotty-pi` container via

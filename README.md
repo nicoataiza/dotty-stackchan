@@ -128,7 +128,7 @@ The robot is **2.4 GHz only** (on an iPhone turn on *Maximise Compatibility*), a
 
 ## Tuning and day-to-day
 
-- **Thinking filler:** if the brain hasn't started answering 600 ms after you stop talking, she says a short pre-rendered "Hmm..." or "Let me think..." so the pause doesn't feel dead. Config `TTS.LocalPiper.filler` (`enabled`, `delay_ms`, `phrases`); see [docs/standalone-pi.md](./docs/standalone-pi.md#thinking-filler).
+- **Thinking filler:** if the brain hasn't started answering 600 ms after you stop talking, she says a pre-rendered "Hmm, let me think..." so the pause doesn't feel dead. Config `TTS.LocalPiper.filler` (`enabled`, `delay_ms`, `phrases`); see [docs/standalone-pi.md](./docs/standalone-pi.md#thinking-filler).
 - **Where the time goes:** speech-to-text ~0.16 s and one Piper sentence ~0.42 s on the Pi; the DeepSeek first reply takes 1.5-2 s and is most of each turn's wait. Measure your own Pi with `docker exec -i xiaozhi-esp32-server python3 - --runs 15 < scripts/bench_voice_pi.py`.
 - **Overclocking (optional, small gain):** `arm_freq=2600` with `over_voltage_delta=25000` in `/boot/firmware/config.txt` was stable and ~7% faster at speech work. 2800 MHz hung under load on the test Pi even with the official supply. It needs good cooling: a 5-minute all-core load reached 84 °C and throttled. Back up `config.txt` first.
 - **Switch the brain back to the stock provider:** `deploy/pi/switch-llm.sh OpenAICompat` (and `HermesVoiceLLM` to return).

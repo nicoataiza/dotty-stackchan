@@ -179,7 +179,7 @@ def test_enabled_by_default_and_renders_clips_once_across_connections(env):
     assert env.mod._VOICES                                           # voice shared too
     voice = next(iter(env.mod._VOICES.values()))
     assert voice.spoken == list(env.filler.DEFAULT_PHRASES)         # each phrase synthesised exactly once
-    assert len(a.thinking_filler._clips._clips) == 4
+    assert len(a.thinking_filler._clips._clips) == len(env.filler.DEFAULT_PHRASES)
 
 
 def test_disabled_gives_no_filler_and_no_rendering(env):

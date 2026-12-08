@@ -28,7 +28,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
-DEFAULT_PHRASES = ("Hmm...", "Let me think...", "One sec...", "Good question...")
+DEFAULT_PHRASES = ("Hmm, let me think...",)   # one longer phrase: a short "Hmm..." could be cut off
 DEFAULT_DELAY_MS = 600.0
 MAX_DELAY_MS = 5000.0
 MAX_PHRASES = 16
