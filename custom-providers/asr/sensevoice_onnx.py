@@ -10,6 +10,11 @@ from typing import Optional, Tuple, List
 from core.providers.asr.base import ASRProviderBase
 from core.providers.asr.dto.dto import InterfaceType
 
+try:  # mounted next to this file; an older compose without the mount just has no live captions
+    from core.providers.asr.live_caption import LiveCaptions, parse_config as parse_live_captions
+except ImportError:  # pragma: no cover - depends on the deploy
+    LiveCaptions = None
+
 TAG = __name__
 logger = setup_logging()
 
@@ -90,6 +95,31 @@ class ASRProvider(ASRProviderBase):
             )
         except Exception as e:
             logger.bind(tag=TAG).warning(f"sherpa-onnx warm-up failed (non-fatal): {e}")
+
+        # Live captions (live_caption.py): what she hears, on her screen, while the user talks.
+        self.live_captions = None
+        if LiveCaptions is not None:
+            warn = lambda m: logger.bind(tag=TAG).warning(m)  # noqa: E731
+            interval = parse_live_captions(config.get("live_captions"), warn)
+            if interval is not None:
+                self.live_captions = LiveCaptions(interval_s=interval, decode=self._decode_opus_packets, log=warn)
+                logger.bind(tag=TAG).info(f"live captions on, every {interval:.2f}s while the user speaks")
+
+    async def receive_audio(self, conn, audio, audio_have_voice):
+        await super().receive_audio(conn, audio, audio_have_voice)
+        if self.live_captions is not None:
+            try:
+                self.live_captions.on_audio(conn)
+            except Exception as e:  # never let a caption break listening
+                logger.bind(tag=TAG).warning(f"live caption skipped: {e}")
+
+    def _decode_opus_packets(self, packets: List[bytes]) -> str:
+        """Blocking (runs in a thread): Opus mic frames so far -> text."""
+        pcm = b"".join(self.decode_opus(packets))
+        if not pcm:
+            return ""
+        audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        return self._decode_blocking(audio)
 
     async def speech_to_text(
         self, opus_data: List[bytes], session_id: str, audio_format="opus", artifacts=None
