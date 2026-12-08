@@ -138,30 +138,70 @@ class MicMeter:
     """Every METER_WINDOW_S of listening, one line on how the robot's mic audio is arriving:
     "mic 10.0s: 121/167 frames, 34 speech, longest gap 1.84s, in speech: yes".
 
+    The robot sends no mic audio while she is speaking, so a sampler watches ``client_is_speaking`` every
+    SAMPLE_S: her speaking time is left out of the expected count, and a gap she spoke during is not a gap.
     Few frames or long gaps = the audio is stalling on the way (WiFi). Full frame count but the VAD
     "in speech" the whole time = background noise keeps the utterance from ever ending. Full count,
     no speech = she is sending silence (mic or distance). Per-connection state lives on the connection.
     """
 
+    SAMPLE_S = 0.1
+
     def __init__(self, *, log: Callable[[str], None], clock: Callable[[], float] = time.monotonic,
                  window_s: float = METER_WINDOW_S) -> None:
         self._log, self._clock, self._window = log, clock, window_s
+        self._tasks: set = set()
+
+    def _new_state(self, now: float) -> dict:
+        return {"start": now, "last": now, "frames": 0, "speech": 0, "gap": 0.0,
+                "spoke_s": 0.0, "spoke": False}
+
+    def note_speaking(self, conn: Any, seconds: float) -> None:
+        """She spoke for ``seconds`` (the sampler, or a test): no mic audio is expected meanwhile."""
+        st = getattr(conn, "_dotty_mic_meter", None)
+        if st is not None:
+            st["spoke_s"] += seconds
+            st["spoke"] = True
+
+    def _start_sampler(self, conn: Any) -> None:
+        if getattr(conn, "_dotty_mic_sampler", None) is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return                              # no loop (unit tests): speaking time is not tracked
+
+        async def sample() -> None:
+            while not getattr(conn, "is_exiting", False):
+                await asyncio.sleep(self.SAMPLE_S)
+                if getattr(conn, "client_is_speaking", False):
+                    self.note_speaking(conn, self.SAMPLE_S)
+
+        task = loop.create_task(sample())
+        conn._dotty_mic_sampler = task
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     def on_frame(self, conn: Any, have_voice: bool) -> None:
         now = self._clock()
+        self._start_sampler(conn)
         st = getattr(conn, "_dotty_mic_meter", None)
         if st is None or now - st["last"] > 3 * self._window:   # first frame, or a new listening session
-            st = {"start": now, "last": now, "frames": 0, "speech": 0, "gap": 0.0}
+            st = self._new_state(now)
             conn._dotty_mic_meter = st
-        st["gap"] = max(st["gap"], now - st["last"])
+        if not st["spoke"]:                     # a gap she spoke through is not a stall
+            st["gap"] = max(st["gap"], now - st["last"])
+        st["spoke"] = False
         st["last"] = now
         st["frames"] += 1
         st["speech"] += 1 if have_voice else 0
         span = now - st["start"]
         if span < self._window:
             return
-        expect = int(round(span / FRAME_S))
+        listening = max(span - st["spoke_s"], 0.0)
+        expect = int(round(listening / FRAME_S))
         in_speech = "yes" if getattr(conn, "client_have_voice", False) else "no"
+        spoke = f", she spoke {st['spoke_s']:.1f}s" if st["spoke_s"] >= self.SAMPLE_S else ""
         self._log(f"mic {span:.1f}s: {st['frames']}/{expect} frames, {st['speech']} speech, "
-                  f"longest gap {st['gap']:.2f}s, in speech: {in_speech}")
-        st.update(start=now, frames=0, speech=0, gap=0.0)
+                  f"longest gap {st['gap']:.2f}s, in speech: {in_speech}{spoke}")
+        st.update(self._new_state(now))

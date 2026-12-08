@@ -230,3 +230,36 @@ def test_mic_meter_starts_fresh_after_a_long_pause():
     clock.t += 60                         # next listening session
     meter.on_frame(c, False)
     assert logs == [] and c._dotty_mic_meter["frames"] == 1
+
+
+def test_mic_meter_leaves_her_speaking_time_out():
+    clock, logs = Clock(), []
+    meter = lc.MicMeter(log=logs.append, clock=clock)
+    c = types.SimpleNamespace(client_have_voice=False)
+    meter.on_frame(c, False)
+    for _ in range(50):                   # 3 s of listening
+        clock.t += 0.06
+        meter.on_frame(c, False)
+    clock.t += 5.0                        # she talks for 5 s: no frames
+    meter.note_speaking(c, 5.0)
+    for _ in range(40):                   # 2.4 s more listening
+        clock.t += 0.06
+        meter.on_frame(c, False)
+    assert len(logs) == 1
+    line = logs[0]
+    assert "85/84 frames" in line, line      # window closes at 10 s: 3 s + 5 s spoken + 2 s
+    assert "longest gap 0.06s" in line and "she spoke 5.0s" in line
+
+
+def test_mic_meter_sampler_counts_speaking_and_stops_on_exit():
+    async def go():
+        meter = lc.MicMeter(log=lambda m: None)
+        c = types.SimpleNamespace(client_have_voice=False, client_is_speaking=True, is_exiting=False)
+        meter.on_frame(c, False)
+        await asyncio.sleep(0.35)
+        spoke = c._dotty_mic_meter["spoke_s"]
+        c.is_exiting = True
+        await asyncio.sleep(0.15)
+        return spoke, c._dotty_mic_sampler.done()
+    spoke, done = asyncio.run(go())
+    assert spoke >= 0.2 and done
