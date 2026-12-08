@@ -8,6 +8,10 @@ WORKDIR /app
 ADD --checksum=sha256:9e6f9a91dce972745c810f484e14dc4b7fcb3c6ef77f7107fcf6ff886408dd2c \
     https://github.com/xinnan-tech/xiaozhi-mqtt-gateway/archive/${GW_COMMIT}.tar.gz /tmp/gw.tgz
 RUN tar -xzf /tmp/gw.tgz --strip-components=1 -C /app && rm /tmp/gw.tgz
+# Upstream logs one line per forwarded audio packet (~16 a second while she talks): make it a debug line. Fails the
+# build if the line moved, so a newer pin is checked rather than silently noisy.
+RUN grep -q 'console.log(`收到UDP音频数据' app.js && sed -i 's/console.log(`收到UDP音频数据/debug(`收到UDP音频数据/' app.js \
+    && ! grep -q 'console.log(`收到UDP音频数据' app.js
 COPY package.json package-lock.json /app/
 RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 

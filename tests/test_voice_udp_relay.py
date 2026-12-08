@@ -109,6 +109,12 @@ def test_compose_service_publishes_only_the_robot_ports():
     assert svc["volumes"] == ["./mqtt-gateway/mqtt.json:/app/config/mqtt.json:ro"]
     assert "host.docker.internal:host-gateway" in svc["extra_hosts"]
     assert svc["restart"] == "unless-stopped"
+    assert svc["logging"]["options"] == {"max-size": "10m", "max-file": "3"}   # the SD card never fills
+
+
+def test_per_packet_log_line_is_demoted_to_debug():
+    df = (PI / "mqtt-gateway" / "Dockerfile").read_text()
+    assert "sed -i 's/console.log(`收到UDP音频数据/debug(`收到UDP音频数据/' app.js" in df
 
 
 def test_relay_config_reaches_the_voice_server_as_the_gateway_and_lists_all_tools():

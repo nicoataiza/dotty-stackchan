@@ -122,6 +122,9 @@ services:
       - "1883:1883/udp"
     volumes:
       - ./mqtt-gateway/mqtt.json:/app/config/mqtt.json:ro
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
 
   # Dashboard (Dotty's bridge.py, Pi profile) on :8081/ui. Not started by a plain `docker compose up -d`:
   # it needs DASHBOARD_USER / DASHBOARD_PASS in .env (it refuses to start without them, password >= 12
