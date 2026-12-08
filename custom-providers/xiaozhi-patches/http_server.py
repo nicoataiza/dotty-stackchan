@@ -6,7 +6,9 @@ from core.api.vision_handler import VisionHandler
 # DOTTY-PATCH: presence of the idle robot (it polls the focus-timer route while it holds no WebSocket).
 from core.api.robot_apps import AnkiDeckApi as _AnkiDeckApi
 from core.api.robot_apps import FocusWriter as _FocusWriter
+from core.api.robot_apps import RobotStatusRegistry as _RobotStatusRegistry
 from core.api.robot_apps import SeenRegistry as _SeenRegistry
+from core.api.robot_apps import STATUS_HEADER as _STATUS_HEADER
 from core.api.robot_apps import device_ok as _dotty_focus_timer_device_ok
 from core.api.robot_apps import presence as _presence
 # DOTTY-PATCH: shared registry populated by the patched WebSocketServer
@@ -175,6 +177,19 @@ def _dotty_not_advertised(conn, tool: str):
     return web.json_response({"error": "tool not advertised by the device", "tool": tool}, status=409)
 
 
+async def _dotty_mcp_call_wait(conn, tool: str, arguments: dict):
+    """The "wait": true half of /xiaozhi/admin/mcp-call (see _dotty_mcp_call). Never logs `arguments`."""
+    try:
+        result = await _dotty_device_command.call_tool_wait(conn, tool, arguments)
+    except asyncio.TimeoutError:
+        return web.json_response({"ok": False, "error": "timeout"}, status=504)
+    except _dotty_device_command.NoMcpClient:
+        return web.json_response({"ok": False, "error": "device has no MCP client", "tool": tool}, status=409)
+    except Exception as exc:  # an MCP error frame, or a send that failed: say which kind, never the arguments
+        return web.json_response({"ok": False, "error": "device_error", "kind": type(exc).__name__}, status=502)
+    return web.json_response({"ok": True, "result": result})
+
+
 def _dotty_conn_device_id(conn, fallback: str = "") -> str:
     return (getattr(conn, "headers", {}) or {}).get("device-id", "") or fallback
 
@@ -196,6 +211,7 @@ _FOCUS_MAX_S = 180 * 60
 _FOCUS_LABEL_MAX = 40
 _FOCUS_MAX_BYTES = 8192          # a real record is under 400 bytes
 _dotty_seen = _SeenRegistry()   # device id -> last focus-timer poll, in memory only (never a file)
+_dotty_status = _RobotStatusRegistry()   # device id -> its latest X-HG-Status report (robot_apps.py), in memory only
 _FOCUS_IDLE = {"state": "idle", "remaining_s": 0, "duration_s": 0, "rev": 0, "id": 0, "label": "", "finished_ago_s": 0}
 
 
@@ -360,6 +376,11 @@ class SimpleHttpServer:
         seen either way with ``last_seen_s`` (seconds since its last focus-timer poll, null if never) and ``ws``."""
         ws_ids = list(_dotty_active_connections)
         return web.json_response({"devices": ws_ids, "presence": _presence(_dotty_seen.ages(), ws_ids)})
+
+    async def _dotty_robot_status(self, request: "web.Request") -> "web.Response":
+        """GET /xiaozhi/admin/robot-status -- the latest X-HG-Status report of each robot that sent one with its focus-timer
+        poll: ``{"devices": [{"device_id", "age_s", "report": {...}}]}`` (robot_apps.py). Empty until one has."""
+        return web.json_response({"devices": _dotty_status.snapshot()}, headers={"Cache-Control": "no-store"})
 
     async def _dotty_abort(self, request: "web.Request") -> "web.Response":
         """POST /xiaozhi/admin/abort  Body: {"device_id": "<optional>"}
@@ -584,7 +605,7 @@ class SimpleHttpServer:
 
     async def _dotty_mcp_call(self, request: "web.Request") -> "web.Response":
         """POST /xiaozhi/admin/mcp-call
-        Body: {"device_id": "<optional>", "tool": "self.x.y", "arguments": {...}}
+        Body: {"device_id": "<optional>", "tool": "self.x.y", "arguments": {...}, "wait": <optional bool>}
 
         Allow-listed firmware MCP tools that have no dedicated admin route
         (device status, volume, brightness, theme, LEDs, reminders). Fire and
@@ -592,6 +613,11 @@ class SimpleHttpServer:
         `session_id`, and the device's reply is logged by xiaozhi's MCP
         handler as an `id`-matched result frame that scripts/dotty_mcp_check.py
         reads back. See device_command.MCP_CALL_TOOLS for the allow-list.
+
+        With "wait": true (only tools in device_command.MCP_CALL_WAIT_TOOLS) the route returns the device's reply:
+        200 {"ok": true, "result": <JSON-RPC result>}; 504 {"ok": false, "error": "timeout"} after
+        device_command.WAIT_TIMEOUT_S; 404 when no device is connected; 409 when the device does not advertise the
+        tool (or has no MCP client); 502 when the device answers with an MCP error. `arguments` are never logged.
         """
         try:
             data = await request.json()
@@ -602,13 +628,20 @@ class SimpleHttpServer:
         problem = _dotty_device_command.validate_mcp_call(tool, arguments)
         if problem:
             return web.json_response({"error": problem}, status=400)
+        wait = data.get("wait", False)
+        if wait is not False and (wait is not True or tool not in _dotty_device_command.MCP_CALL_WAIT_TOOLS):
+            return web.json_response({"error": f"wait is not allowed for {tool}"}, status=400)
         device_id = (data.get("device_id") or "").strip()
         conn, err = _dotty_resolve_conn(device_id)
         if err is not None:
+            if wait:
+                return web.json_response({"ok": False, "error": "no device connected"}, status=404)
             return err
         err = _dotty_not_advertised(conn, tool)
         if err is not None:
             return err
+        if wait:
+            return await _dotty_mcp_call_wait(conn, tool, arguments)
         request_id = await _dotty_device_command.call_tool(conn, tool, arguments)
         return web.json_response({
             "ok": True,
@@ -925,6 +958,7 @@ class SimpleHttpServer:
         if status != 200:
             return web.json_response({"error": why}, status=status, headers={"Cache-Control": "no-store"})
         _dotty_seen.note(request.headers["Device-Id"].strip())
+        _dotty_status.offer(request.headers["Device-Id"].strip(), request.headers.getall(_STATUS_HEADER, []))
         path = _os_mod.environ.get("STACKCHAN_FOCUS_TIMER_FILE", "").strip()
         # off the event loop: a slow or odd filesystem must never stall the voice server
         body = await asyncio.to_thread(_dotty_focus_timer_view, path, _time.time()) if path else dict(_FOCUS_IDLE)
@@ -1021,6 +1055,9 @@ class SimpleHttpServer:
                         ),
                         web.get(
                             "/xiaozhi/admin/devices", self._dotty_list_devices
+                        ),
+                        web.get(
+                            "/xiaozhi/admin/robot-status", self._dotty_robot_status
                         ),
                         web.post(
                             "/xiaozhi/admin/abort", self._dotty_abort

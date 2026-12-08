@@ -1,0 +1,26 @@
+{
+    "production": {
+        "chat_servers": [
+            "ws://host.docker.internal:8000/xiaozhi/v1/?from=mqtt_gateway"
+        ]
+    },
+    "development": {
+        "chat_servers": [
+            "ws://host.docker.internal:8000/xiaozhi/v1/?from=mqtt_gateway"
+        ],
+        "mac_addresss": []
+    },
+    "debug": false,
+    "max_mqtt_payload_size": 8192,
+    "udp_probe": {
+        "enabled": true
+    },
+    "mcp_client": {
+        "capabilities": {},
+        "client_info": {
+            "name": "xiaozhi-mqtt-client",
+            "version": "1.0.0"
+        },
+        "max_tools_count": 128
+    }
+}

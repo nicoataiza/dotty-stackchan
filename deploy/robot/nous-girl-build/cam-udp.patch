@@ -1,0 +1,319 @@
+diff --git a/main/boards/m5stack/core-s3/hg_stream_logic.h b/main/boards/m5stack/core-s3/hg_stream_logic.h
+index 8341c69..bd0c8ca 100644
+--- a/main/boards/m5stack/core-s3/hg_stream_logic.h
++++ b/main/boards/m5stack/core-s3/hg_stream_logic.h
+@@ -52,6 +52,88 @@ constexpr int kIdleWaitMs = 20000;
+ constexpr int kTlsPort = 8443;
+ constexpr const char* kWhyConversation = "a conversation started";
+ 
++// cam-udp.patch: frames as encrypted UDP datagrams (vision_sink.py "Frames over UDP"). She asks for it with the request
++// header "X-HG-Transport: udp"; a Pi that agrees sends the reply line "U <port> <session hex8> <key hex64>" first, a fresh
++// AES-256 key for this stream only, inside the pinned TLS connection. Then each frame goes as datagrams of
++//   "HGV1" | session (4, big-endian) | frame number (4) | part index (1) | part count (1) | AES-256-GCM(part) + 16-byte tag
++// nonce = header bytes 4..13 + two zero bytes, associated data = the 14-byte header. A lost datagram costs one frame; no
++// stall ends the stream (the Pi ends it after 20 s without a complete frame). No "U" line: frames go over TLS as before.
++constexpr size_t kUdpHeaderBytes = 14;
++constexpr size_t kUdpTagBytes = 16;
++constexpr size_t kUdpPartBytes = 1200;   // plaintext per datagram: 1230 bytes on the air, under any Wi-Fi MTU
++constexpr size_t kUdpMaxParts = 255;
++constexpr size_t kUdpNonceBytes = 12;
++
++struct UdpSession {
++    int port = 0;
++    uint32_t session = 0;
++    uint8_t key[32] = {};
++    void Wipe() {
++        volatile uint8_t* k = key;
++        for (size_t i = 0; i < sizeof(key); ++i) k[i] = 0;
++        session = 0;
++        port = 0;
++    }
++};
++
++// How many datagrams a frame of len bytes needs (0: too big for one frame).
++inline size_t UdpParts(size_t len) {
++    const size_t parts = len == 0 ? 1 : (len + kUdpPartBytes - 1) / kUdpPartBytes;
++    return parts > kUdpMaxParts ? 0 : parts;
++}
++
++// The 14-byte datagram header (also the AEAD associated data) and the 12-byte nonce derived from it.
++inline void PackUdpHeader(uint32_t session, uint32_t frame, uint8_t part, uint8_t parts, uint8_t out[kUdpHeaderBytes]) {
++    out[0] = 'H'; out[1] = 'G'; out[2] = 'V'; out[3] = '1';
++    for (int i = 0; i < 4; ++i) out[4 + i] = static_cast<uint8_t>(session >> (24 - 8 * i));
++    for (int i = 0; i < 4; ++i) out[8 + i] = static_cast<uint8_t>(frame >> (24 - 8 * i));
++    out[12] = part;
++    out[13] = parts;
++}
++inline void UdpNonce(const uint8_t header[kUdpHeaderBytes], uint8_t out[kUdpNonceBytes]) {
++    for (size_t i = 0; i < 10; ++i) out[i] = header[4 + i];
++    out[10] = 0;
++    out[11] = 0;
++}
++
++namespace detail {
++inline int HexNibble(char c) {
++    if (c >= '0' && c <= '9') return c - '0';
++    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++    return -1;
++}
++}  // namespace detail
++
++// "U <port> <session hex8> <key hex64>" (the line without "U "). false (and *out untouched) unless exactly that shape.
++inline bool ParseUdpLine(const std::string& rest, UdpSession* out) {
++    size_t p = 0;
++    int port = 0, digits = 0;
++    while (p < rest.size() && rest[p] >= '0' && rest[p] <= '9' && digits < 6) { port = port * 10 + (rest[p] - '0'); ++p; ++digits; }
++    if (digits == 0 || port < 1 || port > 65535 || p >= rest.size() || rest[p] != ' ') return false;
++    ++p;
++    if (rest.size() != p + 8 + 1 + 64 || rest[p + 8] != ' ') return false;
++    uint32_t session = 0;
++    for (size_t i = 0; i < 8; ++i) {
++        const int v = detail::HexNibble(rest[p + i]);
++        if (v < 0) return false;
++        session = (session << 4) | static_cast<uint32_t>(v);
++    }
++    if (session == 0) return false;
++    UdpSession s;
++    const size_t k = p + 9;
++    for (size_t i = 0; i < 32; ++i) {
++        const int hi = detail::HexNibble(rest[k + 2 * i]), lo = detail::HexNibble(rest[k + 2 * i + 1]);
++        if (hi < 0 || lo < 0) { s.Wipe(); return false; }
++        s.key[i] = static_cast<uint8_t>(hi << 4 | lo);
++    }
++    s.port = port;
++    s.session = session;
++    *out = s;
++    s.Wipe();
++    return true;
++}
++
+ inline int ClampSeconds(int s) { return s < kMinSeconds ? kMinSeconds : (s > kMaxSeconds ? kMaxSeconds : s); }
+ 
+ enum class Refusal { kNone, kCameraOff, kWakeEngine, kLowMemory, kNoServer, kNotProvisioned };
+@@ -203,7 +285,7 @@ inline bool HeaderSafe(const std::string& v) {
+ }
+ 
+ inline bool RequestHead(const std::string& host, int port, const std::string& path, const std::string& token,
+-                        const std::string& device_id, const std::string& client_id, std::string* out) {
++                        const std::string& device_id, const std::string& client_id, std::string* out, bool udp = false) {
+     if (!HeaderSafe(host) || !HeaderSafe(path) || !HeaderSafe(token) || !HeaderSafe(device_id) || !HeaderSafe(client_id)) {
+         return false;
+     }
+@@ -215,6 +297,7 @@ inline bool RequestHead(const std::string& host, int port, const std::string& pa
+     if (!token.empty()) r += "Authorization: Bearer " + token + "\r\n";
+     if (!device_id.empty()) r += "Device-Id: " + device_id + "\r\n";
+     if (!client_id.empty()) r += "Client-Id: " + client_id + "\r\n";
++    if (udp) r += "X-HG-Transport: udp\r\n";   // cam-udp.patch: frames as encrypted UDP datagrams, if the Pi agrees
+     *out = r + "\r\n";
+     return true;
+ }
+@@ -261,10 +344,18 @@ public:
+         *pitch = pitch_;
+         return true;
+     }
++    // cam-udp.patch: the Pi's "U" line (UDP port, session, key), once. The key is wiped here once taken.
++    bool TakeUdp(UdpSession* out) {
++        if (!udp_pending_) return false;
++        udp_pending_ = false;
++        *out = udp_;
++        udp_.Wipe();
++        return true;
++    }
+ 
+ private:
+     static constexpr size_t kMaxHeaders = 1024;
+-    static constexpr size_t kMaxLine = 64;
++    static constexpr size_t kMaxLine = 128;   // cam-udp.patch: was 64; the "U" line is 81 characters
+ 
+     void Byte(char c) {
+         if (!in_body_) {
+@@ -294,6 +385,17 @@ private:
+         while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
+         if (l.empty()) return;
+         if (l == "S") { ended_ = true; return; }
++        if (l[0] == 'U' && l.size() > 2 && l[1] == ' ') {          // cam-udp.patch
++            UdpSession s;
++            if (!udp_taken_ && ParseUdpLine(l.substr(2), &s)) {
++                udp_ = s;
++                udp_pending_ = udp_taken_ = true;
++            }
++            s.Wipe();
++            for (auto& ch : l) ch = '\0';
++            for (auto& ch : line_) ch = '\0';
++            return;   // a bad or repeated "U" line is ignored (she then streams over TLS)
++        }
+         if (l[0] == 'H' && l.size() > 2 && l[1] == ' ') {
+             int y = 0, p = 0;
+             if (ParseTwoInts(l.c_str() + 2, &y, &p) && y >= kYawMin && y <= kYawMax && p >= kPitchMin && p <= kPitchMax) {
+@@ -332,6 +434,8 @@ private:
+ 
+     std::string head_, line_;
+     bool in_body_ = false, ended_ = false, head_pending_ = false;
++    bool udp_pending_ = false, udp_taken_ = false;   // cam-udp.patch
++    UdpSession udp_;
+     int yaw_ = 0, pitch_ = 0;
+ };
+ 
+diff --git a/main/boards/m5stack/core-s3/hg_cam_stream.cc b/main/boards/m5stack/core-s3/hg_cam_stream.cc
+index e3029fa..e89cbef 100644
+--- a/main/boards/m5stack/core-s3/hg_cam_stream.cc
++++ b/main/boards/m5stack/core-s3/hg_cam_stream.cc
+@@ -27,6 +27,10 @@
+ #include <sys/select.h>
+ #include <sys/socket.h>
+ 
++#include <arpa/inet.h>     // cam-udp.patch
++#include <unistd.h>
++#include <psa/crypto.h>
++
+ #include "application.h"
+ #include "board.h"
+ #include "camera.h"
+@@ -42,6 +46,7 @@ namespace {
+ 
+ constexpr int kMaxGrabFailures = 5;
+ constexpr int kHandshakeTimeoutMs = 8000;
++constexpr int kUdpOfferWaitMs = 3000;     // cam-udp.patch: how long she waits for the Pi's "U" line before TLS frames
+ constexpr uint32_t kStackBytes = 12288;   // PSRAM; the TLS handshake (ECDHE + ECDSA verify) needs the room
+ 
+ EspVideo* g_camera = nullptr;
+@@ -154,6 +159,76 @@ std::string ReadBlob(const char* key) {
+     return out;
+ }
+ 
++// cam-udp.patch: one stream's UDP side. The key lives only in PSA (imported from the "U" line, destroyed at the end).
++struct UdpLink {
++    int fd = -1;
++    psa_key_id_t key = 0;
++    uint32_t session = 0;
++    uint32_t frame = 0;
++    uint8_t* buf = nullptr;      // one datagram, in PSRAM
++    unsigned drops = 0;          // datagrams the Wi-Fi stack would not take (its buffers full during a stall)
++    UdpLink() = default;
++    UdpLink(const UdpLink&) = delete;
++    UdpLink& operator=(const UdpLink&) = delete;
++    ~UdpLink() {
++        if (fd >= 0) close(fd);
++        if (key != 0) psa_destroy_key(key);
++        if (buf != nullptr) heap_caps_free(buf);
++    }
++};
++
++// Turns the Pi's offer into a ready UdpLink; the offer's key is wiped either way.
++bool OpenUdp(UdpLink* u, const hg_stream::Endpoint& ep, hg_stream::UdpSession* offer) {
++    std::string ip;
++    bool ok = hg_hostcache::Resolve(ep.host, &ip) && psa_crypto_init() == PSA_SUCCESS;
++    if (ok) {
++        psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
++        psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_ENCRYPT);
++        psa_set_key_algorithm(&attr, PSA_ALG_GCM);
++        psa_set_key_type(&attr, PSA_KEY_TYPE_AES);
++        psa_set_key_bits(&attr, 256);
++        ok = psa_import_key(&attr, offer->key, sizeof(offer->key), &u->key) == PSA_SUCCESS;
++        psa_reset_key_attributes(&attr);
++    }
++    u->session = offer->session;
++    const int port = offer->port;
++    offer->Wipe();
++    if (!ok) return false;
++    u->buf = static_cast<uint8_t*>(heap_caps_malloc(
++        hg_stream::kUdpHeaderBytes + hg_stream::kUdpPartBytes + hg_stream::kUdpTagBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
++    if (u->buf == nullptr) return false;
++    u->fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
++    if (u->fd < 0) return false;
++    struct sockaddr_in to = {};
++    to.sin_family = AF_INET;
++    to.sin_port = htons(static_cast<uint16_t>(port));
++    if (inet_pton(AF_INET, ip.c_str(), &to.sin_addr) != 1) return false;
++    return connect(u->fd, reinterpret_cast<struct sockaddr*>(&to), sizeof(to)) == 0;
++}
++
++// One frame as encrypted datagrams. Never waits: a datagram the stack cannot take now is dropped (the Pi then skips the
++// frame). false only when encryption itself fails (the stream ends then).
++bool SendFrameUdp(UdpLink& u, const uint8_t* jpeg, size_t len) {
++    const size_t parts = hg_stream::UdpParts(len);
++    if (parts == 0) return true;                  // too big for one frame: skipped
++    ++u.frame;
++    for (size_t i = 0; i < parts; ++i) {
++        const size_t off = i * hg_stream::kUdpPartBytes;
++        const size_t n = len - off < hg_stream::kUdpPartBytes ? len - off : hg_stream::kUdpPartBytes;
++        uint8_t nonce[hg_stream::kUdpNonceBytes];
++        hg_stream::PackUdpHeader(u.session, u.frame, static_cast<uint8_t>(i), static_cast<uint8_t>(parts), u.buf);
++        hg_stream::UdpNonce(u.buf, nonce);
++        size_t out = 0;
++        if (psa_aead_encrypt(u.key, PSA_ALG_GCM, nonce, sizeof(nonce), u.buf, hg_stream::kUdpHeaderBytes, jpeg + off, n,
++                             u.buf + hg_stream::kUdpHeaderBytes, hg_stream::kUdpPartBytes + hg_stream::kUdpTagBytes,
++                             &out) != PSA_SUCCESS) {
++            return false;
++        }
++        if (send(u.fd, u.buf, hg_stream::kUdpHeaderBytes + out, MSG_DONTWAIT) < 0) ++u.drops;
++    }
++    return true;
++}
++
+ bool SendFrame(Link& link, const uint8_t* jpeg, size_t len) {
+     const int64_t deadline = NowMs() + hg_stream::kFrameSendDeadlineMs;
+     return SendAll(link, hg_stream::ChunkHead(hg_stream::FrameChunkSize(len)), deadline) &&
+@@ -176,7 +251,7 @@ const char* RunOnce() {
+     }
+     std::string head;
+     const bool ok = hg_stream::RequestHead(ep.host, ep.port, ep.path, ep.token, SystemInfo::GetMacAddress(),
+-                                           Board::GetInstance().GetUuid(), &head);
++                                           Board::GetInstance().GetUuid(), &head, /*udp=*/true);
+     ep.token.assign(ep.token.size(), '\0');   // not kept around longer than needed
+     if (!ok) return "unusable header value";
+     // Follow faces pauses (and frees its model) for the whole stream; a photo meanwhile still works (the gate counts).
+@@ -188,15 +263,28 @@ const char* RunOnce() {
+     const bool sent_head = SendAll(link, head, NowMs() + hg_stream::kFrameSendDeadlineMs);
+     head.assign(head.size(), '\0');          // it held the key
+     if (!sent_head) return "could not send the request";
++    hg_stream::ReplyReader reply;
++    // cam-udp.patch: a Pi that takes UDP frames answers with its "U" line first; an older one says nothing.
++    UdpLink udp;
++    bool use_udp = false;
++    for (const int64_t until = NowMs() + kUdpOfferWaitMs; NowMs() < until; vTaskDelay(pdMS_TO_TICKS(50))) {
++        if (ReplyEnded(link, &reply)) return "the server ended it before it started";
++        hg_stream::UdpSession offer;
++        if (reply.TakeUdp(&offer)) {
++            use_udp = OpenUdp(&udp, ep, &offer);
++            if (!use_udp) ESP_LOGW(TAG, "the Pi offered UDP frames but the UDP side would not open: frames over TLS");
++            break;
++        }
++    }
+     g_streamed = true;
+-    ESP_LOGI(TAG, "streaming over TLS to %s:%d%s (%d s left), internal free %u (TLS took %d)", ep.host.c_str(), ep.port,
++    ESP_LOGI(TAG, "streaming %s to %s:%d%s (%d s left), internal free %u (TLS took %d)",
++             use_udp ? "encrypted UDP frames (control over TLS)" : "over TLS", ep.host.c_str(), ep.port,
+              ep.path.c_str(), g_session.RemainingS(NowMs()), (unsigned)InternalFree(),
+              (int)before_tls - (int)InternalFree());
+     Light(true);
+     int64_t last_light = NowMs(), stats_from = NowMs();
+     int frames = 0, window_frames = 0, grab_failures = 0;
+     size_t bytes = 0, low_internal = InternalFree();
+-    hg_stream::ReplyReader reply;
+     while (true) {
+         const int64_t t0 = NowMs();
+         if (!g_session.KeepGoing(t0)) {
+@@ -228,10 +316,11 @@ const char* RunOnce() {
+             }
+         } else {
+             grab_failures = 0;
+-            const bool sent = SendFrame(link, jpeg, len);
++            const bool sent = use_udp ? SendFrameUdp(udp, jpeg, len) : SendFrame(link, jpeg, len);
+             heap_caps_free(jpeg);
+             if (!sent) {
+-                why = "the link stalled (a frame could not be sent within 2 s)";
++                why = use_udp ? "a frame could not be encrypted"
++                              : "the link stalled (a frame could not be sent within the send deadline)";
+                 break;
+             }
+             ++frames;
+@@ -247,6 +336,7 @@ const char* RunOnce() {
+             ESP_LOGI(TAG, "stream: %.1f fps, %u frames, avg %u B, internal free %u (low %u), %d s left",
+                      window_frames * 1000.0 / (now - stats_from), (unsigned)frames, (unsigned)(frames ? bytes / frames : 0),
+                      (unsigned)internal, (unsigned)low_internal, g_session.RemainingS(now));
++            if (use_udp) ESP_LOGI(TAG, "stream: frame %u over UDP, %u datagrams dropped so far", (unsigned)udp.frame, udp.drops);
+             stats_from = now;
+             window_frames = 0;
+         }

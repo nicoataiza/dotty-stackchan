@@ -8,6 +8,12 @@ GET /xiaozhi/apps/focus-timer about every 5 s. ``SeenRegistry`` remembers (in me
 device id last did, and ``presence`` joins that with the live WebSocket ids for GET /xiaozhi/admin/devices, so the
 dashboard can tell "asleep or off" from "idle but online".
 
+Status: the same poll carries one request header, ``X-HG-Status: v=1;if=..;im=..;pf=..;bat=..;chg=..;rssi=..;t=..;up=..``
+(integers only; the firmware's robot-status.patch). ``parse_status_header`` reads it strictly and ``RobotStatusRegistry``
+keeps the latest report per device in memory (bounded, never a file) for GET /xiaozhi/admin/robot-status. It is untrusted
+LAN input: only a request that passed ``device_ok`` is offered, anything malformed is dropped whole, and the raw value is
+never logged.
+
 Write path (the robot's Settings > Focus timer page): ``POST /xiaozhi/apps/focus-timer`` with a per-device bearer key.
 The key is ``HMAC-SHA256(DOTTY_APPS_SECRET, label | device id)``: nothing is stored per device, and a key opens
 exactly one device id. ``apps_section`` hands the key to a robot in the OTA reply (OTA is plain HTTP on the LAN, like
@@ -77,6 +83,81 @@ class SeenRegistry:
         """Seconds since each device's last poll."""
         now = self._clock()
         return {device: max(0.0, now - at) for device, at in self._seen.items()}
+
+
+STATUS_HEADER = "X-HG-Status"
+STATUS_MAX_LEN = 200            # a full header is about 90 characters
+STATUS_MAX_TOKENS = 16
+STATUS_MAX_DEVICES = 8          # one robot in practice; a flood of made-up ids must not grow memory
+# wire key -> (report key, lowest, highest): the same ranges as hg_status_logic.h in the firmware patch
+STATUS_FIELDS = {
+    "if": ("internal_free", 0, 1 << 30), "im": ("internal_min", 0, 1 << 30), "pf": ("psram_free", 0, 1 << 30),
+    "bat": ("battery", 0, 100), "chg": ("charging", 0, 1), "rssi": ("rssi", -127, -1),
+    "t": ("temp_c", -40, 150), "up": ("uptime_s", 0, 2**31 - 1),
+}
+_STATUS_INT = re.compile(r"0|-?[1-9][0-9]{0,9}")
+_STATUS_UNKNOWN_KEY = re.compile(r"[a-z][a-z0-9_]{0,7}")
+_STATUS_UNKNOWN_VALUE = re.compile(r"[A-Za-z0-9_.-]{0,16}")
+
+
+def parse_status_header(value: object) -> "dict[str, int] | None":
+    """The robot's status header value -> ``{"internal_free": .., ...}`` or None. Strict and total: it never raises.
+    The whole value is refused (None) when it is not a string, longer than STATUS_MAX_LEN, not ASCII, does not start
+    ``v=1``, has an empty or malformed token or too many tokens, repeats a key, has a non-integer or out-of-range value
+    for a known key, or carries no known field. A well-formed token with an unknown key is ignored (a newer firmware)."""
+    if not isinstance(value, str) or len(value) > STATUS_MAX_LEN or not value.isascii():
+        return None
+    tokens = value.split(";")
+    if len(tokens) > STATUS_MAX_TOKENS or tokens[0] != "v=1":
+        return None
+    seen = {"v"}
+    report: dict[str, int] = {}
+    for token in tokens[1:]:
+        key, eq, raw = token.partition("=")
+        if not eq or key in seen:
+            return None
+        seen.add(key)
+        field = STATUS_FIELDS.get(key)
+        if field is None:
+            if not (_STATUS_UNKNOWN_KEY.fullmatch(key) and _STATUS_UNKNOWN_VALUE.fullmatch(raw)):
+                return None
+            continue
+        name, lo, hi = field
+        if not _STATUS_INT.fullmatch(raw) or not lo <= int(raw) <= hi:
+            return None
+        report[name] = int(raw)
+    return report or None
+
+
+class RobotStatusRegistry:
+    """Device id -> (monotonic receive time, latest report), in memory only. Bounded like SeenRegistry."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic, max_devices: int = STATUS_MAX_DEVICES) -> None:
+        self._clock = clock
+        self._max = max_devices
+        self._latest: dict[str, tuple[float, dict[str, int]]] = {}
+
+    def offer(self, device_id: str, header_values: "list[str]") -> bool:
+        """Store the report of one poll. ``header_values`` is every X-HG-Status header the request carried: none, or
+        more than one, stores nothing. True when a report was stored. A malformed device id stores nothing."""
+        if len(header_values) != 1 or not DEVICE_ID_RE.fullmatch(device_id):
+            return False
+        report = parse_status_header(header_values[0])
+        if report is None:
+            return False
+        key = device_id.lower()
+        self._latest.pop(key, None)
+        self._latest[key] = (self._clock(), report)
+        while len(self._latest) > self._max:
+            del self._latest[next(iter(self._latest))]
+        return True
+
+    def snapshot(self) -> "list[dict]":
+        """``[{"device_id", "age_s", "report"}]``, most recently heard first; ``age_s`` is whole seconds."""
+        now = self._clock()
+        rows = [{"device_id": device, "age_s": int(max(0.0, now - at)), "report": dict(report)}
+                for device, (at, report) in self._latest.items()]
+        return sorted(rows, key=lambda r: (r["age_s"], r["device_id"]))
 
 
 def presence(ages: dict[str, float], ws_ids: Iterable[str]) -> list[dict]:

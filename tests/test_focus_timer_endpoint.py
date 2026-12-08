@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from aiohttp import web
+from multidict import CIMultiDict
 from aiohttp.test_utils import TestClient, TestServer
 
 from bridge import pi_apps
@@ -341,7 +342,7 @@ def test_route_is_registered_and_outside_the_admin_prefix():
 def test_handler_without_server_config_section(env, state):
     server = hs.SimpleHttpServer({})
     class Req:
-        headers = MAC
+        headers = CIMultiDict(MAC)   # as aiohttp hands them (the handler also reads X-HG-Status with getall)
     resp = asyncio.run(server._dotty_focus_timer(Req()))
     assert resp.status == 200
 

@@ -22,3 +22,10 @@ RUN if [ "$WITH_FLUIDSYNTH" = "1" ]; then \
         && apt-get install -y --no-install-recommends fluidsynth fluid-soundfont-gm \
         && rm -rf /var/lib/apt/lists/*; \
     fi
+
+# Send TTS audio 400 ms ahead of real time so WiFi jitter on the robot's link is not heard as stutter
+# (last layer: changing it does not rebuild fluidsynth).
+COPY scripts/patch-audio-lead.py /tmp/patch-audio-lead.py
+RUN python /tmp/patch-audio-lead.py \
+        /opt/xiaozhi-esp32-server/core/utils/audioRateController.py \
+        /opt/xiaozhi-esp32-server/core/handle/sendAudioHandle.py

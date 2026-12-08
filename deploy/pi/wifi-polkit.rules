@@ -1,0 +1,10 @@
+// Lets the Pi user's stackchan-pi-wifi helper (a non-interactive user unit, so polkit sees no active session)
+// add and modify system WiFi connection profiles through NetworkManager, nothing else. The one action covers
+// add, modify and delete of system profiles; the helper only ever adds or updates.
+// Install (owner, once):  sudo install -m 644 deploy/pi/wifi-polkit.rules /etc/polkit-1/rules.d/50-stackchan-wifi.rules
+// Remove:                 sudo rm /etc/polkit-1/rules.d/50-stackchan-wifi.rules
+polkit.addRule(function(action, subject) {
+    if (subject.user == "nic" && action.id == "org.freedesktop.NetworkManager.settings.modify.system") {
+        return polkit.Result.YES;
+    }
+});

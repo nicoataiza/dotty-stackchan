@@ -183,6 +183,7 @@ Operations that need to touch a live device session — head servos, MCP dispatc
 |---|---|
 | `POST /xiaozhi/admin/inject-text` | Speak arbitrary text through TTS as if Dotty originated it. Used by face-greeter and proactive prompts. |
 | `GET /xiaozhi/admin/devices` | List connected device-ids. |
+| `GET /xiaozhi/admin/robot-status` | The latest status report (RAM, Wi-Fi signal, chip temperature, uptime; from the robot's `X-HG-Status` header on its focus-timer poll) per device, with its age in seconds. In memory only. |
 | `POST /xiaozhi/admin/abort` | Abort an in-flight TTS turn (used by the face-lost aborter). |
 | `POST /xiaozhi/admin/set-head-angles` | Move the head servos (used by sound-direction turn). |
 | `POST /xiaozhi/admin/set-state` | Dispatch a `set_state` MCP call to firmware. |

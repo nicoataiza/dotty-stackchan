@@ -1,0 +1,225 @@
+diff --git a/main/boards/m5stack/core-s3/hg_link_watchdog.cc b/main/boards/m5stack/core-s3/hg_link_watchdog.cc
+new file mode 100644
+index 0000000..8a41d43
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_link_watchdog.cc
+@@ -0,0 +1,113 @@
++// Link watchdog (link-resilience.patch): ESP-IDF glue. One continuous ping session to the gateway (re-created when the
++// gateway changes), counted per kCheckEveryMs window; hg_link::Watch decides. AI-drafted (Claude Opus 5.5); human review
++// pending.
++#include "hg_link_watchdog.h"
++
++#include <atomic>
++
++#include <esp_heap_caps.h>
++#include <esp_log.h>
++#include <esp_netif.h>
++#include <esp_wifi.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++#include <lwip/ip_addr.h>
++#include <ping/ping_sock.h>
++
++#include "hg_link_watchdog_logic.h"
++
++#define TAG "HgLinkWatch"
++
++namespace hg_link_watchdog {
++namespace {
++
++std::atomic<uint32_t> g_replies{0};
++TaskHandle_t g_task = nullptr;
++esp_ping_handle_t g_ping = nullptr;
++uint32_t g_ping_gw = 0;   // the gateway the session pings (network byte order), 0 = none
++
++void OnReply(esp_ping_handle_t, void*) { g_replies.fetch_add(1); }
++
++bool Associated() {
++    wifi_ap_record_t ap;
++    return esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
++}
++
++uint32_t Gateway() {
++    esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
++    esp_netif_ip_info_t info;
++    if (netif == nullptr || esp_netif_get_ip_info(netif, &info) != ESP_OK) return 0;
++    return info.gw.addr;
++}
++
++void StopPing() {
++    if (g_ping != nullptr) {
++        esp_ping_stop(g_ping);
++        esp_ping_delete_session(g_ping);
++        g_ping = nullptr;
++    }
++    g_ping_gw = 0;
++}
++
++// Keeps one endless ping session aimed at the current gateway. False when there is no gateway yet or it failed.
++bool EnsurePing(uint32_t gw) {
++    if (gw == 0) {
++        StopPing();
++        return false;
++    }
++    if (g_ping != nullptr && gw == g_ping_gw) return true;
++    StopPing();
++    esp_ping_config_t cfg = ESP_PING_DEFAULT_CONFIG();
++    cfg.count = ESP_PING_COUNT_INFINITE;
++    cfg.interval_ms = hg_link::kPingIntervalMs;
++    cfg.timeout_ms = hg_link::kPingTimeoutMs;
++    cfg.data_size = 8;
++    ip_addr_t target = {};
++    target.type = IPADDR_TYPE_V4;
++    ip_2_ip4(&target)->addr = gw;
++    cfg.target_addr = target;
++    esp_ping_callbacks_t cbs = {};
++    cbs.on_ping_success = OnReply;
++    if (esp_ping_new_session(&cfg, &cbs, &g_ping) != ESP_OK) {
++        g_ping = nullptr;
++        ESP_LOGW(TAG, "could not create the gateway ping session (internal free %u)",
++                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
++        return false;
++    }
++    esp_ping_start(g_ping);
++    g_ping_gw = gw;
++    return true;
++}
++
++void Task(void*) {
++    hg_link::Watch watch;
++    while (true) {
++        vTaskDelay(pdMS_TO_TICKS(hg_link::kCheckEveryMs));
++        const bool associated = Associated();
++        const bool pinging = associated && EnsurePing(Gateway());
++        if (!associated) StopPing();
++        const uint32_t replies = g_replies.exchange(0);
++        if (associated && !pinging) continue;     // no gateway yet (DHCP): nothing to judge
++        if (watch.Step(associated, replies) == hg_link::Action::kReconnect) {
++            ESP_LOGW(TAG, "connected but the gateway has not answered for %d s: dropping the connection to reconnect",
++                     hg_link::kDeadWindows * hg_link::kCheckEveryMs / 1000);
++            StopPing();
++            esp_wifi_disconnect();                // WifiStation's disconnect handler reconnects (then scans)
++        } else if (watch.dead_windows() > 0) {
++            ESP_LOGI(TAG, "gateway silent for %d s", watch.dead_windows() * hg_link::kCheckEveryMs / 1000);
++        }
++    }
++}
++
++}  // namespace
++
++void Start() {
++    if (g_task != nullptr) return;
++    if (xTaskCreatePinnedToCoreWithCaps(Task, "hg_linkwd", 4096, nullptr, 1, &g_task, tskNO_AFFINITY,
++                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
++        g_task = nullptr;
++        ESP_LOGW(TAG, "could not start the link watchdog");
++    }
++}
++
++}  // namespace hg_link_watchdog
+diff --git a/main/boards/m5stack/core-s3/hg_link_watchdog.h b/main/boards/m5stack/core-s3/hg_link_watchdog.h
+new file mode 100644
+index 0000000..41efc03
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_link_watchdog.h
+@@ -0,0 +1,10 @@
++// Link watchdog (link-resilience.patch): drops a Wi-Fi connection that is up but passes nothing, so it reconnects.
++// The rules are in hg_link_watchdog_logic.h (host-tested). AI-drafted (Claude Opus 5.5); human review pending.
++#pragma once
++
++namespace hg_link_watchdog {
++
++// Starts the watchdog task once (PSRAM stack). Safe before the network is up: it waits for a connection.
++void Start();
++
++}  // namespace hg_link_watchdog
+diff --git a/main/boards/m5stack/core-s3/hg_link_watchdog_logic.h b/main/boards/m5stack/core-s3/hg_link_watchdog_logic.h
+new file mode 100644
+index 0000000..08416a5
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_link_watchdog_logic.h
+@@ -0,0 +1,51 @@
++// Link watchdog (link-resilience.patch): the pure decision, host-tested (no ESP-IDF here).
++//
++// Seen 2026-12-08 at home: she stayed "connected" to the router for 18 minutes while nothing got through (no pings, no
++// status polls), and the Wi-Fi driver never rescans while it believes it is connected. Every kCheckEveryMs the
++// watchdog looks at the gateway pings of the last window; after kDeadWindows windows in a row with no reply it drops
++// the connection so the normal reconnect runs. Safety: a gateway that has never answered on this connection (a venue
++// router that ignores pings) never triggers it, and after one forced reconnect the gateway must answer again before
++// another can happen.
++// AI-drafted (Claude Opus 5.5); human review pending.
++#pragma once
++
++#include <cstdint>
++
++namespace hg_link {
++
++constexpr int kCheckEveryMs = 10000;   // one decision per window
++constexpr int kPingIntervalMs = 2000;  // ~5 gateway pings per window
++constexpr int kPingTimeoutMs = 1500;
++constexpr int kDeadWindows = 6;        // 60 s with no reply at all
++
++enum class Action { kNone, kReconnect };
++
++class Watch {
++public:
++    // associated: the driver says it is connected (has an AP). replies: gateway ping replies during the window.
++    Action Step(bool associated, uint32_t replies) {
++        if (!associated) {               // a new connection must prove its gateway answers again
++            dead_ = 0;
++            proven_ = false;
++            return Action::kNone;
++        }
++        if (replies > 0) {
++            dead_ = 0;
++            proven_ = true;
++            return Action::kNone;
++        }
++        if (!proven_) return Action::kNone;
++        if (++dead_ < kDeadWindows) return Action::kNone;
++        dead_ = 0;
++        proven_ = false;                 // at most one forced reconnect until the gateway answers again
++        return Action::kReconnect;
++    }
++    int dead_windows() const { return dead_; }
++    bool proven() const { return proven_; }
++
++private:
++    int dead_ = 0;
++    bool proven_ = false;
++};
++
++}  // namespace hg_link
+diff --git a/main/boards/m5stack/core-s3/hg_stream_logic.h b/main/boards/m5stack/core-s3/hg_stream_logic.h
+index 03abfae..8341c69 100644
+--- a/main/boards/m5stack/core-s3/hg_stream_logic.h
++++ b/main/boards/m5stack/core-s3/hg_stream_logic.h
+@@ -40,7 +40,7 @@ constexpr size_t kStopInternalFree = 14 * 1024;      // stop a running stream be
+ constexpr const char* kBoundary = "hgframe";
+ // A stalled link (weak Wi-Fi, the Pi gone): one frame must be sent within this, else the stream ends. A per-call socket
+ // timeout alone is not enough: a link that trickles a few bytes per second never trips it.
+-constexpr int kFrameSendDeadlineMs = 2000;
++constexpr int kFrameSendDeadlineMs = 6000;   // link-resilience.patch: was 2000; home 2.4 GHz stalls come in 2-5 s bursts
+ constexpr int kSocketTimeoutMs = 1000;
+ // Head moves from the dashboard (the Pi's reply lines "H <yaw> <pitch>"): the servo's ranges.
+ constexpr int kYawMin = -128, kYawMax = 128, kPitchMin = 3, kPitchMax = 87;
+diff --git a/main/boards/m5stack/core-s3/m5stack_core_s3.cc b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
+index 48d644f..901984c 100644
+--- a/main/boards/m5stack/core-s3/m5stack_core_s3.cc
++++ b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
+@@ -36,6 +36,7 @@
+ #include "hg_cam_gate.h"   // v3.6.2 photos win over follow faces
+ #include "hg_follow_tool.h"   // v3.6.3 voice switch for follow faces
+ #include "hg_wifi_add.h"   // wifi-add.patch: self.wifi.add_network
++#include "hg_link_watchdog.h"   // link-resilience.patch: reconnect a Wi-Fi link that passes nothing
+ #include "hg_dj_logic.h"   // v3.6.7-dj tap vs swipe, DJ buttons
+ #include "hg_meme_overlay.h"   // v3.6.7-dj6 full-screen meme (self.screen.show_image)
+ #include "hg_timer_overlay.h"  // focus-timer badge + alert (polls the Pi)
+@@ -1095,6 +1096,7 @@ public:
+         InitializeServo();
+         InitializeSensors();   // ★ 传感器（摸头/摇晃）+ 待机小动作
+         hg_wifi_add::Init();   // wifi-add.patch: self.wifi.add_network (add only, never touches the live connection)
++        hg_link_watchdog::Start();   // link-resilience.patch: a link that is "up" but passes nothing is dropped and redone
+         // headphone-girl patch: SD / profile / face-cache / dance / face tools
+         hg_agent::RegisterTools(GetDisplay(), camera_, servo_);
+         // camera-stream.patch: self.camera.stream. The red light is the "being watched" cue; "normal" hands the LEDs back.

@@ -1,0 +1,35 @@
+{# Add WiFi (POST /ui/pi/wifi re-renders this whole card). The password field is never given a value. #}
+<div class="card-body p-3" id="pi-wifi">
+  <div class="font-semibold text-sm px-1">Add WiFi</div>
+  <p class="text-xs text-base-content/60 px-1">Adds the network to the Pi and to the robot. A wrong password never moves either off the network it is on.</p>
+  <form hx-post="/ui/pi/wifi" hx-target="#pi-wifi-card" hx-swap="innerHTML" hx-disabled-elt="find button"
+        hx-indicator="#pi-wifi-wait" hx-on::before-swap="if(event.detail.xhr.status===400){event.detail.shouldSwap=true;event.detail.isError=false;}"
+        class="flex flex-col gap-2 mt-2" autocomplete="off">
+    <label class="form-control"><span class="text-xs text-base-content/60">Network name</span>
+      <input type="text" name="ssid" value="{{ ssid }}" maxlength="64" class="input input-bordered w-full{% if field == 'ssid' %} input-error{% endif %}"
+             autocapitalize="off" autocorrect="off" spellcheck="false" required></label>
+    <label class="form-control"><span class="text-xs text-base-content/60">Password (empty for an open network)</span>
+      <input type="password" name="password" value="" maxlength="80" class="input input-bordered w-full{% if field == 'password' %} input-error{% endif %}"
+             autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <label class="flex items-center gap-3 cursor-pointer min-h-11">
+      <input type="checkbox" name="anchor" value="1" class="checkbox"{% if anchor %} checked{% endif %}>
+      <span class="text-sm">This is my phone hotspot (used only when no other saved network is in range)</span></label>
+    <div class="flex items-center gap-3">
+      <button type="submit" class="btn btn-primary btn-sm min-h-11">Add network</button>
+      <span id="pi-wifi-wait" class="htmx-indicator text-xs text-base-content/60">asking both devices...</span>
+    </div>
+  </form>
+  {% if error %}<div class="alert alert-warning dotty-alert mt-2" data-field="wifi-error">{{ error }}</div>{% endif %}
+  {% if rows %}
+  <table class="table table-sm mt-2" data-field="wifi-results">
+    <tbody>
+    {% for r in rows %}
+      <tr data-device="{{ r.device }}" data-status="{{ r.status }}">
+        <th class="w-20">{{ "Pi" if r.device == "pi" else "Robot" }}</th>
+        <td><span class="font-semibold">{{ r.status }}</span> <span class="text-xs text-base-content/60">{{ r.note }}</span></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>

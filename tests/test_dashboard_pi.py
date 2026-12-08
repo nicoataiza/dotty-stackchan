@@ -71,6 +71,7 @@ class FakeStack:
     def __init__(self) -> None:
         self.online = True
         self.presence: list | None = None   # the idle-poll rows of /xiaozhi/admin/devices; None = an older server without them
+        self.robot_status: list | None = []   # /xiaozhi/admin/robot-status rows ({device_id, age_s, report}); None = a 404 from an older server
         self.photo_on_take = True
         self.photo: tuple[bytes, float] | None = None
         self.calls: list[tuple[str, dict]] = []
@@ -124,6 +125,10 @@ class FakeStack:
                     if outer.presence is not None:
                         body["presence"] = outer.presence
                     return self._send(200, json.dumps(body).encode())
+                if url.path == "/xiaozhi/admin/robot-status":
+                    if outer.robot_status is None:
+                        return self._send(404, b"{}")
+                    return self._send(200, json.dumps({"devices": outer.robot_status}).encode())
                 if url.path == "/xiaozhi/admin/songs":
                     return self._send(200, json.dumps({"files": ["tune.mid"]}).encode())
                 self._send(404, b"{}")
@@ -960,6 +965,7 @@ def test_carry_over_38_pi_profile_serves_no_docs_or_openapi_and_others_keep_them
 @pytest.fixture
 def live(env, stack, monkeypatch):
     monkeypatch.setenv("STACKCHAN_FIRMWARE", "nous-girl")
+    monkeypatch.setattr(pi_dashboard, "_live_session", {"until": 0.0, "retries": 0, "last": 0.0, "seen_live": 0})
     monkeypatch.setenv("DOTTY_VISION_LATEST_URL", f"http://127.0.0.1:{stack.port}/mcp/vision/latest")
     return stack
 
@@ -1074,3 +1080,73 @@ def test_head_pad_is_always_on_the_camera_tab_and_live_only_while_streaming(clie
     assert "data-cam-pad" in ready and 'aria-disabled="true"' in ready and "Open the camera to move her head" in ready
     started = Page(client).post("/ui/pi/actions/live", on="1").text
     assert "data-cam-pad" in started and 'aria-disabled="true"' not in started and "Drag the pad" in started
+
+
+# --- camera auto-reconnect after a WiFi stall (2026-12-08; AI-drafted, Claude Opus 5.5) ------------------
+def _open_and_watch(client, live):
+    page = Page(client)
+    page.post("/ui/pi/actions/live", on="1")
+    assert 'data-live="on"' in client.get("/ui/pi/live").text          # seen live this session
+    return page
+
+
+def _stall(live, monkeypatch):
+    live.stream_active, live.stream_ended = False, "the upload broke off"
+    pi_dashboard._live_session["last"] -= 60                            # past the retry gap
+
+
+def test_stalled_stream_reconnects_while_the_camera_is_open(client, live, monkeypatch):
+    _open_and_watch(client, live)
+    before = len(stream_calls(live))
+    _stall(live, monkeypatch)
+    card = client.get("/ui/pi/live").text
+    assert len(stream_calls(live)) == before + 1 and stream_calls(live)[-1]["on"] is True
+    assert 'data-live="on"' in card                                    # the fake robot streams again at once
+
+
+def test_reconnect_shows_progress_while_she_wakes(client, live, monkeypatch):
+    _open_and_watch(client, live)
+    live.online, live.robot_answers_wake = False, "later"
+    _stall(live, monkeypatch)
+    card = client.get("/ui/pi/live").text
+    assert "reconnecting" in card and "try 1 of" in card and "/ui/pi/live?waiting=1" in card
+    live.stream_waking = False                                          # that try expired
+    between = client.get("/ui/pi/live?waiting=1").text
+    assert "didn't start" not in between and "reconnecting" in between
+
+
+def test_no_reconnect_inside_the_gap_or_after_exit_or_a_normal_end(client, live, monkeypatch):
+    page = _open_and_watch(client, live)
+    live.stream_active, live.stream_ended = False, "the upload broke off"
+    before = len(stream_calls(live))
+    client.get("/ui/pi/live")                                           # just opened: inside the retry gap
+    assert len(stream_calls(live)) == before
+    live.stream_ended = "a conversation started"                        # not a bad end
+    pi_dashboard._live_session["last"] -= 60
+    client.get("/ui/pi/live")
+    assert len(stream_calls(live)) == before
+    page.post("/ui/pi/actions/live", on="0")                            # Exit
+    after_exit = len(stream_calls(live))
+    _stall(live, monkeypatch)
+    assert "The last stream ended" in client.get("/ui/pi/live").text
+    assert len(stream_calls(live)) == after_exit
+
+
+def test_reconnects_are_capped_per_session(client, live, monkeypatch):
+    _open_and_watch(client, live)
+    live.stream_starts = False                                          # she never comes back
+    before = len(stream_calls(live))
+    for _ in range(pi_dashboard.LIVE_RETRY_MAX + 3):
+        _stall(live, monkeypatch)
+        client.get("/ui/pi/live")
+    assert len(stream_calls(live)) - before == pi_dashboard.LIVE_RETRY_MAX
+    assert "The last stream ended" in client.get("/ui/pi/live").text
+
+
+def test_never_live_this_session_is_not_retried(client, live, monkeypatch):
+    live.stream_starts = False
+    Page(client).post("/ui/pi/actions/live", on="1")                     # she never started
+    before = len(stream_calls(live))
+    _stall(live, monkeypatch)
+    client.get("/ui/pi/live")
+    assert len(stream_calls(live)) == before

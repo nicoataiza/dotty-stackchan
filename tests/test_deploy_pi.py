@@ -43,6 +43,27 @@ def mode(p):
 
 # ---- render_config -------------------------------------------------------------------
 
+def test_templates_ship_the_thinking_filler_defaults():
+    """Both templates carry the filler block, and it parses to exactly the module's defaults."""
+    spec = importlib.util.spec_from_file_location("piper_filler_cfg", ROOT / "custom-providers" / "piper_local" / "filler.py")
+    filler = importlib.util.module_from_spec(spec)
+    sys.modules["piper_filler_cfg"] = filler
+    spec.loader.exec_module(filler)
+    rendered = yaml.safe_load(rc.render((PI / "config.template.yaml").read_text(), VALUES))
+    root = yaml.safe_load((ROOT / ".config.yaml.template").read_text())
+    for cfg in (rendered, root):
+        raw = cfg["TTS"]["LocalPiper"]["filler"]
+        assert raw == {"enabled": True, "delay_ms": 600, "phrases": list(filler.DEFAULT_PHRASES)}
+        parsed = filler.parse_config(raw)
+        assert (parsed.enabled, parsed.delay_s, parsed.phrases) == (True, 0.6, filler.DEFAULT_PHRASES)
+
+
+def test_compose_files_mount_the_filler_helper_next_to_piper_local():
+    mount = "custom-providers/piper_local/filler.py:/opt/xiaozhi-esp32-server/core/providers/tts/piper_filler.py:ro"
+    for name in ("deploy/pi/compose.yml", "docker-compose.yml.template", "compose.all-in-one.yml"):
+        assert mount in (ROOT / name).read_text(), name
+
+
 def test_render_selects_the_pi_stack_and_fills_placeholders():
     cfg = yaml.safe_load(rc.render((PI / "config.template.yaml").read_text(), VALUES))
     sel = cfg["selected_module"]
@@ -105,8 +126,61 @@ def test_init_env_generates_token_once_with_mode_600(tmp_path):
     assert env.read_text() == first and mode(env) == 0o600
 
 
-def test_detect_ip_returns_an_ipv4():
-    assert rc.HOST_RE.match(rc.detect_ip())
+def test_DW_1_3_default_address_is_short_hostname_dot_local(monkeypatch):
+    monkeypatch.setattr(rc.socket, "gethostname", lambda: "stackchan-pi.lan")
+    assert rc.default_address() == "stackchan-pi.local" and rc.HOST_RE.match(rc.default_address())
+
+
+def test_DW_1_3_default_address_plain_hostname(monkeypatch):
+    monkeypatch.setattr(rc.socket, "gethostname", lambda: "stackchan-pi")
+    assert rc.default_address() == "stackchan-pi.local"
+
+
+@pytest.mark.parametrize("name", ["my_pi", "", "Pi Zero", "-bad", "bad-", "a" * 64, ".lan"])
+def test_DW_1_3_invalid_hostname_falls_back_to_detected_ip(monkeypatch, name):
+    monkeypatch.setattr(rc.socket, "gethostname", lambda: name)
+    monkeypatch.setattr(rc, "detect_ip", lambda: "192.0.2.7")
+    assert rc.default_address() == "192.0.2.7" and rc.HOST_RE.match(rc.default_address())
+
+
+def test_DW_1_3_63_char_label_is_valid(monkeypatch):
+    monkeypatch.setattr(rc.socket, "gethostname", lambda: "a" * 63)
+    assert rc.default_address() == "a" * 63 + ".local" and rc.HOST_RE.match(rc.default_address())
+
+
+def test_DW_1_3_invalid_hostname_and_no_ip_is_a_clear_error(monkeypatch, tmp_path):
+    monkeypatch.setattr(rc.socket, "gethostname", lambda: "my_pi")
+    monkeypatch.setattr(rc, "detect_ip", lambda: "")
+    with pytest.raises(rc.ConfigError, match="PI_IP"):
+        rc.default_address()
+    env = tmp_path / ".env"
+    assert rc.main(["--env", str(env), "--init-env"]) == 2 and not env.exists()
+
+
+def test_detect_ip_rejects_loopback_and_errors(monkeypatch):
+    class S:
+        def __init__(self, *a): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def connect(self, addr): pass
+        def getsockname(self): return ("127.0.0.1", 1)
+    monkeypatch.setattr(rc.socket, "socket", S)
+    assert rc.detect_ip() == ""
+    monkeypatch.setattr(S, "connect", lambda self, a: (_ for _ in ()).throw(OSError("unreachable")))
+    assert rc.detect_ip() == ""
+
+
+def test_DW_1_3_init_env_without_an_address_writes_hostname_local(tmp_path, monkeypatch):
+    monkeypatch.setattr(rc.socket, "gethostname", lambda: "stackchan-pi")
+    env = tmp_path / ".env"
+    rc.init_env(env, PI / ".env.example")
+    vals = rc.parse_env_file(env)
+    assert vals["PI_IP"] == "stackchan-pi.local"
+    rc.validate({**VALUES, **vals, "MODELS_DIR": "/m"})
+
+
+def test_DW_1_3_ip_address_still_validates():
+    rc.validate({**VALUES, "PI_IP": "192.0.2.128"})
 
 
 def test_build_values_falls_back_to_hermes_profile_key(tmp_path):
@@ -123,7 +197,7 @@ def test_build_values_falls_back_to_hermes_profile_key(tmp_path):
 
 def test_main_renders_mode_600_and_never_prints_secrets(tmp_path, capsys):
     env, hermes, out = tmp_path / ".env", tmp_path / "h.env", tmp_path / "data" / ".config.yaml"
-    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.168.1.5\n")
+    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.0.2.5\n")
     hermes.write_text("API_SERVER_KEY=supersecretkey123\n")
     argv = ["--env", str(env), "--hermes-env", str(hermes), "--out", str(out)]
     assert rc.main(argv) == 0
@@ -696,7 +770,7 @@ def test_build_values_defaults_and_hermes_fallback_for_both_secrets(tmp_path):
 def test_main_writes_voice_env_mode_600_and_selects_the_provider(tmp_path, capsys):
     env, hermes = tmp_path / ".env", tmp_path / "h.env"
     out, venv = tmp_path / "data" / ".config.yaml", tmp_path / "data" / "voice.env"
-    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.168.1.5\nTZ=Australia/Adelaide\nLLM_PROVIDER=OpenAICompat\n")
+    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.0.2.5\nTZ=Australia/Adelaide\nLLM_PROVIDER=OpenAICompat\n")
     hermes.write_text("API_SERVER_KEY=hermeskey123\nDEEPSEEK_API_KEY=dsk-secret-456\n")
     argv = ["--env", str(env), "--hermes-env", str(hermes), "--out", str(out), "--voice-env-out", str(venv)]
     assert rc.main(argv) == 0
@@ -708,7 +782,7 @@ def test_main_writes_voice_env_mode_600_and_selects_the_provider(tmp_path, capsy
 
 def test_main_warns_when_there_is_no_deepseek_key(tmp_path, capsys):
     env, hermes = tmp_path / ".env", tmp_path / "h.env"
-    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.168.1.5\n")
+    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.0.2.5\n")
     hermes.write_text("API_SERVER_KEY=hermeskey123\n")
     argv = ["--env", str(env), "--hermes-env", str(hermes), "--out", str(tmp_path / "c"),
             "--voice-env-out", str(tmp_path / "v")]
@@ -717,7 +791,7 @@ def test_main_warns_when_there_is_no_deepseek_key(tmp_path, capsys):
 
 def test_main_refuses_an_unwritable_voice_secret_without_printing_it(tmp_path, capsys):
     env, hermes = tmp_path / ".env", tmp_path / "h.env"
-    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.168.1.5\n")
+    env.write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.0.2.5\n")
     hermes.write_text("API_SERVER_KEY=bad value with spaces\n")
     argv = ["--env", str(env), "--hermes-env", str(hermes), "--out", str(tmp_path / "c"),
             "--voice-env-out", str(tmp_path / "v")]
@@ -734,7 +808,7 @@ def _switch_sandbox(tmp_path, monkeypatch):
     for name in ("render_config.py", "config.template.yaml", "switch-llm.sh"):
         shutil.copy(PI / name, deploy / name)
     (deploy / "switch-llm.sh").chmod(0o755)
-    (deploy / ".env").write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.168.1.5\nTZ=Australia/Adelaide\n"
+    (deploy / ".env").write_text(f"DOTTY_ADMIN_TOKEN={TOKEN}\nPI_IP=192.0.2.5\nTZ=Australia/Adelaide\n"
                                  "LLM_PROVIDER=HermesVoiceLLM\nDOTTY_KID_MODE=false\n")
     (deploy / ".env").chmod(0o600)
     home = tmp_path / "home"

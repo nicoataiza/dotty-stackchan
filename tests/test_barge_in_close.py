@@ -186,3 +186,37 @@ class TestBargeInStorm(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestThinkingFillerMutesBargeIn(unittest.TestCase):
+    """2026-12-08: "What do you see" -> filler "One sec..." -> a sound on her mic counted as a barge-in
+    (the filler made her "speaking"), the turn was aborted and the photo answer was dropped."""
+
+    def _feed(self, filler):
+        conn = _conn()
+        conn.tts = _ns(thinking_filler=filler) if filler is not ... else None
+        conn.vad = _ns(is_vad=lambda c, a: True)
+        conn.asr = _ns(receive_audio=AsyncMock())
+        abort = AsyncMock()
+
+        async def go():
+            with patch.object(rah, "handleAbortMessage", new=abort), \
+                 patch.object(rah, "no_voice_close_connect", new=AsyncMock()):
+                await rah.handleAudioMessage(conn, b"frame")
+        asyncio.run(go())
+        return abort.await_count, conn.asr.receive_audio.await_count
+
+    def test_holding_filler_ignores_the_mic_no_abort_no_asr(self):
+        self.assertEqual(self._feed(_ns(holding=lambda: True)), (0, 0))
+
+    def test_after_the_reply_started_barge_in_works_as_before(self):
+        self.assertEqual(self._feed(_ns(holding=lambda: False)), (1, 1))
+
+    def test_no_filler_or_no_tts_keeps_the_old_behaviour(self):
+        self.assertEqual(self._feed(None), (1, 1))
+        self.assertEqual(self._feed(...), (1, 1))
+
+    def test_a_broken_filler_never_mutes_the_mic(self):
+        def boom():
+            raise RuntimeError("bad")
+        self.assertEqual(self._feed(_ns(holding=boom)), (1, 1))
