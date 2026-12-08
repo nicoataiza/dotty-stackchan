@@ -279,3 +279,70 @@ def test_default_phrases_are_short_ascii_and_emoji_free():
 @pytest.mark.parametrize("name", ["_quiet"])
 def test_quiet_logger_accepts_anything(name):
     assert getattr(f, name)("x") is None
+
+
+# ---- holding: mic ignored while the filler is out and the reply is not (2026-12-08) ----------
+
+class Clock:
+    def __init__(self):
+        self.t = 100.0
+
+    def __call__(self):
+        return self.t
+
+
+def make_clocked(**kw):
+    clock = Clock()
+    FakeTimer.made = []
+    out = []
+    filler = f.ThinkingFiller(delay_s=0.6, clips=kw.get("clips") or Clips(),
+                              emit=kw.get("emit") or (lambda t, p: out.append((t, p))),
+                              is_aborted=kw.get("aborted", lambda: False), log=lambda m: None,
+                              timer_factory=FakeTimer, clock=clock)
+    return filler, clock, out
+
+
+def test_not_holding_before_anything_fires():
+    filler, _, _ = make_clocked()
+    assert filler.holding() is False
+    filler.arm()
+    assert filler.holding() is False          # armed but not fired: the robot is not "speaking" yet
+
+
+def test_holding_from_fire_until_the_reply_cancels_it():
+    filler, _, out = make_clocked()
+    filler.arm()
+    FakeTimer.made[0].fire()
+    assert out and filler.holding() is True
+    filler.cancel()                           # reply text arrived
+    assert filler.holding() is False
+
+
+def test_a_new_turn_clears_the_hold():
+    filler, _, _ = make_clocked()
+    filler.arm()
+    FakeTimer.made[0].fire()
+    filler.arm()
+    assert filler.holding() is False
+
+
+def test_hold_expires_after_the_cap_so_the_user_can_speak_again():
+    filler, clock, _ = make_clocked()
+    filler.arm()
+    FakeTimer.made[0].fire()
+    clock.t += f.HOLD_MAX_S - 0.01
+    assert filler.holding() is True
+    clock.t += 0.02
+    assert filler.holding() is False
+
+
+@pytest.mark.parametrize("kw", [
+    {"aborted": lambda: True},
+    {"clips": Clips(clip=None)},
+    {"emit": lambda t, p: (_ for _ in ()).throw(RuntimeError("queue gone"))},
+])
+def test_no_hold_when_nothing_was_played(kw):
+    filler, _, _ = make_clocked(**kw)
+    filler.arm()
+    FakeTimer.made[0].fire()
+    assert filler.holding() is False

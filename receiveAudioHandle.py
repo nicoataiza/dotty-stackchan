@@ -1256,8 +1256,24 @@ def _note_barge_in(conn: "ConnectionHandler", now: float | None = None) -> bool:
     return True
 
 
+def _thinking_filler_holding(conn: "ConnectionHandler") -> bool:
+    """True while the thinking filler has played and the reply has not started (see filler.holding)."""
+    filler = getattr(getattr(conn, "tts", None), "thinking_filler", None)
+    if filler is None:
+        return False
+    try:
+        return bool(filler.holding())
+    except Exception:  # noqa: BLE001 - never let the filler break audio handling
+        return False
+
+
 async def handleAudioMessage(conn: "ConnectionHandler", audio):
     if getattr(conn, "is_exiting", False):
+        return
+    if _thinking_filler_holding(conn):
+        # The filler made the server count her as speaking, so any sound here (the tail of the
+        # question, her own voice) would be taken as a barge-in and abort the turn, dropping the
+        # real reply. Ignore the mic until the reply's text arrives (at most filler.HOLD_MAX_S).
         return
     have_voice = conn.vad.is_vad(conn, audio)
     if hasattr(conn, "just_woken_up") and conn.just_woken_up:

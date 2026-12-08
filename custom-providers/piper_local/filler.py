@@ -24,6 +24,7 @@ import math
 import random
 import re
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
@@ -32,6 +33,9 @@ DEFAULT_DELAY_MS = 600.0
 MAX_DELAY_MS = 5000.0
 MAX_PHRASES = 16
 MAX_PHRASE_CHARS = 60
+# Longest a fired filler mutes barge-in while the reply is awaited (slowest reply seen: ~10 s). After it the
+# mic counts again, so a hung brain never leaves the user unable to speak.
+HOLD_MAX_S = 15.0
 _FALSE_WORDS = frozenset({"false", "0", "no", "off"})
 _TRUE_WORDS = frozenset({"true", "1", "yes", "on"})
 
@@ -159,12 +163,23 @@ def shared_clips(key: Any, phrases: Sequence[str], render: Callable[[str], Seque
 class ThinkingFiller:
     def __init__(self, *, delay_s: float, clips: FillerClips, emit: Callable[[str, list], None],
                  is_aborted: Callable[[], bool], log: Callable[[str], None] = _quiet,
-                 timer_factory: Callable[..., Any] = threading.Timer) -> None:
+                 timer_factory: Callable[..., Any] = threading.Timer,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self._delay_s, self._clips, self._emit = delay_s, clips, emit
         self._is_aborted, self._log, self._timer_factory = is_aborted, log, timer_factory
+        self._clock = clock
         self._lock = threading.Lock()
         self._gen = 0          # bumped by every arm, cancel and firing: a timer fires only for its own gen
         self._timer: Any = None
+        self._hold_until = 0.0  # while clock() < this, a filler is out and the reply is not: see holding()
+
+    def holding(self) -> bool:
+        """True from the moment a filler is queued until the reply's text (or the end of the turn) arrives,
+        for at most HOLD_MAX_S. While it holds, the server treats the robot as speaking, so any sound on her
+        mic would count as a barge-in and abort the turn, discarding the real reply (seen 2026-12-08:
+        "What do you see" -> "One sec..." -> VAD abort -> the photo answer was dropped). The audio handler
+        ignores mic audio while this is true. Lock-free read: one float, written under the lock."""
+        return self._clock() < self._hold_until
 
     def arm(self) -> None:
         """Start this turn's one-shot timer (replacing any pending one)."""
@@ -185,6 +200,7 @@ class ThinkingFiller:
             self._timer.cancel()
             self._timer = None
         self._gen += 1
+        self._hold_until = 0.0
 
     def _fire(self, gen: int) -> None:
         with self._lock:
@@ -208,4 +224,5 @@ class ThinkingFiller:
             except Exception as exc:  # noqa: BLE001 - a filler must never break a voice turn
                 self._log(f"filler: queueing {clip[0]!r} failed: {type(exc).__name__}: {exc}")
                 return
+            self._hold_until = self._clock() + HOLD_MAX_S
             self._log(f"filler: played {clip[0]!r}")
