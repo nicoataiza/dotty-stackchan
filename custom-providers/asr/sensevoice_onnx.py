@@ -11,9 +11,9 @@ from core.providers.asr.base import ASRProviderBase
 from core.providers.asr.dto.dto import InterfaceType
 
 try:  # mounted next to this file; an older compose without the mount just has no live captions
-    from core.providers.asr.live_caption import LiveCaptions, parse_config as parse_live_captions
+    from core.providers.asr.live_caption import LiveCaptions, MicMeter, parse_config as parse_live_captions
 except ImportError:  # pragma: no cover - depends on the deploy
-    LiveCaptions = None
+    LiveCaptions = MicMeter = None
 
 TAG = __name__
 logger = setup_logging()
@@ -98,6 +98,7 @@ class ASRProvider(ASRProviderBase):
 
         # Live captions (live_caption.py): what she hears, on her screen, while the user talks.
         self.live_captions = None
+        self.mic_meter = MicMeter(log=lambda m: logger.bind(tag=TAG).info(m)) if MicMeter is not None else None
         if LiveCaptions is not None:
             warn = lambda m: logger.bind(tag=TAG).warning(m)  # noqa: E731
             interval = parse_live_captions(config.get("live_captions"), warn)
@@ -106,6 +107,11 @@ class ASRProvider(ASRProviderBase):
                 logger.bind(tag=TAG).info(f"live captions on, every {interval:.2f}s while the user speaks")
 
     async def receive_audio(self, conn, audio, audio_have_voice):
+        if self.mic_meter is not None:
+            try:
+                self.mic_meter.on_frame(conn, bool(audio_have_voice))
+            except Exception as e:
+                logger.bind(tag=TAG).warning(f"mic meter skipped: {e}")
         await super().receive_audio(conn, audio, audio_have_voice)
         if self.live_captions is not None:
             try:

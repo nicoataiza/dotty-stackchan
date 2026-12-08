@@ -206,3 +206,27 @@ def test_parse_config():
         assert lc.parse_config({"interval_ms": bad}, logs.append) == lc.DEFAULT_INTERVAL_S
     assert lc.parse_config(7, logs.append) == lc.DEFAULT_INTERVAL_S
     assert len(logs) == 5
+
+
+def test_mic_meter_reports_each_window():
+    clock, logs = Clock(), []
+    meter = lc.MicMeter(log=logs.append, clock=clock)
+    c = types.SimpleNamespace(client_have_voice=True)
+    meter.on_frame(c, have_voice=False)   # window starts
+    for i in range(100):                  # 0.1 s frames with one 2 s stall: ~11.9 s, one full window
+        clock.t += 2.0 if i == 50 else 0.1
+        meter.on_frame(c, have_voice=i % 4 == 0)
+    assert len(logs) == 1
+    line = logs[0]
+    assert line.startswith("mic 10.") and "/1" in line and " speech, " in line
+    assert "longest gap 2.00s" in line and "in speech: yes" in line
+
+
+def test_mic_meter_starts_fresh_after_a_long_pause():
+    clock, logs = Clock(), []
+    meter = lc.MicMeter(log=logs.append, clock=clock, window_s=1.0)
+    c = types.SimpleNamespace(client_have_voice=False)
+    meter.on_frame(c, False)
+    clock.t += 60                         # next listening session
+    meter.on_frame(c, False)
+    assert logs == [] and c._dotty_mic_meter["frames"] == 1

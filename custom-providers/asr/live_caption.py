@@ -128,3 +128,40 @@ class LiveCaptions:
             self._log(f"live caption failed: {type(exc).__name__}: {exc}")
         finally:
             state.busy = False
+
+
+FRAME_S = 0.06          # the robot sends one 60 ms Opus frame at a time
+METER_WINDOW_S = 10.0
+
+
+class MicMeter:
+    """Every METER_WINDOW_S of listening, one line on how the robot's mic audio is arriving:
+    "mic 10.0s: 121/167 frames, 34 speech, longest gap 1.84s, in speech: yes".
+
+    Few frames or long gaps = the audio is stalling on the way (WiFi). Full frame count but the VAD
+    "in speech" the whole time = background noise keeps the utterance from ever ending. Full count,
+    no speech = she is sending silence (mic or distance). Per-connection state lives on the connection.
+    """
+
+    def __init__(self, *, log: Callable[[str], None], clock: Callable[[], float] = time.monotonic,
+                 window_s: float = METER_WINDOW_S) -> None:
+        self._log, self._clock, self._window = log, clock, window_s
+
+    def on_frame(self, conn: Any, have_voice: bool) -> None:
+        now = self._clock()
+        st = getattr(conn, "_dotty_mic_meter", None)
+        if st is None or now - st["last"] > 3 * self._window:   # first frame, or a new listening session
+            st = {"start": now, "last": now, "frames": 0, "speech": 0, "gap": 0.0}
+            conn._dotty_mic_meter = st
+        st["gap"] = max(st["gap"], now - st["last"])
+        st["last"] = now
+        st["frames"] += 1
+        st["speech"] += 1 if have_voice else 0
+        span = now - st["start"]
+        if span < self._window:
+            return
+        expect = int(round(span / FRAME_S))
+        in_speech = "yes" if getattr(conn, "client_have_voice", False) else "no"
+        self._log(f"mic {span:.1f}s: {st['frames']}/{expect} frames, {st['speech']} speech, "
+                  f"longest gap {st['gap']:.2f}s, in speech: {in_speech}")
+        st.update(start=now, frames=0, speech=0, gap=0.0)
