@@ -5,7 +5,26 @@
 
 Goal: the Pi (voice server and dashboard) and the robot work at any venue with no per-venue robot config. The robot finds the Pi by the mDNS name `stackchan-pi.local`; the phone reaches the dashboard over Tailscale at `https://<tailnet-name>.ts.net`.
 
-<!-- evidence: Phase 6 end-to-end results to be added -->
+## Evidence (2026-12-08, home router 2.4 GHz switched off, phone hotspot on)
+
+| Check | Result |
+|---|---|
+| Pi on the hotspot | hotspot profile active, 172.20.10.x, signal 82 %, channel 6. Tailscale still reached it, and the dashboard opened on the phone. |
+| Robot on the hotspot | Her boot log: `Scanning saved channel 3` (home), then `Scanning all channels`, `Found AP: <hotspot>, RSSI -40, Channel 6`, `Got IP 172.20.10.x`. |
+| Robot finds the Pi by name | `EspTcp: Resolved stackchan-pi.local -> 172.20.10.x`, then her OTA check-in answered by the Pi (17:41:43). No robot config changed. |
+| Voice | "Hey Jenny", then "The weather like in Adelaide?", recognised in 0.15 s and answered. |
+| Camera | 4.5-4.6 fps steady for its whole run (59 frames), ended only when closed. On the home WiFi the same robot managed 2.5-2.7 fps and cut off after 7-14 s. |
+
+Deviations from the planned test: the router was not unplugged. Its 5 GHz network stayed up, so the Pi was moved by hand
+(`sudo nmcli connection up <hotspot>`), because NetworkManager does not leave a working network for a lower-priority one.
+Only the robot's move was automatic. The return leg (router back, hotspot off) was not run.
+
+Two things learned:
+- **The robot sticks to her last network.** At boot she first scans only the channel she last used, and joins her old
+  network if it is there; she does a full scan only when it is gone. At a venue that is what you want. At home she ignores
+  the hotspot until the home 2.4 GHz network is off or out of range.
+- **Home 2.4 GHz on channel 3 caused the camera cut-offs and missed speech.** The robot's own log said "a frame could not
+  be sent within 2 s" at -60 to -73 dBm. Channel 3 overlaps both 1 and 6; use 1, 6 or 11 at 20 MHz width.
 
 ## 1. One-time setup (at home)
 
