@@ -34,7 +34,7 @@ VAD:
     threshold: 0.5
     threshold_low: 0.3
     model_dir: models/snakers4_silero-vad
-    min_silence_duration_ms: 500
+    min_silence_duration_ms: 850   # a natural mid-sentence pause (~0.5-0.8 s) must not end the turn (2026-12-08)
     min_speech_duration_ms: 250
 
 ASR:

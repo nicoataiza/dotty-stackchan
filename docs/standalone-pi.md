@@ -372,3 +372,9 @@ voice server's healthcheck has a 120 s start period; Hermes answers `/health` wi
 - `play_song`/dances render MIDI with fluidsynth; Phase 3's `play_song` tool depends on that layer.
 - The device WebSocket only lives during a conversation; `capture_tools.py` therefore reads the log of the most recent session.
 - Replies can be longer than one sentence; spoken length is steered by SOUL.md and the per-turn suffix, not this deploy.
+- Turn-taking and audio smoothness (2026-12-08, from the robot's own serial log): the VAD ends a turn after
+  `min_silence_duration_ms: 850` of silence (was 500, which split "No, I was just curious... when's the next holiday?"
+  into two turns at the pause), and the image's `scripts/patch-audio-lead.py` lets the server send TTS audio up to
+  400 ms ahead of real time at all times (upstream sent only a 300 ms burst at the start of a turn and nothing ahead
+  after a pause, so WiFi jitter was heard as stutter). The robot buffers up to 1200 ms. Revert either by restoring
+  500 in `config.template.yaml` or removing the Dockerfile's last layer, then `docker compose up -d --build`.
