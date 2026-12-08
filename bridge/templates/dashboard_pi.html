@@ -37,8 +37,18 @@
   :focus-visible { outline: 2px solid oklch(var(--p)); outline-offset: 2px; }
   ::selection { background: oklch(var(--p) / 0.35); }
 
+  /* Camera tab: the head pad. Absolute: where the knob is, she looks (left/right = turn, up/down = tilt). */
+  .cam-pad { position: relative; width: 100%; max-width: 16rem; aspect-ratio: 2 / 1; border-radius: 0.75rem; touch-action: none;
+             background: oklch(var(--b2)); border: 1px solid oklch(var(--bc) / 0.15); cursor: crosshair; user-select: none; }
+  .cam-pad::before, .cam-pad::after { content: ""; position: absolute; background: oklch(var(--bc) / 0.12); }
+  .cam-pad::before { left: 50%; top: 0; bottom: 0; width: 1px; }
+  .cam-pad::after { left: 0; right: 0; bottom: 18%; height: 1px; }
+  .cam-pad-off { opacity: 0.45; cursor: not-allowed; }
+  .cam-pad:focus-visible { outline: 2px solid oklch(var(--p)); outline-offset: 2px; }
+  .cam-knob { position: absolute; width: 1.75rem; height: 1.75rem; margin: -0.875rem 0 0 -0.875rem; border-radius: 9999px;
+              background: oklch(var(--p)); box-shadow: 0 1px 4px oklch(0 0 0 / 0.3); pointer-events: none; }
   /* Tabs: a bottom bar under the thumb on phones, a row under the header from 640px up. */
-  .tabbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; display: grid; grid-template-columns: repeat(4, 1fr);
+  .tabbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; display: grid; grid-template-columns: repeat(5, 1fr);
             background: oklch(var(--b1)); border-top: 1px solid oklch(var(--bc) / 0.12); padding-bottom: env(safe-area-inset-bottom); }
   .tab { min-height: 3.5rem; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.125rem;
          font-size: 0.8125rem; font-weight: 500; color: oklch(var(--bc) / 0.65); background: none; border: 0; cursor: pointer; }
@@ -183,6 +193,8 @@
 <nav class="tabbar" role="tablist" aria-label="Dashboard sections">
   <button type="button" class="tab" role="tab" id="tab-robot" data-tab="robot" aria-controls="panel-robot" aria-selected="true">
     <svg class="ico" aria-hidden="true"><use href="#i-robot"/></svg><span>Robot</span></button>
+  <button type="button" class="tab" role="tab" id="tab-camera" data-tab="camera" aria-controls="panel-camera" aria-selected="false" tabindex="-1">
+    <svg class="ico" aria-hidden="true"><use href="#i-camera"/></svg><span>Camera</span></button>
   <button type="button" class="tab" role="tab" id="tab-apps" data-tab="apps" aria-controls="panel-apps" aria-selected="false" tabindex="-1">
     <svg class="ico" aria-hidden="true"><use href="#i-apps"/></svg><span>Apps</span></button>
   <button type="button" class="tab" role="tab" id="tab-memory" data-tab="memory" aria-controls="panel-memory" aria-selected="false" tabindex="-1">
@@ -207,10 +219,26 @@
          hx-get="/ui/pi/robot" hx-trigger="load" hx-sync="this:drop" hx-swap="innerHTML" hx-target="this">
       <div class="card-body p-3 animate-pulse"><div class="h-4 bg-base-300 rounded w-1/4"></div></div>
     </div>
+    {# Add WiFi: not inside the robot card, whose controls are disabled while she is idle (this one wakes her). #}
+    <div id="pi-wifi-card" class="card bg-base-100 shadow-sm overflow-hidden"
+         hx-get="/ui/pi/wifi" hx-trigger="load" hx-swap="innerHTML" hx-target="this">
+      <div class="card-body p-3 animate-pulse"><div class="h-4 bg-base-300 rounded w-1/4"></div></div>
+    </div>
   </div>
 
   {# Apps: one card per app. To add an app, add a card here that loads its panel the way the focus timer does
      (hx-trigger="load"), and a router under /ui/pi/ for it; the tab, the layout and the CSRF header are shared. #}
+  {# Camera: the live view and the head pad (pi/live.html). Its own tab so the video is only fetched while it is shown. #}
+  <div id="panel-camera" role="tabpanel" aria-labelledby="tab-camera" data-panel="camera" class="flex flex-col gap-4" hidden>
+    <div id="app-camera" class="card bg-base-100 shadow-sm w-full max-w-2xl mx-auto">
+      <div class="card-body p-4 gap-3">
+        <div id="pi-live" hx-get="/ui/pi/live" hx-trigger="load" hx-swap="innerHTML" hx-target="this">
+          <div class="animate-pulse"><div class="h-4 bg-base-300 rounded w-1/4"></div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="panel-apps" role="tabpanel" aria-labelledby="tab-apps" data-panel="apps" class="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start" hidden>
     <div id="app-focus-timer" class="card bg-base-100 shadow-sm w-full max-w-xl">
       <div class="card-body p-4 gap-3">
@@ -246,6 +274,10 @@
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
       <div id="pi-health-card" class="card bg-base-100 shadow-sm overflow-hidden"
            hx-get="/ui/pi/health" hx-trigger="load, every 10s" hx-sync="this:drop" hx-swap="innerHTML" hx-target="this">
+        <div class="card-body p-3 animate-pulse"><div class="h-4 bg-base-300 rounded w-1/4"></div></div>
+      </div>
+      <div id="pi-robot-health-card" class="card bg-base-100 shadow-sm overflow-hidden"
+           hx-get="/ui/pi/robot-health" hx-trigger="load, every 10s" hx-sync="this:drop" hx-swap="innerHTML" hx-target="this">
         <div class="card-body p-3 animate-pulse"><div class="h-4 bg-base-300 rounded w-1/4"></div></div>
       </div>
       <div id="pi-turns-card" class="card bg-base-100 shadow-sm overflow-hidden"
@@ -294,6 +326,7 @@
         t.tabIndex = on ? 0 : -1;
         document.getElementById('panel-' + t.dataset.tab).hidden = !on;
       });
+      document.dispatchEvent(new CustomEvent('dotty-tab', { detail: name }));
     }
     function fromHash() { show(location.hash.replace('#', '')); }
     tabs.forEach(function (t, i) {
@@ -305,6 +338,73 @@
     });
     window.addEventListener('hashchange', fromHash);
     fromHash();
+  })();
+
+  // Camera tab: the MJPEG <img> only downloads while the tab is shown and the page visible (a hidden tab costs the Pi
+  // and the phone nothing); the head pad sends the newest position at most every 100 ms, never a backlog.
+  (function () {
+    var current = location.hash.replace('#', '') || 'robot';   // the tab script ran first and showed this one
+    function img() { return document.querySelector('#pi-live img[data-live-src]'); }
+    function syncVideo() {
+      var i = img();
+      if (!i) { return; }
+      var want = current === 'camera' && !document.hidden;
+      if (want && !i.getAttribute('src')) { i.setAttribute('src', i.dataset.liveSrc + '&v=' + Date.now()); }
+      if (!want && i.getAttribute('src')) { i.removeAttribute('src'); }
+    }
+    document.addEventListener('dotty-tab', function (e) { current = e.detail; syncVideo(); });
+    document.addEventListener('visibilitychange', syncVideo);
+
+    var head = { yaw: 0, pitch: 15 }, sending = false, dirty = false, last = 0;
+    function swapped() { return localStorage.getItem('dotty-cam-swap') === '1'; }
+    function send() {
+      if (sending) { dirty = true; return; }
+      var wait = 100 - (Date.now() - last);
+      if (wait > 0) { dirty = true; setTimeout(function () { if (dirty) { dirty = false; send(); } }, wait); return; }
+      sending = true; dirty = false; last = Date.now();
+      var t = document.querySelector('meta[name=csrf-token]');
+      fetch('/ui/pi/camera/head', { method: 'POST', credentials: 'same-origin',
+        headers: { 'X-CSRF-Token': t ? t.content : '', 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'yaw=' + head.yaw + '&pitch=' + head.pitch })
+        .catch(function () {}).then(function () { sending = false; if (dirty) { dirty = false; send(); } });
+    }
+    function drawKnob(pad) {
+      var k = pad.querySelector('.cam-knob'), max = +pad.dataset.yawMax;
+      var x = (head.yaw / max) * (swapped() ? -1 : 1);
+      k.style.left = (50 + x * 50) + '%';
+      k.style.top = (100 - (head.pitch - 3) / 84 * 100) + '%';
+      pad.setAttribute('aria-valuetext', 'turn ' + head.yaw + ', tilt ' + head.pitch);
+    }
+    function setHead(pad, yaw, pitch) {
+      var max = +pad.dataset.yawMax;
+      head.yaw = Math.round(Math.max(-max, Math.min(max, yaw)));
+      head.pitch = Math.round(Math.max(3, Math.min(87, pitch)));
+      drawKnob(pad); send();
+    }
+    function fromPointer(pad, e) {
+      var r = pad.getBoundingClientRect(), max = +pad.dataset.yawMax;
+      var x = ((e.clientX - r.left) / r.width) * 2 - 1, y = 1 - (e.clientY - r.top) / r.height;
+      setHead(pad, x * max * (swapped() ? -1 : 1), 3 + y * 84);
+    }
+    function init() {
+      syncVideo();
+      var pad = document.querySelector('#pi-live [data-cam-pad]');
+      if (pad && pad.getAttribute('aria-disabled') === 'true') { drawKnob(pad); return; }   // not streaming yet
+      if (!pad || pad.dataset.ready) { return; }
+      pad.dataset.ready = '1';
+      drawKnob(pad);
+      pad.addEventListener('pointerdown', function (e) { pad.setPointerCapture(e.pointerId); fromPointer(pad, e); e.preventDefault(); });
+      pad.addEventListener('pointermove', function (e) { if (pad.hasPointerCapture(e.pointerId)) { fromPointer(pad, e); } });
+      pad.addEventListener('keydown', function (e) {
+        var s = swapped() ? -1 : 1, d = { ArrowLeft: [-5 * s, 0], ArrowRight: [5 * s, 0], ArrowUp: [0, 5], ArrowDown: [0, -5] }[e.key];
+        if (d) { e.preventDefault(); setHead(pad, head.yaw + d[0], head.pitch + d[1]); }
+      });
+      var c = document.querySelector('#pi-live [data-cam-center]');
+      if (c) { c.addEventListener('click', function () { setHead(pad, 0, 15); }); }
+      var sw = document.querySelector('#pi-live [data-cam-swap]');
+      if (sw) { sw.checked = swapped(); sw.addEventListener('change', function () { localStorage.setItem('dotty-cam-swap', sw.checked ? '1' : '0'); drawKnob(pad); }); }
+    }
+    document.body.addEventListener('htmx:afterSwap', function (e) { if (e.detail.target && e.detail.target.id === 'pi-live') { init(); } });
   })();
 
   // Focus timer. The server sends the time left; the browser counts it down (no clock-skew with the phone)

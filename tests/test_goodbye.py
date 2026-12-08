@@ -98,3 +98,55 @@ def test_soul_tells_jenny_how_to_answer_a_goodbye():
     from pathlib import Path
     soul = (Path(__file__).parent.parent / "hermes-profile" / "stackchan" / "SOUL.md").read_text()
     assert "Say Hey Jenny when you need me" in soul
+
+
+# ---- a goodbye that ends a longer utterance (2026-12-08) ---------------------------------------
+
+@pytest.mark.parametrize("text", [
+    "I just wanted to check on you, goodbye",          # the live case that kept listening
+    "I just wanted to check on you, goodbye.",
+    "Thanks for the story, bye Jenny!",
+    "Remind me to call mum at five. Okay, bye.",
+    "That was fun; see you later",
+    "Great job today - goodbye",
+    "No more questions, that's all for now.",
+])
+def test_trailing_goodbye_matches(text):
+    assert _module._trailing_goodbye(text) is True
+
+
+@pytest.mark.parametrize("text", [
+    "the movie Goodbye Eri",                            # the owner's example
+    "I watched Goodbye Eri, it was sad",
+    "Have you seen Goodbye Eri?",
+    "How do you say goodbye?",
+    "I said goodbye to him",
+    "say bye to my mum",
+    "I loved the movie, Goodbye Eri.",                  # last phrase is a title, not a goodbye
+    "goodbye", "Thanks, bye",                           # whole-utterance goodbyes take the plain path
+    "", None, "tell me a story",
+])
+def test_trailing_goodbye_does_not_match(text):
+    assert _module._trailing_goodbye(text) is False
+
+
+def test_trailing_goodbye_answers_the_rest_then_closes():
+    conn = _conn()
+    abort = _turn(conn, "Remind me to call mum at five, bye")
+    abort.assert_not_awaited()
+    assert conn.close_after_chat is True and conn._dotty_goodbye_pending is True
+    (fn, prompt), _ = conn.executor.submit.call_args
+    assert fn is conn.chat and prompt.startswith("[GOODBYE]")
+    assert "Remind me to call mum at five, bye" in prompt and "goodbye line" in prompt
+
+
+def test_goodbye_inside_a_title_stays_a_normal_turn():
+    conn = _conn()
+    _turn(conn, "Tell me about the movie Goodbye Eri")
+    assert conn.close_after_chat is False
+    assert not getattr(conn, "_dotty_goodbye_pending", False)
+
+
+def test_goodbye_after_prompt_is_bounded():
+    prompt = _module._goodbye_after_prompt("x " * 500 + ", bye")
+    assert len(prompt) < 700

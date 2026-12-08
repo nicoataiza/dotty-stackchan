@@ -9,11 +9,13 @@ import json
 import os
 import pathlib
 import stat
+import types
 import sys
 from unittest.mock import MagicMock
 
 import pytest
 from aiohttp import web
+from multidict import CIMultiDict
 from aiohttp.test_utils import TestClient, TestServer
 
 from bridge import pi_apps
@@ -340,7 +342,7 @@ def test_route_is_registered_and_outside_the_admin_prefix():
 def test_handler_without_server_config_section(env, state):
     server = hs.SimpleHttpServer({})
     class Req:
-        headers = MAC
+        headers = CIMultiDict(MAC)   # as aiohttp hands them (the handler also reads X-HG-Status with getall)
     resp = asyncio.run(server._dotty_focus_timer(Req()))
     assert resp.status == 200
 
@@ -380,3 +382,21 @@ def test_source_has_no_write_path():
     code = "\n".join(ln for ln in block.splitlines() if not ln.lstrip().startswith("#"))
     for needle in ("open(path, \"w", "write", "flock", "os.replace", "chown", "mkstemp", "unlink", "FocusTimer"):
         assert needle not in code, needle
+
+
+# --- live camera wake request (vision_sink.py wake_fields; AI-drafted, Claude Opus 5.5) ------------------------------
+
+def test_pending_camera_wake_rides_on_the_reply(env, state, monkeypatch):
+    """The idle robot holds no WebSocket; a pending wake request reaches her as two flat numbers on this reply."""
+    fields = {"cam_req": 123456, "cam_s": 300}
+    real = make_server
+
+    def with_sink(auth=None):
+        server = real(auth)
+        server.vision_handler = types.SimpleNamespace(wake_fields=lambda: dict(fields))
+        return server
+    monkeypatch.setattr(sys.modules[__name__], "make_server", with_sink)
+    status, _, body = call(state)
+    assert status == 200 and body["cam_req"] == 123456 and body["cam_s"] == 300 and body["state"] == "idle"
+    fields.clear()                                   # nothing pending: the reply is exactly the timer picture
+    assert "cam_req" not in call(state)[2]

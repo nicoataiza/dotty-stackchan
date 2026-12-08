@@ -1,5 +1,5 @@
-<!-- base-commit: f7401ef -->
-<!-- generated: 2026-12-06 -->
+<!-- base-commit: 5663a69 -->
+<!-- generated: 2026-12-06; updated 2026-12-07 -->
 <!-- AI-drafted (Claude Opus 5.5) from a scan of this repo; human review pending. -->
 
 # Code Standards
@@ -78,6 +78,8 @@ Why: providers import `config.*` and `core.*`, which exist only inside the xiaoz
 - Persona prompts → `personas/`.
 - Hermes MCP tool server → `hermes-mcp/<name>/stackchan_<name>/{tools.py,server.py}` + `tests/` + `README.md`; `tools.py` is stdlib + `requests` only, `server.py` is the thin MCP wrapper.
 - Robot firmware change → a new `deploy/robot/nous-girl-build/<feature>.patch`, a `--no-<feature>-patch` switch and its place in the apply order in `build.sh`, host tests in `host-tests/`, Python checks in `tests/test_<feature>_patch.py`, and a numbered section in `docs/nous-girl-firmware.md` (images, hashes, flash and rollback commands, what to check in the serial log).
+- New robot MCP tool the server or dashboard calls → the tool in its `*.patch`, its schema in `docs/nous-girl-firmware-tools.json`, and an entry in `MCP_CALL_TOOLS` (+ `_MCP_CALL_REQUIRED` / `_MCP_CALL_RANGES`) in `custom-providers/xiaozhi-patches/device_command.py`; callers go through `/xiaozhi/admin/mcp-call`, which answers 409 when the robot does not advertise it (`is_advertised`). Exemplar: `self.camera.stream` (`camera-stream.patch`).
+- Host-only Pi work the containers cannot do (hardware, root services) → a small script in `deploy/pi/` run by a user systemd unit that `install.sh` creates, exchanging files with the dashboard through a mounted `data/` subdirectory (`pi-health.sh` → `data/health/`).
 - Built images → `~/stackchan-fw-build/out/<name>-runN/` via `collect.sh` (never overwritten); robot backups → `~/stackchan-robot-backup/<timestamp>/`.
 
 ## 8. Technology Decisions

@@ -22,8 +22,12 @@ TAG = __name__
 
 def _advertised_tools(conn):
     """Original names of the tools the device listed in its MCP tools/list, or None while unknown
-    (no MCP client on the connection, or the list has not arrived yet)."""
+    (no MCP client on the connection, or the list has not fully arrived yet). The list comes in pages and
+    upstream sets `mcp_client.ready` only after the last one, so a partial list counts as unknown (same rule
+    as core.utils.device_command.advertised_tools)."""
     client = getattr(conn, "mcp_client", None)
+    if client is not None and getattr(client, "ready", True) is not True:
+        return None
     mapping = getattr(client, "name_mapping", None)
     if not isinstance(mapping, dict) or not mapping:
         return None
@@ -389,6 +393,33 @@ def _is_goodbye(text: str) -> bool:
     return parse(0, False)
 
 
+# A goodbye can also close a longer utterance as its own last phrase: "I just wanted to check on you,
+# goodbye" (seen 2026-12-08: it went to the brain, which said bye and kept listening). The ASR's
+# punctuation marks the phrase: the text after the last , . ! ? ; : or dash must be a whole goodbye by
+# _is_goodbye, and something must come before it. "How do you say goodbye?", "the movie Goodbye Eri"
+# and "I watched Goodbye Eri, it was sad" stay ordinary conversation.
+_CLAUSE_SPLIT_RE = re.compile(r"[,.!?;:\u2014\u2013\u3002\uff0c\uff01\uff1f]+|\s-\s")
+
+
+def _trailing_goodbye(text: str) -> bool:
+    """True when the utterance is something else followed by a goodbye phrase of its own."""
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(text or "")]
+    clauses = [c for c in clauses if c]
+    if len(clauses) < 2 or not _is_goodbye(clauses[-1]):
+        return False
+    return not _is_goodbye(text)   # a whole-utterance goodbye takes the plain path
+
+
+def _goodbye_after_prompt(text: str) -> str:
+    """The brain's instruction for "<something>, goodbye": answer the rest briefly, then say goodbye."""
+    said = " ".join((text or "").split())[:300]
+    return (
+        f"[GOODBYE] The user said: {said!r} and the conversation ends after your reply. If the first "
+        "part needs a quick answer or a quick action, give it in one short sentence; then add ONE short, "
+        "warm goodbye line that reminds them they can wake you again. Do not ask a question."
+    )
+
+
 GOODBYE_PROMPT = (
     "[GOODBYE] The user just said goodbye, and the conversation ends after your reply. Reply with "
     "ONE short, warm goodbye line (under 12 words) that reminds them they can wake you again "
@@ -735,6 +766,37 @@ def _submit_chat(conn: "ConnectionHandler", text: str) -> None:
     propagation — every voice path goes through here.
     """
     conn.executor.submit(conn.chat, _with_room_view_marker(conn, text))
+
+
+# ---------- Thinking filler ----------
+# The TTS provider (piper_local + filler.py) can play a pre-rendered "Hmm..." when the reply is slow
+# to start. This decides which turns are worth it; the timer, the abort check and the one-shot rule
+# live in the provider. Greeting-only utterances ("hey Dotty", "good morning") are skipped, since
+# "Good question..." before "How can I help?" is wrong; so are injected (server-originated) turns
+# and bracketed server markers ([STATE_WAKE], [GOODBYE], ...).
+_GREETING_WORDS = frozenset({
+    "hi", "hello", "hey", "hiya", "yo", "ok", "okay", "there", "you", "again", "please",
+    "good", "morning", "afternoon", "evening", "night", "dotty", "jenny", "stackchan", "stack", "chan",
+})
+
+
+def _wants_thinking_filler(text: str, injected: bool) -> bool:
+    text = text.strip()
+    if injected or not text or text.startswith("["):
+        return False
+    words = re.findall(r"[a-z']+", text.lower())
+    return bool(words) and not all(word in _GREETING_WORDS for word in words)
+
+
+def _arm_thinking_filler(conn: "ConnectionHandler") -> None:
+    """Start the provider's filler timer, if the TTS has one. Never raises into the turn."""
+    filler = getattr(getattr(conn, "tts", None), "thinking_filler", None)
+    if filler is None:
+        return
+    try:
+        filler.arm()
+    except Exception:  # a filler must never break a voice turn
+        conn.logger.bind(tag=TAG).warning("thinking filler could not be armed")
 
 
 # ---------- Dance / singing mode ----------
@@ -1221,8 +1283,24 @@ def _note_barge_in(conn: "ConnectionHandler", now: float | None = None) -> bool:
     return True
 
 
+def _thinking_filler_holding(conn: "ConnectionHandler") -> bool:
+    """True while the thinking filler has played and the reply has not started (see filler.holding)."""
+    filler = getattr(getattr(conn, "tts", None), "thinking_filler", None)
+    if filler is None:
+        return False
+    try:
+        return bool(filler.holding())
+    except Exception:  # noqa: BLE001 - never let the filler break audio handling
+        return False
+
+
 async def handleAudioMessage(conn: "ConnectionHandler", audio):
     if getattr(conn, "is_exiting", False):
+        return
+    if _thinking_filler_holding(conn):
+        # The filler made the server count her as speaking, so any sound here (the tail of the
+        # question, her own voice) would be taken as a barge-in and abort the turn, dropping the
+        # real reply. Ignore the mic until the reply's text arrives (at most filler.HOLD_MAX_S).
         return
     have_voice = conn.vad.is_vad(conn, audio)
     if hasattr(conn, "just_woken_up") and conn.just_woken_up:
@@ -1375,6 +1453,13 @@ async def startToChat(conn: "ConnectionHandler", text, injected: bool = False):
         conn.executor.submit(conn.chat, GOODBYE_PROMPT)
         return
 
+    if _trailing_goodbye(user_text):
+        conn.logger.bind(tag=TAG).info(f"Goodbye at the end detected: {user_text[:60]}")
+        conn.close_after_chat = True
+        conn._dotty_goodbye_pending = True
+        conn.executor.submit(conn.chat, _goodbye_after_prompt(user_text))
+        return
+
     if _is_help_request(user_text):
         conn.logger.bind(tag=TAG).info(f"Help intent detected: {user_text[:60]}")
         conn.executor.submit(
@@ -1415,6 +1500,8 @@ async def startToChat(conn: "ConnectionHandler", text, injected: bool = False):
         await _handle_dance(conn, dance_name)
         return
 
+    if _wants_thinking_filler(user_text, injected):
+        _arm_thinking_filler(conn)
     _submit_chat(conn, actual_text)
 
 

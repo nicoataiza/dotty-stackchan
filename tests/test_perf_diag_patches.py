@@ -240,7 +240,8 @@ def test_host_test_for_the_diag_logic_passes(tmp_path):
                                    ["--no-mww-patch"]])
 def test_every_combination_applies_cleanly_to_pristine_dj7(tmp_path, flags):
     work = tmp_path / "work"
-    run = subprocess.run(["bash", str(BUILD / "build.sh"), os.environ["NOUS_GIRL_CHECKOUT"], str(work), "--prepare-only", *flags],
+    run = subprocess.run(["bash", str(BUILD / "build.sh"), os.environ["NOUS_GIRL_CHECKOUT"], str(work), "--prepare-only", *flags,
+                          *(["--no-mdns-cache-patch"] if any(f.startswith("--no-") for f in flags) else [])],
                          capture_output=True, text=True, env={**os.environ, "IDF_PATH": "/unused"})
     assert run.returncode == 0, run.stdout + run.stderr
     assert "FAILED" not in run.stdout + run.stderr and "fuzz" not in run.stdout and ".rej" not in run.stdout

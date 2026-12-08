@@ -31,6 +31,7 @@ services:
       # Keep the robot's latest photo in memory on GET /mcp/vision/latest (loopback only) instead of the
       # stock vision-model upload handler; Hermes describes the photo itself.
       - DOTTY_VISION_SINK=1
+      - DOTTY_STREAM_TLS_DIR=/opt/stackchan/stream-tls   # the camera upload only over TLS (vision_sink.py)
       # The voice take_photo direct tool polls that sink (loopback, same host); without this it fails at once.
       - DOTTY_VISION_LATEST_URL=http://127.0.0.1:8003/mcp/vision/latest
       - PERSONA=default
@@ -67,6 +68,7 @@ services:
       - ./data/.config.yaml:/opt/xiaozhi-esp32-server/data/.config.yaml:ro
       - ${MODELS_DIR:?set MODELS_DIR}/sv:/opt/xiaozhi-esp32-server/models/SenseVoiceSmall-onnx:ro
       - ${MODELS_DIR}/piper:/opt/xiaozhi-esp32-server/models/piper:ro
+      - ${MODELS_DIR}/parakeet:/opt/xiaozhi-esp32-server/models/parakeet:ro   # optional (fetch-parakeet.sh, ASR_MODE)
       # providers
       - ../../custom-providers/hermes_voice:/opt/xiaozhi-esp32-server/core/providers/llm/hermes_voice:ro
       - ../../custom-providers/openai_compat:/opt/xiaozhi-esp32-server/core/providers/llm/openai_compat:ro
@@ -79,7 +81,9 @@ services:
       - ${HERMES_MEMORY_DIR:-${HOME}/.hermes/profiles/stackchan/memories}:/data/hermes-memories
       - ../../custom-providers/piper_local/piper_local.py:/opt/xiaozhi-esp32-server/core/providers/tts/piper_local.py:ro
       - ../../custom-providers/piper_local/clause_chunker.py:/opt/xiaozhi-esp32-server/core/providers/tts/piper_clause_chunker.py:ro
+      - ../../custom-providers/piper_local/filler.py:/opt/xiaozhi-esp32-server/core/providers/tts/piper_filler.py:ro
       - ../../custom-providers/asr/sensevoice_onnx.py:/opt/xiaozhi-esp32-server/core/providers/asr/sensevoice_onnx.py:ro
+      - ../../custom-providers/asr/live_caption.py:/opt/xiaozhi-esp32-server/core/providers/asr/live_caption.py:ro
       - ../../custom-providers/textUtils.py:/opt/xiaozhi-esp32-server/core/utils/textUtils.py:ro
       # Dotty patches (admin routes, device command seam, connection registry, OTA)
       - ../../receiveAudioHandle.py:/opt/xiaozhi-esp32-server/core/handle/receiveAudioHandle.py:ro
@@ -92,8 +96,39 @@ services:
       - ../../custom-providers/xiaozhi-patches/ota_handler.py:/opt/xiaozhi-esp32-server/core/api/ota_handler.py:ro
       - ../../custom-providers/xiaozhi-patches/vision_sink.py:/opt/xiaozhi-esp32-server/core/api/vision_sink.py:ro
       - ../../custom-providers/xiaozhi-patches/robot_apps.py:/opt/xiaozhi-esp32-server/core/api/robot_apps.py:ro
+      # the encrypted camera upload's certificate + key (stream-tls.sh); xiaozhi only, read-only
+      - ./data/stream-tls:/opt/stackchan/stream-tls:ro
       - ./data/state:/data/state
       - ../../songs:/opt/xiaozhi-esp32-server/config/assets/songs:ro
+
+  # MQTT+UDP relay (docs/standalone-pi.md, "Voice over UDP"): the robot sends its voice audio over UDP, so a lost
+  # WiFi packet is a 60 ms gap instead of a TCP stall. Used only when VOICE_TRANSPORT=udp in .env (the OTA reply then
+  # points the robot here); harmless otherwise. Bridge network on purpose: only 1883/tcp (MQTT control) and 1883/udp
+  # (audio) are published, the relay's admin API (8007) stays inside the container.
+  mqtt-gateway:
+    build:
+      context: ./mqtt-gateway
+    image: stackchan-mqtt-gateway-pi:local
+    container_name: stackchan-mqtt-gateway
+    restart: unless-stopped
+    env_file:
+      - ./data/mqtt-gateway.env       # MQTT_SIGNATURE_KEY and PUBLIC_IP, written by render_config.py (mode 600)
+    environment:
+      - MQTT_PORT=1883
+      - UDP_PORT=1883
+      - MQTT_TLS_PORT=8883              # voice control over TLS; the robot pins the camera stream's certificate
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # the voice server (host network) on :8000
+    ports:
+      - "1883:1883/tcp"
+      - "1883:1883/udp"
+      - "8883:8883/tcp"
+    volumes:
+      - ./mqtt-gateway/mqtt.json:/app/config/mqtt.json:ro
+      - ./data/stream-tls:/app/tls:ro   # the camera upload's certificate + key (stream-tls.sh), reused for MQTT TLS
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
 
   # Dashboard (Dotty's bridge.py, Pi profile) on :8081/ui. Not started by a plain `docker compose up -d`:
   # it needs DASHBOARD_USER / DASHBOARD_PASS in .env (it refuses to start without them, password >= 12
@@ -121,6 +156,11 @@ services:
     environment:
       - TZ=${TZ:-UTC}
       - DOTTY_DASHBOARD_PROFILE=pi
+      # Owner's decision 2026-12-07: the dashboard is reached ONLY through `tailscale serve` (HTTPS with a real
+      # certificate, end-to-end encrypted). It listens on loopback, so the LAN cannot reach it in plain HTTP.
+      # See docs/standalone-pi.md "Dashboard over Tailscale HTTPS".
+      - DOTTY_BRIDGE_HOST=${DASHBOARD_BIND:-127.0.0.1}
+      - DOTTY_DASHBOARD_HTTPS=${DASHBOARD_HTTPS:-1}
       # Soft defaults on purpose: compose interpolates every service, so a hard `:?` would break
       # `docker compose up -d` for xiaozhi. The app refuses to start on an empty or short password.
       - DOTTY_DASHBOARD_USER=${DASHBOARD_USER:-}
@@ -140,6 +180,7 @@ services:
       - STACKCHAN_ACTIVE_TOOL_FILE=/data/state/active-tool.json   # HermesVoiceLLM writes it while a tool runs; the chip shows it
       - STACKCHAN_HEALTH_DIR=/data/health
       - STACKCHAN_AVATAR_DIR=/data/avatar
+      - STACKCHAN_WIFI_DIR=/data/wifi        # Add WiFi spool (the volume below); wifi-helper.sh answers here
       # The focus timer's state: Hermes's apps MCP server reads and writes the same file on the host (deploy/pi/data/state).
       # This process also runs the expiry watcher that has the robot say the timer is done.
       - STACKCHAN_FOCUS_TIMER_FILE=/data/state/focus-timer.json
@@ -158,5 +199,6 @@ services:
       - ./data/memory-backups:/data/memory-backups
       - ./data/health:/data/health:ro
       - ./data/avatar:/data/avatar:ro
+      - ./data/wifi:/data/wifi            # Add WiFi requests/results; wifi-helper.sh on the host does the nmcli
       - ${HERMES_MEMORY_DIR:-${HOME}/.hermes/profiles/stackchan/memories}:/data/hermes-memories
       - ${HERMES_LOG_DIR:-${HOME}/.hermes/profiles/stackchan/logs}:/data/hermes-logs:ro

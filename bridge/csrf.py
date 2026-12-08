@@ -104,7 +104,9 @@ def _set_cookie(response: Response, raw: str) -> None:
         _sign(raw),
         httponly=False,  # JS reads it via the meta tag, not directly
         samesite="lax",
-        secure=False,    # bridge serves plain HTTP on LAN
+        # Secure when the dashboard is reached only over HTTPS (the Pi: `tailscale serve`, DOTTY_DASHBOARD_HTTPS=1);
+        # the Dotty bridge serves plain HTTP on the LAN.
+        secure=os.environ.get("DOTTY_DASHBOARD_HTTPS", "") == "1",
         max_age=60 * 60 * 24 * 7,
         path="/",
     )

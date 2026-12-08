@@ -62,6 +62,7 @@ DEFAULT_QUESTION = "Describe what you can see in one or two short sentences."
 STREAM_MINUTES_DEFAULT = 5
 STREAM_MINUTES_MAX = 10
 STREAM_FIRST_FRAME_S = 8.0  # firmware: tool reply, connect, first capture + encode
+STREAM_WAKE_FIRST_FRAME_S = 16.0  # idle robot: up to ~5 s until her next focus-timer poll, then the same
 
 # Plain-English colour names -> RGB (0-255); scaled to the LED range by brightness.
 COLORS: dict[str, tuple[int, int, int]] = {
@@ -437,18 +438,38 @@ def _wait_first_frame(base: str, after: int, deadline: _Deadline) -> bool:
             return False
 
 
-def _camera(on: bool, minutes: int, end_chat: bool, deadline: _Deadline) -> dict[str, Any]:
+def _tell_robot(command, on: bool, seconds: int, end_chat: bool, deadline: _Deadline) -> bool:
+    """Send self.camera.stream over her WebSocket when she has one (mid-conversation). False when she is idle (no
+    WebSocket): then the sink's wake request (on) or upload close (off) reaches her instead."""
+    try:
+        _admin_post(*command(on, seconds, end_chat), deadline)
+    except _ToolError as exc:
+        if exc.data.get("error") == "robot_offline":
+            return False
+        raise
+    return True
+
+
+def _post_sink(base: str, route: str, deadline: _Deadline, body: dict[str, Any] | None = None) -> requests.Response | None:
+    try:
+        return requests.post(base + route, json=body or {}, timeout=max(0.5, min(3.0, deadline.end - time.monotonic())))
+    except requests.RequestException:
+        return None
+
+
+def _camera(on: bool, minutes: int, end_chat: bool, deadline: _Deadline, wait: bool = True) -> dict[str, Any]:
+    """One pipeline for voice, Hermes and the dashboard. On: a wake request in the sink (the idle robot picks it up
+    from her next focus-timer poll, ~5 s) plus, when she is mid-conversation, the MCP command right away. Off: the
+    sink closes her upload (she stops at once) and the MCP command when she is connected."""
     command = _profile().camera_stream
     if command is None:
         raise _ToolError("My camera can't do a live view.", error="unsupported_by_firmware")
     base = _stream_base()
     if not on:
         try:
-            _admin_post(*command(False, 0, False), deadline)
-        finally:  # the sink also closes the upload, so it ends even when the robot did not hear us
-            try:
-                requests.post(base + "/stop", timeout=max(0.5, min(2.0, deadline.end - time.monotonic())))
-            except requests.RequestException:
+            _tell_robot(command, False, 0, end_chat, deadline)
+        finally:  # the sink also closes the upload and drops a pending wake, so it ends even when she did not hear us
+            if _post_sink(base, "/stop", deadline) is None:
                 log.warning("camera: could not reach the stream sink to stop it")
         return _ok("The camera is off.", on=False)
     status = _stream_status(base, deadline)
@@ -457,11 +478,26 @@ def _camera(on: bool, minutes: int, end_chat: bool, deadline: _Deadline) -> dict
     if status.get("active") is True:
         return _ok("The camera is already on. Watch it on the dashboard.", on=True, already=True)
     seq = status.get("seq") if isinstance(status.get("seq"), int) else 0
-    _admin_post(*command(True, minutes * 60, end_chat), deadline)
-    first = _Deadline(min(STREAM_FIRST_FRAME_S, deadline.end - time.monotonic()))
-    if not _wait_first_frame(base, seq, first):
-        raise _ToolError("My camera didn't start. Try again in a little while.", error="no_first_frame")
+    woke = _post_sink(base, "/wake", deadline, {"seconds": minutes * 60})
+    if woke is not None and woke.status_code == 403:
+        raise _ToolError("The camera stays off in Kid Mode.", error="kid_mode")
+    if woke is None or woke.status_code != 200:
+        raise _ToolError("I can't reach my camera right now.", error="stream_sink_unreachable")
+    connected = _tell_robot(command, True, minutes * 60, end_chat, deadline)
     unit = "minute" if minutes == 1 else "minutes"
+    if connected and end_chat:
+        # The camera and a conversation never run together: she starts streaming only after this reply ends the
+        # conversation, so there is no first frame to wait for yet. (Refusals show in her log and on the dashboard.)
+        return _ok(f"Turning on the camera for {minutes} {unit}. Watch it on the dashboard, and say stop the camera "
+                   "to turn it off.", on=True, minutes=minutes, starting=True)
+    if not wait:
+        return _ok(f"Waking up the camera for {minutes} {unit}.", on=True, minutes=minutes, waking=True,
+                   connected=connected)
+    limit = STREAM_FIRST_FRAME_S if connected else STREAM_WAKE_FIRST_FRAME_S
+    first = _Deadline(min(limit, deadline.end - time.monotonic()))
+    if not _wait_first_frame(base, seq, first):
+        _post_sink(base, "/stop", deadline)   # drop the wake request: a late start nobody is waiting for is worse
+        raise _ToolError("My camera didn't start. Try again in a little while.", error="no_first_frame")
     return _ok(f"The camera is on for {minutes} {unit}. Watch it on the dashboard, and say stop the camera "
                "to turn it off.", on=True, minutes=minutes)
 
@@ -477,13 +513,15 @@ def _robot_camera(args: dict[str, Any], deadline: _Deadline) -> dict[str, Any]:
     return _camera(on, minutes, end_chat=True, deadline=deadline)
 
 
-def camera_stream(on: bool, minutes: int = STREAM_MINUTES_DEFAULT, timeout_s: float = 12.0) -> dict[str, Any]:
-    """Arm or stop the live camera stream from outside a conversation (the dashboard). Never raises."""
+def camera_stream(on: bool, minutes: int = STREAM_MINUTES_DEFAULT, timeout_s: float = 12.0,
+                  wait: bool = True) -> dict[str, Any]:
+    """Arm or stop the live camera stream from outside a conversation (the dashboard). wait=False returns as soon as
+    the request is placed (``data.waking``); the caller watches the sink's status. Never raises."""
     try:
         if not isinstance(on, bool):
             raise _ToolError("I didn't understand whether to turn the camera on or off.", error="bad_argument")
         minutes = _clamp(_to_int(minutes, "minutes"), 1, STREAM_MINUTES_MAX)
-        return _camera(on, minutes, end_chat=False, deadline=_Deadline(float(timeout_s)))
+        return _camera(on, minutes, end_chat=False, deadline=_Deadline(float(timeout_s)), wait=wait)
     except _ToolError as exc:
         return _fail(exc.say, **exc.data)
     except Exception as exc:  # noqa: BLE001 - a dashboard button must get an answer

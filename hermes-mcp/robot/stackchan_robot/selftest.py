@@ -42,6 +42,8 @@ class FakeBackend:
         self.stream_active = False
         self.stream_starts = True
         self.stream_status_code = 200
+        self.stream_wake_code = 200      # /vision/stream/wake (403 = Kid Mode)
+        self.stream_wakes = True         # the idle robot picks the wake request up from her poll
         self.calls: list[dict[str, Any]] = []
         backend = self
 
@@ -91,6 +93,10 @@ class FakeBackend:
             def _stream(self, path: str) -> None:
                 armed = any(c["path"] == "/xiaozhi/admin/mcp-call" and c["body"].get("tool") == "self.camera.stream"
                             and c["body"].get("arguments", {}).get("on") is True for c in backend.calls)
+                if backend.status.get("/xiaozhi/admin/mcp-call", 200) != 200:
+                    armed = False            # the command never reached her
+                woken = backend.stream_wakes and any(c["path"] == "/vision/stream/wake" for c in backend.calls)
+                armed = armed or woken
                 if path == "/vision/stream/status":
                     if backend.stream_status_code != 200:
                         return self._send(backend.stream_status_code, {"error": "forced"})
@@ -100,6 +106,10 @@ class FakeBackend:
                     if armed and backend.stream_starts:
                         return self._send(200, raw=FAKE_JPEG, ctype="image/jpeg")
                     return self._send(204, raw=b"")
+                if path == "/vision/stream/wake":
+                    if backend.stream_wake_code != 200:
+                        return self._send(backend.stream_wake_code, {"ok": False, "error": "kid_mode"})
+                    return self._send(200, {"ok": True, "active": False, "id": 1234})
                 if path == "/vision/stream/stop":
                     return self._send(200, {"ok": True, "was_active": backend.stream_active})
                 self._send(404, {"error": "not found"})

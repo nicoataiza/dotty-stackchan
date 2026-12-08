@@ -152,7 +152,7 @@ def _conn(advertised=None, ready=True, has_client=True):
     c = _ns(logger=MagicMock())
     if has_client:
         mapping = {n.replace(".", "_"): n for n in (advertised or [])}
-        c.mcp_client = _ns(name_mapping=mapping, is_ready=AsyncMock(return_value=ready))
+        c.mcp_client = _ns(name_mapping=mapping, ready=ready, is_ready=AsyncMock(return_value=ready))
     return c
 
 
@@ -182,6 +182,21 @@ def test_sync_waits_until_tools_list_has_arrived():
     asyncio.run(rah._sync_toggles_once(conn))
     assert not RAW_CALL.await_args_list and not getattr(conn, "_dotty_toggles_synced", False)
     conn.mcp_client.name_mapping.update({"self_robot_set_toggle": "self.robot.set_toggle"})
+    conn.mcp_client.ready = True                     # upstream: last tools/list page received
+    asyncio.run(rah._sync_toggles_once(conn))
+    assert len(RAW_CALL.await_args_list) == 2
+
+
+def test_partial_tools_list_neither_drops_a_call_nor_gives_up_the_toggle_sync():
+    # first page in (no set_toggle yet), more pages pending: upstream has not set ready
+    conn = _conn(["self.get_device_status"], ready=False)
+    asyncio.run(rah._mcp_call_tool(conn, "self.robot.set_state", {"state": "idle"}))
+    assert [c.args[1] for c in RAW_CALL.await_args_list] == ["self.robot.set_state"]   # sent, not dropped
+    RAW_CALL.reset_mock()
+    asyncio.run(rah._sync_toggles_once(conn))
+    assert not RAW_CALL.await_args_list and not getattr(conn, "_dotty_toggles_synced", False)
+    conn.mcp_client.name_mapping.update({"self_robot_set_toggle": "self.robot.set_toggle"})
+    conn.mcp_client.ready = True
     asyncio.run(rah._sync_toggles_once(conn))
     assert len(RAW_CALL.await_args_list) == 2
 

@@ -1,0 +1,255 @@
+diff --git a/main/boards/m5stack/core-s3/hg_cam_stream.cc b/main/boards/m5stack/core-s3/hg_cam_stream.cc
+index e99e7a5..e3029fa 100644
+--- a/main/boards/m5stack/core-s3/hg_cam_stream.cc
++++ b/main/boards/m5stack/core-s3/hg_cam_stream.cc
+@@ -5,6 +5,7 @@
+ #include "hg_stream_logic.h"
+ #include "hg_end_chat.h"
+ #include "hg_cam_gate.h"
++#include "hg_host_cache.h"   // mdns-cache.patch
+ #include "wake_words/hg_wake_engine.h"
+ 
+ #include <esp_heap_caps.h>
+@@ -81,7 +82,11 @@ bool Open(Link* link, const hg_stream::Endpoint& ep) {
+     cfg.timeout_ms = kHandshakeTimeoutMs;
+     link->tls = esp_tls_init();
+     if (link->tls == nullptr) return false;
+-    if (esp_tls_conn_new_sync(ep.host.c_str(), static_cast<int>(ep.host.size()), ep.port, &cfg, link->tls) != 1) {
++    // mdns-cache.patch: connect to the cached IPv4 of a ".local" name (the pinned certificate does not depend on the name).
++    std::string target;
++    if (!hg_hostcache::Resolve(ep.host, &target)) return false;
++    if (esp_tls_conn_new_sync(target.c_str(), static_cast<int>(target.size()), ep.port, &cfg, link->tls) != 1) {
++        hg_hostcache::Invalidate(ep.host);   // maybe the Pi moved: resolve again next time
+         return false;
+     }
+     if (esp_tls_get_conn_sockfd(link->tls, &link->fd) != ESP_OK || link->fd < 0) return false;
+diff --git a/main/boards/m5stack/core-s3/hg_host_cache.cc b/main/boards/m5stack/core-s3/hg_host_cache.cc
+new file mode 100644
+index 0000000..478755c
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_host_cache.cc
+@@ -0,0 +1,57 @@
++// Server-name cache (mdns-cache.patch): getaddrinfo + one mutex around the one-slot cache. See hg_host_cache.h.
++// AI-drafted (Claude Sonnet 5.5); human review pending.
++#include "hg_host_cache.h"
++
++#include <esp_log.h>
++#include <esp_timer.h>
++#include <lwip/netdb.h>
++#include <lwip/sockets.h>
++
++#include <mutex>
++
++#include "hg_host_cache_logic.h"
++
++#define TAG "HgHostCache"
++
++namespace hg_hostcache {
++namespace {
++std::mutex g_mu;
++Cache g_cache;   // guarded by g_mu
++int64_t NowMs() { return esp_timer_get_time() / 1000; }
++}  // namespace
++
++bool Resolve(const std::string& host, std::string* target) {
++    Decision d;
++    {
++        std::lock_guard<std::mutex> l(g_mu);
++        d = g_cache.Lookup(host, NowMs());
++    }
++    if (d.action == Action::kPassThrough) { *target = host; return true; }
++    if (d.action == Action::kUseCached) { *target = std::move(d.ip); return true; }
++    // The lookup can take seconds (mDNS): never under the lock. Two tasks resolving at once is harmless.
++    struct addrinfo hints = {};
++    hints.ai_family = AF_INET;
++    hints.ai_socktype = SOCK_STREAM;
++    struct addrinfo* res = nullptr;
++    if (getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 || res == nullptr) return false;
++    char text[INET_ADDRSTRLEN] = {};
++    const bool got = res->ai_family == AF_INET &&
++                     inet_ntop(AF_INET, &reinterpret_cast<const struct sockaddr_in*>(res->ai_addr)->sin_addr, text, sizeof(text)) != nullptr;
++    freeaddrinfo(res);
++    bool changed = false;
++    if (!got) return false;
++    {
++        std::lock_guard<std::mutex> l(g_mu);
++        if (!g_cache.Store(host, text, NowMs(), &changed)) return false;
++    }
++    if (changed) ESP_LOGI(TAG, "server %s is at %s", host.c_str(), text);   // once per change, never per poll
++    *target = text;
++    return true;
++}
++
++void Invalidate(const std::string& host) {
++    std::lock_guard<std::mutex> l(g_mu);
++    g_cache.Invalidate(host);
++}
++
++}  // namespace hg_hostcache
+diff --git a/main/boards/m5stack/core-s3/hg_host_cache.h b/main/boards/m5stack/core-s3/hg_host_cache.h
+new file mode 100644
+index 0000000..75c3dae
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_host_cache.h
+@@ -0,0 +1,17 @@
++// Server-name cache (mdns-cache.patch): ESP-IDF glue. The rules are in hg_host_cache_logic.h (host-tested).
++// AI-drafted (Claude Sonnet 5.5); human review pending.
++#pragma once
++
++#include <string>
++
++namespace hg_hostcache {
++
++// The address to connect to for `host`: a ".local" name gives its cached (or freshly resolved) IPv4 as text; anything else
++// (an IPv4 literal, an ordinary DNS name) is returned as is. false only when a ".local" name could not be resolved.
++// Thread safe (the timer task and the camera task both use it).
++bool Resolve(const std::string& host, std::string* target);
++
++// A connect to `host` failed: drop its cached address so the next Resolve asks again.
++void Invalidate(const std::string& host);
++
++}  // namespace hg_hostcache
+diff --git a/main/boards/m5stack/core-s3/hg_host_cache_logic.h b/main/boards/m5stack/core-s3/hg_host_cache_logic.h
+new file mode 100644
+index 0000000..483f9f0
+--- /dev/null
++++ b/main/boards/m5stack/core-s3/hg_host_cache_logic.h
+@@ -0,0 +1,90 @@
++// Server-name cache rules (mdns-cache.patch). Pure C++: no ESP-IDF, no I/O, no locking (host-tested; the caller locks).
++// lwIP does not cache an mDNS answer, so every plain-HTTP poll of "stackchan-pi.local" sent a multicast query over the
++// Wi-Fi and the camera stream suffered for it. A ".local" name is resolved once and its IPv4 reused until it expires or
++// a connect to it fails. IPv4 literals and every other name pass through untouched.
++// AI-drafted (Claude Sonnet 5.5); human review pending.
++#pragma once
++
++#include <cctype>
++#include <cstdint>
++#include <cstdlib>
++#include <string>
++
++namespace hg_hostcache {
++
++constexpr int64_t kExpiryMs = 10 * 60 * 1000;   // a cached address is trusted for 10 minutes
++
++// "a.b.c.d", each 1-3 digits and <= 255 (leading zeros allowed, as inet_aton would read them as octal: so refuse them).
++inline bool IsIpv4Literal(const std::string& s) {
++    int parts = 0;
++    size_t i = 0;
++    while (i <= s.size()) {
++        size_t j = i;
++        while (j < s.size() && std::isdigit(static_cast<unsigned char>(s[j]))) ++j;
++        const size_t len = j - i;
++        if (len == 0 || len > 3 || (len > 1 && s[i] == '0')) return false;
++        if (std::atoi(s.substr(i, len).c_str()) > 255) return false;
++        ++parts;
++        if (j == s.size()) break;
++        if (s[j] != '.') return false;
++        i = j + 1;
++    }
++    return parts == 4;
++}
++
++// "name.local" (case-insensitive, at least one character before the suffix; one trailing dot tolerated).
++inline bool IsMdnsName(const std::string& host) {
++    std::string h = host;
++    if (!h.empty() && h.back() == '.') h.pop_back();
++    static const char kSuffix[] = ".local";
++    const size_t n = sizeof(kSuffix) - 1;
++    if (h.size() <= n) return false;
++    for (size_t k = 0; k < n; ++k) {
++        if (std::tolower(static_cast<unsigned char>(h[h.size() - n + k])) != kSuffix[k]) return false;
++    }
++    return !IsIpv4Literal(h);
++}
++
++enum class Action { kPassThrough, kUseCached, kResolve };
++
++struct Decision {
++    Action action = Action::kPassThrough;
++    std::string ip;   // only for kUseCached
++};
++
++// One slot: the one server she talks to. A different host replaces it.
++class Cache {
++public:
++    Decision Lookup(const std::string& host, int64_t now_ms) const {
++        Decision d;
++        if (!IsMdnsName(host)) return d;                       // literal or ordinary DNS name: not ours
++        d.action = Action::kResolve;
++        if (!ip_.empty() && host_ == host && now_ms >= at_ms_ && now_ms - at_ms_ < kExpiryMs) {
++            d.action = Action::kUseCached;
++            d.ip = ip_;
++        }
++        return d;
++    }
++
++    // Remember a resolved address. false (nothing stored) for a result that is not a usable IPv4 literal.
++    // *changed is true when the slot now maps host to a different address than before (the one log line).
++    bool Store(const std::string& host, const std::string& ip, int64_t now_ms, bool* changed) {
++        if (!IsMdnsName(host) || !IsIpv4Literal(ip) || ip == "0.0.0.0") return false;
++        *changed = host_ != host || ip_ != ip;
++        host_ = host;
++        ip_ = ip;
++        at_ms_ = now_ms;
++        return true;
++    }
++
++    // A connect to host's cached address failed: forget it so the next attempt resolves again. Other hosts: no effect.
++    void Invalidate(const std::string& host) {
++        if (host_ == host) { host_.clear(); ip_.clear(); at_ms_ = 0; }
++    }
++
++private:
++    std::string host_, ip_;
++    int64_t at_ms_ = 0;
++};
++
++}  // namespace hg_hostcache
+diff --git a/main/boards/m5stack/core-s3/hg_timer_overlay.cc b/main/boards/m5stack/core-s3/hg_timer_overlay.cc
+index d0cb71e..c300412 100644
+--- a/main/boards/m5stack/core-s3/hg_timer_overlay.cc
++++ b/main/boards/m5stack/core-s3/hg_timer_overlay.cc
+@@ -15,6 +15,7 @@
+ #include "hg_settings.h"
+ #include "hg_cam_stream.h"     // camera-stream.patch: a live-camera wake request rides on the poll reply
+ #include "hg_stream_logic.h"
++#include "hg_host_cache.h"       // mdns-cache.patch: one lookup of a .local server, reused
+ 
+ #include <esp_log.h>
+ #include <esp_timer.h>
+@@ -170,14 +171,17 @@ bool ReadBaseUrl(std::string* url) {
+ // Sends `request`, reads until the Pi closes. true and *raw filled only when the whole reply arrived; a reply longer than
+ // max_reply (about) stops the read and is not used. The deck list needs the larger bound; the timer's replies are tiny.
+ bool Exchange(const std::string& host, int port, const std::string& request, std::string* raw, size_t max_reply = kMaxBody + 1024) {
++    // mdns-cache.patch: a ".local" server is resolved once and reused (hg_host_cache.h), not asked for on every poll.
++    std::string target;
++    if (!hg_hostcache::Resolve(host, &target)) return false;
+     struct addrinfo hints = {};
+     hints.ai_family = AF_INET;
+     hints.ai_socktype = SOCK_STREAM;
+     struct addrinfo* res = nullptr;
+-    if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0 || res == nullptr) return false;
++    if (getaddrinfo(target.c_str(), std::to_string(port).c_str(), &hints, &res) != 0 || res == nullptr) return false;
+     const int fd = socket(res->ai_family, res->ai_socktype, 0);
+     if (fd < 0) { freeaddrinfo(res); return false; }
+-    bool ok = false;
++    bool ok = false, connected = false;
+     do {
+         struct timeval tv = {kIoTimeoutMs / 1000, (kIoTimeoutMs % 1000) * 1000};
+         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+@@ -193,6 +197,7 @@ bool Exchange(const std::string& host, int port, const std::string& request, std
+         int err = 0;
+         socklen_t el = sizeof(err);
+         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) != 0 || err != 0) break;
++        connected = true;
+         fcntl(fd, F_SETFL, fl);
+         if (send(fd, request.data(), request.size(), 0) != static_cast<int>(request.size())) break;
+         char buf[512];
+@@ -206,6 +211,7 @@ bool Exchange(const std::string& host, int port, const std::string& request, std
+     } while (false);
+     close(fd);
+     freeaddrinfo(res);
++    if (!connected) hg_hostcache::Invalidate(host);   // the cached address may be stale: ask again next time
+     return ok;
+ }
+ 

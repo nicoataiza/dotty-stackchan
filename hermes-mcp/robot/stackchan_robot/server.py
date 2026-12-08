@@ -26,7 +26,7 @@ from stackchan_robot import tools  # noqa: E402
 
 def _budget(tool: str) -> float:
     if tool == "robot_camera":
-        return 14.0  # arm + wait for the first frame (tools.STREAM_FIRST_FRAME_S) + slack
+        return 20.0  # arm (or wake the idle robot: tools.STREAM_WAKE_FIRST_FRAME_S) + the first frame + slack
     if tool != "robot_what_do_you_see":
         return 5.0
     try:

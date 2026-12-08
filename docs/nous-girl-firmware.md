@@ -94,13 +94,14 @@ So the code and data are bit-for-bit reproducible; only the compiled-in build ti
 3. Photos: `POST` multipart (JPEG plus `question`) to the `vision.url` from MCP `initialize`; on the Pi this is `/mcp/vision/explain`, handled by `vision_sink.py`. Same upstream code path as stock.
 4. Not needed, not configured: the **Home server** button (preset `https://your-server.example.invalid/xiaozhi/ota/?k=`, cannot be saved empty), the **meme allowlist** (`https://your-server.example.invalid/hg/`, only the dormant `self.screen.show_image`, which dj7 does not register), and the **hg bridge** (patched-server add-on that adds DJ/radio/memes/glyph push on the xiaozhi side; none of it exists on the Pi).
 
-**Device tools: 51 tools, all the non-user-only tools registered on the CoreS3 board** (50 in dj7, plus `self.camera.stream` from our `camera-stream.patch`). Extracted from the source with a one-off script (Property types, ranges, defaults, comments stripped) into `docs/nous-girl-firmware-tools.json`, the same shape as `docs/stock-firmware-tools.json`. After the flash, `deploy/pi/capture_tools.py --out <file>` captures the live list; diff it against this one. The `self.led.*`, `self.servo.*` and `self.sensor.*` groups register only when that hardware initialises, so a live list can be shorter.
+**Device tools: 52 tools, all the non-user-only tools registered on the CoreS3 board** (50 in dj7, plus `self.camera.stream` from our `camera-stream.patch` and `self.wifi.add_network` from our `wifi-add.patch`). Extracted from the source with a one-off script (Property types, ranges, defaults, comments stripped) into `docs/nous-girl-firmware-tools.json`, the same shape as `docs/stock-firmware-tools.json`. After the flash, `deploy/pi/capture_tools.py --out <file>` captures the live list; diff it against this one. The `self.led.*`, `self.servo.*` and `self.sensor.*` groups register only when that hardware initialises, so a live list can be shorter.
 
 | Tool | Parameters | Used by the Pi stack |
 |---|---|---|
 | `self.audio_speaker.set_volume` | volume:integer 0..100 (req) | - |
 | `self.camera.follow_faces` | enabled:boolean (req) | - |
 | `self.camera.stream` | on:boolean (req); seconds:integer 10..600 =`300`; end_chat:boolean =`false` | `robot_camera` (route `mcp-call`); only with `camera-stream.patch` |
+| `self.wifi.add_network` | ssid:string (req); password:string (req) | add-only: saves a network to her list (refuses the current network, a full list, bad input); only with `wifi-add.patch` |
 | `self.camera.take_photo` | question:string (req) | `robot_what_do_you_see` (route `take-photo`), same on stock |
 | `self.dance.groove` | on:boolean =`true`; max_seconds:integer 10..1800 =`600` | - |
 | `self.dance.list` | none | - |
@@ -709,3 +710,298 @@ the shared I2C bus, skips one failed transfer instead of aborting, so one I2C ti
 
 **Rollback:** `flash_firmware.py --update --images ~/stackchan-fw-build/out/jenny-mww-run1` (the app now on the robot), or
 `--restore` with the backup taken in step 1.
+
+### 17b. Waking the camera from idle, and sleep after it (`jenny-stream-run3`, `jenny-stream-run4`)
+
+*AI-drafted (Claude Opus 5.5); human review pending.*
+
+**Why.** `jenny-stream-run2` could only start the camera through `self.camera.stream`, which needs her WebSocket, and she
+holds it only during a conversation. So the dashboard button worked only mid-conversation. The upload also used the vision
+token, which the server issues in a conversation and which expires after an hour.
+
+**What changed** (all in `camera-stream.patch`):
+
+- **Wake request on the poll.** The focus-timer overlay already polls `GET /xiaozhi/apps/focus-timer` about every 5 s while
+  she is idle. The Pi now adds `"cam_req": <id>, "cam_s": <seconds>` to that reply while a wake request is pending (it lasts 30 s
+  or until her upload arrives). `hg_stream::ParseWakeRequest` reads only top-level keys, and `WakeGate` starts at most one
+  stream per id. `hg_cam_stream::StartFromPi` runs the same `Arm` as the MCP tool (same refusals, no `end_chat`) on the main
+  task, because the overlay's stack is small and in internal RAM. Older firmware ignores the two extra numbers.
+- **Endpoint and credential** (`hg_stream::PickEndpoint`):
+  - **First choice:** her server (the OTA URL, `/mcp/vision/stream` on the same port) with her per-device apps key
+    (`hg/apps_tok`, the focus timer's key). It never expires and works right after a reboot.
+  - **Fallback:** the vision URL and token from her last conversation.
+  - The Pi's sink accepts either credential.
+- **Asleep after the camera** (run4, owner's request): when a stream that ran ends (Exit, "stop the camera", time up),
+  `Application::HgSleepAfterCamera()` closes any open conversation. If she is speaking it waits for the sentence, and if
+  an `end_chat` reply is pending it leaves the closing to that reply. Then she shows the `sleepy` face in standby
+  (`hg_end_chat::SleepFace`, taken by the idle handler) and still hears "Hey Jenny". The voice stop sends
+  `{on:false, end_chat:true}`, so she says "The camera is off." first. The board's own screen-sleep timer is off on USB
+  power and is not touched.
+- Host test: 107 checks (`test_hg_stream.cc`: endpoint choice, wake parsing including keys hidden in string values,
+  once-per-id).
+
+**Images**: `~/stackchan-fw-build/out/jenny-stream-run4/` (`build.sh` from an empty `work-stream6`, no compiler warning).
+`SHA256SUMS` sha256 `67c964bf7c5c767a534d2c29dfac7e832db3ef616d5bd875900be683888f975a`; `xiaozhi.bin`
+`fd4cc8db8136aba4d1a97203060d2b1969c03eb8d1a6ab899f354b477ed9118e`. App partition: 0x44450 bytes free (4.9%).
+`jenny-stream-run3` (the wake path without the sleep) was built and never flashed.
+
+**Robot test**: as in section 17, plus, with her idle for a minute: **Apps > Camera > Open camera** shows "Waking her up", then
+the live view within about 10 s. The serial log shows `woken by the Pi` and `streaming to ... with the apps key`. Then press
+**Exit camera**: she shows her sleepy face. Repeat after a restart without talking to her first.
+
+**Rollback:** `flash_firmware.py --update --images ~/stackchan-fw-build/out/jenny-stream-run2`.
+
+### 17c. Head pad and stall handling (`jenny-stream-run5`)
+
+*AI-drafted (Claude Opus 5.5); human review pending.*
+
+**Why.** The owner wanted to move her head from the dashboard while the camera streams, and wanted a stalled stream to
+stop for sure. In one run on `jenny-stream-run4`, about 50 s after boot, the link stalled for 10 s. A per-call socket
+timeout of 3 s never fired, because a trickling link keeps each `send()` making a little progress.
+
+**What changed** (`camera-stream.patch`):
+
+- **The Pi's reply is a channel.** xiaozhi answers the upload at once with `200` and a chunked text body that stays open.
+  `hg_stream::ReplyReader` (pure, host-tested) parses it between frames with non-blocking reads:
+  - `H <yaw> <pitch>` is a head move (range-checked; only the newest is used);
+  - `S` stops the stream;
+  - chunk-size lines are skipped;
+  - the last chunk, a non-200 status, an oversized header block or line, or EOF end the stream (fail safe).
+  - An older Pi, which answered only at the end, still stops her (EOF).
+- **Head moves** go through the board's `CoreS3Servo::MoveTo` (mutex-guarded) at speed 700. While the camera streams,
+  her idle head fidgets skip (`hg_cam_stream::Streaming()`), so the picture is steady and the pad is not fought.
+- **Stall**: one frame (chunk header, part header, JPEG, end) must be sent within `kFrameSendDeadlineMs` = 2 s. After
+  connecting, each `send()`/`recv()` times out after 1 s. On the Pi, `FRAME_GAP_TIMEOUT_S` is now 4 s (was 10), and
+  the sink writes `S` before it closes. Either side ends a stalled stream in seconds; the robot then goes to sleep as
+  after any stream, and the dashboard shows the reason (`status.ended`).
+- **Compatibility**: firmware `jenny-stream-run4` and older treat any reply byte as "stop", so with this Pi side they
+  stop after the first frame. Deploy the Pi side and flash `run5` together.
+- Host test: 117 checks.
+
+**Images**: `~/stackchan-fw-build/out/jenny-stream-run5/`, `SHA256SUMS` sha256 `aca794058968ac6a5a96d52dcb2595f373324f4f2d0d603870d2ce7f2e472fff`; `xiaozhi.bin` `88751ce747e25059fc1d401e5458a093d6f6e5423122c0d3bcde0377f62ad956`.
+App partition: 0x43f00 bytes free (4.9%).
+
+**Robot test**:
+1. On the Camera tab, open the camera and drag the pad; the head follows within about 0.2 s, and her idle fidgets stay away.
+2. Tick Swap left/right if the direction is mirrored.
+3. Unplug the Pi's network or walk her out of Wi-Fi range: the stream ends within a few seconds, her lights go back,
+   and the card says "The last stream ended: the link stalled ...".
+
+**Rollback:** `flash_firmware.py --update --images ~/stackchan-fw-build/out/jenny-stream-run4`, together with the Pi side
+from commit `5663a69`.
+
+
+### 17d. The camera and a conversation never run together (`jenny-stream-run6`)
+
+*AI-drafted (Claude Opus 5.5); human review pending.*
+
+**Why.** The owner's choice. The overhead was measured as fine: streaming, a conversation and a photo together kept
+59 KB of internal RAM free (stop threshold 14 KB). But one thing at a time is simpler and leaves her full attention to
+whichever is running.
+
+**What changed** (`camera-stream.patch`):
+
+- **Armed mid-conversation:** `Arm` closes the conversation. By voice it closes after her reply (`end_chat`); from the
+  dashboard it closes at once, through `Application::HgCloseConversation(false)`, which waits for the sentence she is
+  speaking. The stream task then waits up to `kIdleWaitMs` (20 s) for her to be idle before it connects.
+- **While streaming**, the moment she leaves idle ("Hey Jenny", a tap), the stream ends with `a conversation started`.
+  She does not go to sleep then; the conversation goes ahead.
+- **Voice "stop the camera"** shows the sleepy face after her line.
+- **On the Pi**, `robot_camera` by voice no longer waits for the first frame (it arrives only after her reply).
+- Host test: 118 checks.
+
+**Images**: `~/stackchan-fw-build/out/jenny-stream-run6/`, `SHA256SUMS` sha256 `2d5450ab24afa454d4cb81eff9dcee83543c73d69b1897a8106d3726e09bc7d1`; `xiaozhi.bin` `30d2cac45d17899b7488287294ec553374bf69a3904086acaad38052b560491b`.
+App partition: 0x43d20 bytes free (4.9%).
+
+**Robot test**:
+1. "Hey Jenny, turn on the camera": she says her line, the conversation ends, and the picture starts.
+2. "Hey Jenny" while streaming: the picture stops and she listens.
+3. Open the camera from the dashboard while she is talking: she stops talking, then the picture starts.
+
+### 17e. The stream only over TLS, to the pinned Pi (`jenny-stream-run7`)
+
+*AI-drafted (Claude Opus 5.5); human review pending.*
+
+**Why.** The owner's decision: nobody but the robot, the Pi and the owner's browser may see the stream. Before this,
+the upload was plain HTTP on the Wi-Fi, and her apps key went out in plain HTTP on every timer poll, so anyone
+listening could read the frames, fake frames, or send her a head move or a stop.
+
+**What changed** (`camera-stream.patch`):
+
+- **The stream task uses `esp-tls`.**
+  - It connects to the host of her OTA URL on `hg_stream::kTlsPort` (8443).
+  - It trusts only the DER certificate in NVS `hg/stream_ca` (`cacert_buf`; no CA bundle). The name check is skipped,
+    because the certificate itself is pinned, so `.local` names and IPs both work.
+  - It sends her stream key from NVS `hg/stream_key`.
+  - There is no plain-HTTP fallback.
+  - She refuses with `not_provisioned` when either entry is missing.
+- **Reply reads stay non-blocking.** She reads the reply only when TLS already holds decrypted bytes
+  (`esp_tls_get_bytes_avail`) or a zero-timeout `select()` says the socket is readable. A record still arriving gives
+  `WANT_READ`, and she goes on.
+- **Sizes and dependencies.** The stream task's stack (PSRAM) grew from 6 to 12 KB for the handshake. mbedTLS allocates
+  in PSRAM (`CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC`). `esp-tls` and `nvs_flash` were added to `main`'s `PRIV_REQUIRES`.
+- **Removed.** The vision-token fallback, `StreamUrlFromExplain` and `EspVideo::GetExplainEndpoint` are gone.
+- **Pi side.**
+  - `vision_sink.py` accepts the upload only over TLS and only with the stream key.
+  - `http_server.py` serves that one route on 8443 with `deploy/pi/data/stream-tls/{cert,key}.pem`.
+  - `deploy/robot/provision_stream_tls.py` writes the two NVS entries over USB.
+- **Host test.** 107 checks (the plain-URL checks are gone; the pinned-endpoint checks are new).
+
+**Images**: `~/stackchan-fw-build/out/jenny-stream-run7/`, `SHA256SUMS` sha256 `5657c2cf8a766d1c1b5d1facc0abf4284ddbfc78c541481c65cc3e7a952da598`; `xiaozhi.bin` `ba314feeb14cd08a4d8345f451baeebe7e49a9239723f5b410127dae572baa81`.
+App partition: 0x43d90 bytes free (4.9%).
+
+**Order on the robot.**
+1. Flash `run7`.
+2. Run `provision_stream_tls.py --write` (it reboots her).
+3. Deploy the Pi side.
+
+Older firmware cannot stream to this Pi, because the plain upload is refused.
+
+**Rollback:**
+1. Flash `jenny-stream-run6`.
+2. Restore the Pi side from before this change.
+3. The two NVS entries can stay; old firmware ignores them.
+
+### 17f. The `.local` server is resolved once (`mdns-cache.patch`, `jenny-wifi-run2`)
+
+Her NVS `wifi.ota_url` points at `stackchan-pi.local` so she survives a change of Wi-Fi. lwIP does not cache an mDNS answer, so every focus-timer/apps poll (5-12 s) asked the Wi-Fi again, and camera streams broke off after 7-14 s at 3.3-3.9 fps (with an IP: steady 4.6-4.9 fps). `mdns-cache.patch` (applied last by `build.sh`; `--no-mdns-cache-patch` leaves it out, i.e. `jenny-wifi-run1`; it needs the whole chain through `camera-stream.patch`) adds `hg_host_cache`: a `.local` name is resolved once (IPv4 only) and the address reused for 10 minutes, or until a connect to it fails, when the next attempt resolves again. Used by the plain-HTTP exchange of the timer overlay (the poll, the timer POST, Settings > Flashcards) and by the camera stream's TLS connect (pinned certificate, so the IP is fine). IPv4 literals and ordinary DNS names pass through untouched. One INFO log line (`server <name> is at <ip>`) when the address changes, nothing per poll. Not cached: the boot OTA check and the per-conversation WebSocket (upstream code, one lookup each).
+
+### 17g. Adding a Wi-Fi network from the dashboard (`wifi-add.patch`) and the image `jenny-wifi-run2`
+
+`wifi-add.patch` adds the MCP tool `self.wifi.add_network {ssid, password}`, returning `{"ok", "saved", "error"?}` with `error` one of `current_network`, `list_full`, `invalid_ssid`, `invalid_password`. It is add-only: it refuses the network she is on (so a typo cannot cut her off) and, with her 10-network list full, refuses rather than dropping the oldest. The dashboard's Add WiFi card calls it ([travelling.md](./travelling.md)). Tool count: 52 (section 3).
+
+Image `jenny-wifi-run2` = everything up to `jenny-stream-run7` + `wifi-add.patch` + `mdns-cache.patch` (17f). In `~/stackchan-fw-build/out/jenny-wifi-run2/`: `SHA256SUMS` sha256 `5ec7c200ad42728cf7c8bfc39532e758b8b5c0b0855af8a7ec0d96a7922c032b`, `xiaozhi.bin` sha256 `c0106e9e94bab5364e66bc8d37047f60420d1b7df169f220169ea48da4e38620`, app partition 4.80% free.
+
+```bash
+# read-only plan
+uv run --with esptool deploy/robot/flash_firmware.py --plan --images ~/stackchan-fw-build/out/jenny-wifi-run2
+# backup, then app-only update (no erase: her Wi-Fi and settings are kept)
+uv run --with esptool deploy/robot/flash_firmware.py --update --backup-now \
+  --images ~/stackchan-fw-build/out/jenny-wifi-run2 \
+  --expect-sums-sha256 5ec7c200ad42728cf7c8bfc39532e758b8b5c0b0855af8a7ec0d96a7922c032b
+# rollback: restore the backup that run took (previous image: jenny-stream-run4)
+uv run --with esptool deploy/robot/flash_firmware.py --restore ~/stackchan-robot-backup/<timestamp>
+```
+
+### 17h. The robot's status on the dashboard (`robot-status.patch`, `jenny-status-run1`)
+
+`robot-status.patch` (applied right after `mdns-cache.patch`, on the overlay's `Poll()` as that patch leaves it, so it needs the same chain; `--no-robot-status-patch` leaves it out, i.e. `jenny-wifi-run2`; `--no-mdns-cache-patch` skips both) adds one request header to her focus-timer GET, the poll she already makes every 5-12 s (no new connection, no new lookup; the POSTs and the flashcard calls do not carry it):
+
+```
+X-HG-Status: v=1;if=61234;im=48012;pf=6123456;rssi=-58;t=41;up=3600
+```
+
+All integers: `if` internal SRAM free and `im` its lowest ever since boot (bytes), `pf` PSRAM free (bytes), `rssi` dBm, `t` chip temperature (whole degrees C), `up` seconds since boot; `bat` (percent) and `chg` (0/1) exist in the format but she does not send them. A field she cannot read, or whose value is outside its range, is left out, never guessed. The pure encoder is `hg_status_logic.h` (host test `host-tests/test_hg_status.cc`, ASan/UBSan); the sampling is `hg_status.cc`: `heap_caps_*` counters, `WifiManager::GetRssi()`, the ESP-IDF `temperature_sensor` (installed once, on the first poll; if that fails the `t` field is dropped and one warning is logged), `esp_timer_get_time()`. The line is built in a 160-byte stack buffer: no task, no heap buffer.
+
+Decisions: the battery is left out because `Board::GetBatteryLevel` reads the PMIC over the shared I2C bus with `ESP_ERROR_CHECK`, so one I2C timeout (the camera, touch and LEDs share the bus) would reboot her from the timer task; a later patch can add it through a non-aborting read. `Board::GetTemperature` is the base-class stub on this board, hence the chip sensor directly.
+
+The Pi side: `robot_apps.py` parses the header strictly (at most 200 characters, ASCII, `v=1` first, only integers inside the ranges above, no repeated key; any violation drops the whole header, an unknown well-formed key is ignored) and keeps the latest report per device in memory (at most 8 devices, never on disk, never logged). Only a request that passes the existing Device-Id check (well formed, on the allowlist if one is set) is looked at. `GET /xiaozhi/admin/robot-status` (admin token) returns `{"devices": [{"device_id", "age_s", "report"}]}`; the dashboard's Robot health card ([standalone-pi.md](./standalone-pi.md)) reads it. The Pi needs the updated `robot_apps.py` and `http_server.py` (restart the voice server) for the header to be picked up; without them the extra header is ignored.
+
+Image `jenny-status-run1` = `jenny-wifi-run2` + `robot-status.patch`. In `~/stackchan-fw-build/out/jenny-status-run1/`: `SHA256SUMS` sha256 `981d9af93dadd997417824168d8e9b8c4d40d714f1aded94cd762a2a1a5a7fe1`, `xiaozhi.bin` sha256 `bf2a31fe709304bf672d6809afd1d3123edfc6fda918a7fdf9d56d144cef006f`, app partition 4.74% free. Not flashed yet (flash only on the owner's go).
+
+```bash
+# read-only plan
+uv run --with esptool deploy/robot/flash_firmware.py --plan --images ~/stackchan-fw-build/out/jenny-status-run1
+# backup, then app-only update (no erase: her Wi-Fi and settings are kept)
+uv run --with esptool deploy/robot/flash_firmware.py --update --backup-now \
+  --images ~/stackchan-fw-build/out/jenny-status-run1 \
+  --expect-sums-sha256 981d9af93dadd997417824168d8e9b8c4d40d714f1aded94cd762a2a1a5a7fe1
+# rollback: restore the backup that run took (previous image: jenny-wifi-run2)
+uv run --with esptool deploy/robot/flash_firmware.py --restore ~/stackchan-robot-backup/<timestamp>
+```
+
+Check after flashing: the card's "last seen" stays under about 15 s and RAM stays near the 55-65 KB she had before; `curl -H "X-Admin-Token: $DOTTY_ADMIN_TOKEN" http://127.0.0.1:8003/xiaozhi/admin/robot-status` on the Pi shows the raw report.
+
+### 17i. Riding out Wi-Fi stalls (`link-resilience.patch`, `jenny-link-run1`, flashed 2026-12-08)
+
+Measured at home on 2026-12-08: her 2.4 GHz link stalls in bursts of seconds even beside the router (-23 dBm: 14% ping loss, replies up to 1.8 s), the camera died after every 2 s stall, and once she sat **18 minutes "connected" while nothing got through** (no pings, no polls; uptime unchanged, so no reboot). The Wi-Fi driver never rescans while it believes it is connected. Two changes, applied last (after `robot-status.patch`, only with it; `--no-link-resilience-patch` leaves it out, i.e. `jenny-status-run1`):
+
+- **Camera:** `hg_stream::kFrameSendDeadlineMs` 2000 -> 6000. Each socket write still times out after 1 s and is retried until the deadline. The Pi's sink (`vision_sink.py` `FRAME_GAP_TIMEOUT_S`) went from 4 s to 8 s so it never cuts a stream the robot is still riding out; that Pi change is harmless with older firmware. The dashboard also reconnects a stream that ended badly ([standalone-pi.md](./standalone-pi.md)).
+- **Link watchdog** (`hg_link_watchdog.cc`, logic in `hg_link_watchdog_logic.h`, host test `host-tests/test_hg_link_watchdog.cc`): one endless `esp_ping` session to the gateway every 2 s (re-created when the gateway changes; task stack in PSRAM, the ping task ~2-3 KB internal), judged every 10 s. After 6 windows (60 s) with no reply at all while associated, it logs `HgLinkWatch: connected but the gateway has not answered for 60 s` and calls `esp_wifi_disconnect()`; `WifiStation`'s disconnect handler then reconnects, and scans if that fails. A gateway that has never answered on this connection (a router that ignores pings) never triggers it, and after one forced reconnect the gateway must answer again before another.
+
+Image `jenny-link-run1` = `jenny-status-run1` + `link-resilience.patch`. In `~/stackchan-fw-build/out/jenny-link-run1/`: `SHA256SUMS` sha256 `d50ecce9ff593e900a1fbd21235fdca805f953ca628ead4dd1a9cf7f97b416d9`, `xiaozhi.bin` sha256 `1447a9e16395ff09508ef1fc6b99185fc53a14ee371ea14b6f04a50295afb85d`, app partition 5% free, no compiler warnings in the new files, `sdkconfig` and `dependencies.lock` unchanged by the build. **Flashed 2026-12-08 21:05** on the owner's go (app only; backup `~/stackchan-robot-backup/<timestamp>` taken and re-verified first; NVS, otadata and phy_init byte-identical after). First boot: Wi-Fi in 5 s, internal RAM ~70 KB free as before, no `HgLinkWatch` warning.
+
+```bash
+# read-only plan
+uv run --with esptool deploy/robot/flash_firmware.py --plan --images ~/stackchan-fw-build/out/jenny-link-run1
+# backup, then app-only update (no erase: her Wi-Fi and settings are kept)
+uv run --with esptool deploy/robot/flash_firmware.py --update --backup-now \
+  --images ~/stackchan-fw-build/out/jenny-link-run1 \
+  --expect-sums-sha256 d50ecce9ff593e900a1fbd21235fdca805f953ca628ead4dd1a9cf7f97b416d9
+# rollback: restore the backup that run took
+uv run --with esptool deploy/robot/flash_firmware.py --restore ~/stackchan-robot-backup/<timestamp>
+```
+
+Check after flashing: the camera survives a few-second stall (the dashboard's fps dips, the picture continues); her serial log shows no `HgLinkWatch` line while the link is fine; robot health RAM stays near the 55-65 KB she had before.
+
+### 17j. Camera frames over UDP (`cam-udp.patch`, `jenny-camudp-run1`)
+
+On TCP one lost Wi-Fi packet held back every later frame until she resent it, and her resend wait doubles each time:
+on 2026-12-08 the stream still ended after a stall of more than 6 s (23:39:14), even with link-resilience's deadline.
+With this patch (applied after `link-resilience.patch`, only with it; `--no-cam-udp-patch` leaves it out, i.e.
+`jenny-link-run1`) she adds `X-HG-Transport: udp` to her TLS upload. A Pi that agrees (`vision_sink.py`, "Frames over
+UDP") answers first with `U <port> <session> <key>`: a fresh AES-256 key for this stream, inside the pinned TLS link. She
+imports it into PSA (the line is wiped), and sends each frame as datagrams of at most 1230 bytes to the Pi's UDP port 8444:
+
+    "HGV1" | session | frame number | part | parts | AES-256-GCM(part) + tag     (nonce from the header, header = AAD)
+
+A datagram the Wi-Fi stack cannot take now is dropped (`MSG_DONTWAIT`), never waited for; the Pi drops any frame with a
+missing part, and anything that does not authenticate. Head moves, the stop and the end stay on the TLS link. The Pi ends a
+UDP stream after 20 s with no complete frame (a stall alone no longer ends it). An older Pi never sends `U`: after 3 s she
+streams over TLS as before. Same protection as before: nobody else on the Wi-Fi can read, forge or replay frames.
+Pure rules in `hg_stream_logic.h` (`ParseUdpLine`, `PackUdpHeader`, `UdpNonce`, `UdpParts`, `ReplyReader::TakeUdp`), host
+test `host-tests/test_hg_cam_udp.cc` (ASan/UBSan; `tests/test_cam_udp_patch.py` also checks its bytes against the Pi's).
+
+Image `jenny-camudp-run1` = `jenny-link-run1` + `cam-udp.patch`. In `~/stackchan-fw-build/out/jenny-camudp-run1/`:
+`SHA256SUMS` sha256 `ba19f65ab035f84b801d3d27e0f0c6eff5ee8ccc06ad39b7d012756dbcc560c3`, `xiaozhi.bin` sha256
+`042931e88f63cf04b54942b5a4c948c7a07381c85ebcd1fa6c263dbfb863c28a`, app partition 5% free, no compiler warnings in the
+changed files. The tree `build.sh --prepare-only` makes from pristine dj7 is identical to the one built.
+
+```bash
+uv run --with esptool deploy/robot/flash_firmware.py --plan --images ~/stackchan-fw-build/out/jenny-camudp-run1
+uv run --with esptool deploy/robot/flash_firmware.py --update --backup-now \
+  --images ~/stackchan-fw-build/out/jenny-camudp-run1 \
+  --expect-sums-sha256 ba19f65ab035f84b801d3d27e0f0c6eff5ee8ccc06ad39b7d012756dbcc560c3
+uv run --with esptool deploy/robot/flash_firmware.py --restore ~/stackchan-robot-backup/<timestamp>   # rollback
+```
+
+**Flashed 2026-12-09 00:12** (backup `~/stackchan-robot-backup/20261209-001145`). First run: UDP offered and taken on every stream; one stream ran 00:19:59 onward at a steady 5.0 fps for 900+ frames with about 2% of datagrams dropped, while 10-30% of pings to her were lost each minute. On TLS, that much loss ended the stream within about a minute. The one early end (00:17:32) was a conversation starting, which is by design.
+
+Check after flashing: her log says `streaming encrypted UDP frames (control over TLS)` and every 10 s
+`frame N over UDP, M datagrams dropped so far`; the Pi logs `camera stream: started by ... (frames over UDP)`; during a
+Wi-Fi stall the dashboard picture pauses and carries on instead of the stream ending.
+
+### 17k. Voice control over pinned TLS (`voice-tls.patch`, `jenny-vtls-run1`)
+
+With voice over UDP the audio key travels in the MQTT hello, and stock firmware on port 8883 trusts only the public CA
+list, which a self-signed Pi is not on. This patch (applied after `cam-udp.patch`, only with it; `--no-voice-tls-patch`
+leaves it out, i.e. `jenny-camudp-run1`) gives her board its own network object (`HgNetwork`, upstream's `EspNetwork`
+except for MQTT). Its MQTT client `HgMqtt` is adapted from esp-ml307's `EspMqtt` (Apache-2.0). On port 8883 with a
+pinned certificate in NVS `hg/stream_ca` (the one the camera trusts) it trusts only that certificate and dials the
+cached address of a `.local` name. Any other port is upstream's plain MQTT. No library or protocol file is changed.
+Rule `hg_mqtt_tls::Choose` in `hg_mqtt_tls_logic.h`, host test `host-tests/test_hg_mqtt_tls.cc`;
+`tests/test_voice_tls_patch.py`. Pi side: `VOICE_TLS=true` (`docs/standalone-pi.md`).
+
+Image `jenny-vtls-run1` = `jenny-camudp-run1` + `voice-tls.patch`, `SHA256SUMS` sha256
+`68a3d7532f1dae95a0c705fb4f883633b5dc36c746863a3c94a8070cab65da0a`, `xiaozhi.bin` sha256
+`7bf29d94e7722d3955a893b812ba39de5d03b8a6ef795df0f5e3b1b94960a428`, app partition 5% free. Flashed 2026-12-09 00:44
+(backup `~/stackchan-robot-backup/20261209-004312`). On plain 1883 it connected as before. With `VOICE_TLS=true` her
+first TLS attempt after boot timed out on a weak link (-69 dBm; the same boot phase where her plain-HTTP OTA check had
+timed out on the previous boot); the client's own retry connected, and the relay showed her session on 8883.
+
+### 17l. A bus error no longer reboots her (`i2c-no-abort.patch`, `jenny-i2c-run1`)
+
+2026-12-09 01:23 she rebooted mid-conversation: the status bar's battery read (`Axp2101::IsCharging` ->
+`I2cDevice::ReadReg`) timed out after 100 ms and `ESP_ERROR_CHECK` called `abort()`. This patch (applied last;
+`--no-i2c-no-abort-patch` leaves it out, i.e. `jenny-vtls-run1`) makes `ReadReg`, `ReadRegs`, `WriteReg` and
+`WriteRegs` in `boards/common/i2c_device.cc` try 3 times with a 200 ms timeout. If all three fail, the error is logged
+(`I2cDevice: read 0x.. reg 0x.. failed after 3 tries`; the first 5 failures, then 1 in 100) and she carries on: a
+failed read returns zeros (for the battery: "not charging" for one status refresh). Rule in `i2c_retry_logic.h`, host
+test `host-tests/test_i2c_retry.cc`, `tests/test_i2c_no_abort_patch.py`.
+
+Image `jenny-i2c-run1` = `jenny-vtls-run1` + this patch, `SHA256SUMS` sha256
+`f4f2159224fe7f7b31a048549cace661b8a42ff094b7207696d16a117ada4bcb`, `xiaozhi.bin` sha256
+`6f92e092f2bd30325ca2a27ab66b42cdaa2809eb9adb832150f598b3bfa66af1`. Flashed 2026-12-09 01:44 (backup
+`~/stackchan-robot-backup/20261209-014406`); booted cleanly, voice control reconnected over TLS (first attempt after
+boot timed out, the retry connected; seen on both TLS boots so far).
+

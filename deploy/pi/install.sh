@@ -38,6 +38,9 @@ mkdir -p -m 700 "${HERMES_MEMORY_DIR:-$HOME/.hermes/profiles/stackchan/memories}
 # Dashboard directories: created as the Pi user (the dashboard runs as uid 1000 and writes state/backups).
 mkdir -p -m 700 data/memory-backups
 mkdir -p data/state data/health data/avatar
+mkdir -p -m 700 data/wifi   # the dashboard's Add WiFi requests; the helper below tightens it too
+# The camera stream's own TLS certificate (kept if it exists; the robot pins it): deploy/pi/stream-tls.sh
+bash ./stream-tls.sh
 
 # Host helper for the dashboard's health card: `vcgencmd get_throttled` -> data/health/throttled every 10 s.
 UNIT_DIR="$HOME/.config/systemd/user"
@@ -55,6 +58,26 @@ UNITEOF
   systemctl --user daemon-reload
 fi
 systemctl --user enable --now stackchan-pi-health.service >/dev/null 2>&1 || echo "health helper not started (needs a user systemd session); the health card shows throttling as n/a" >&2
+
+# Host helper for the dashboard's Add WiFi form: data/wifi/request.json -> `nmcli connection add` -> result.json.
+# Needs python3 (present) and the owner-installed polkit rule below; without the rule requests answer nmcli_failed.
+if [[ ! -f "$UNIT_DIR/stackchan-pi-wifi.service" ]]; then
+  mkdir -p "$UNIT_DIR"
+  cat > "$UNIT_DIR/stackchan-pi-wifi.service" <<UNITEOF
+[Unit]
+Description=StackChan Pi WiFi helper (adds networks requested from the dashboard)
+[Service]
+ExecStart=$HERE/wifi-helper.sh $HERE/data/wifi
+Restart=always
+[Install]
+WantedBy=default.target
+UNITEOF
+  systemctl --user daemon-reload
+fi
+systemctl --user enable --now stackchan-pi-wifi.service >/dev/null 2>&1 || echo "WiFi helper not started (needs a user systemd session); the dashboard's Add WiFi form will not work" >&2
+if [[ ! -f /etc/polkit-1/rules.d/50-stackchan-wifi.rules ]]; then
+  echo "OWNER STEP: allow the WiFi helper to add networks: sudo cp $HERE/wifi-polkit.rules /etc/polkit-1/rules.d/50-stackchan-wifi.rules" >&2
+fi
 
 docker compose up -d --build
 

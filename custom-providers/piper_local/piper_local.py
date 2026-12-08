@@ -12,6 +12,7 @@ from config.logger import setup_logging
 from core.providers.tts.base import TTSProviderBase
 from core.providers.tts.dto.dto import ContentType, InterfaceType, SentenceType
 from core.providers.tts.piper_clause_chunker import next_segment_end
+from core.providers.tts.piper_filler import ThinkingFiller, parse_config, shared_clips
 from core.utils import opus_encoder_utils, textUtils
 from core.utils.tts import MarkdownCleaner
 
@@ -43,7 +44,43 @@ def preload(config):
         load_voice(model_path, config_path)
 
 
+def _synth_pcm24k(voice, syn_config, up, down, text):
+    """Piper's speech for ``text`` as 24 kHz mono int16 bytes (empty when it produced nothing)."""
+    raw_pcm = bytearray()
+    for chunk in voice.synthesize(text, syn_config=syn_config):
+        if chunk and chunk.audio_int16_bytes:
+            raw_pcm.extend(chunk.audio_int16_bytes)
+    if not raw_pcm or (up == 1 and down == 1):
+        return bytes(raw_pcm)
+    samples = np.frombuffer(bytes(raw_pcm), dtype=np.int16)
+    resampled = signal.resample_poly(samples, up, down)
+    return np.clip(resampled, -32768, 32767).astype(np.int16).tobytes()
+
+
+def _encode_pcm(encoder, pcm, callback):
+    """Whole 60 ms frames, then the remainder flagged end-of-stream (what text_to_speak always did)."""
+    frame_bytes = int(encoder.sample_rate * encoder.channels * encoder.frame_size_ms / 1000 * 2)
+    whole = len(pcm) - len(pcm) % frame_bytes
+    for i in range(0, whole, frame_bytes):
+        encoder.encode_pcm_to_opus_stream(pcm[i : i + frame_bytes], end_of_stream=False, callback=callback)
+    if pcm[whole:]:
+        encoder.encode_pcm_to_opus_stream(pcm[whole:], end_of_stream=True, callback=callback)
+
+
+def _render_clip(voice, syn_config, up, down, text):
+    """Opus packets for one filler phrase, from a private encoder so the live stream's state is untouched."""
+    packets = []
+    encoder = opus_encoder_utils.OpusEncoderUtils(sample_rate=24000, channels=1, frame_size_ms=60)
+    try:
+        _encode_pcm(encoder, _synth_pcm24k(voice, syn_config, up, down, text), packets.append)
+    finally:
+        encoder.close()
+    return packets
+
+
 class TTSProvider(TTSProviderBase):
+    thinking_filler = None   # set in __init__ unless `filler.enabled` is false
+
     def __init__(self, config, delete_audio_file):
         super().__init__(config, delete_audio_file)
         self.interface_type = InterfaceType.SINGLE_STREAM
@@ -83,7 +120,6 @@ class TTSProvider(TTSProviderBase):
         self.opus_encoder = opus_encoder_utils.OpusEncoderUtils(
             sample_rate=24000, channels=1, frame_size_ms=60
         )
-        self.pcm_buffer = bytearray()
 
         src_rate = int(self.voice_obj.config.sample_rate)
         self._src_rate = src_rate
@@ -104,11 +140,38 @@ class TTSProvider(TTSProviderBase):
             f"pitch_scale={self.pitch_scale} length_scale={length_scale} "
             f"resample={self._up}/{self._down}"
         )
+        self.thinking_filler = self._build_filler(config, model_path, config_path, length_scale)
+
+    def _build_filler(self, config, model_path, config_path, length_scale):
+        """The "Hmm..." for slow replies (filler.py), or None when `filler.enabled` is false.
+
+        Clips are rendered once per process in a background thread (never on the connection's
+        path); `receiveAudioHandle.startToChat` arms it, the text thread below cancels it."""
+        log = lambda message: logger.bind(tag=TAG).info(message)  # noqa: E731
+        cfg = parse_config(config.get("filler"), log)
+        if not cfg.enabled:
+            return None
+        voice, syn, up, down = self.voice_obj, self.syn_config, self._up, self._down
+        key = (str(model_path), str(config_path), self.pitch_scale, length_scale, cfg.phrases)
+        clips = shared_clips(key, cfg.phrases, lambda text: _render_clip(voice, syn, up, down, text), log)
+        return ThinkingFiller(
+            delay_s=cfg.delay_s, clips=clips, emit=self._emit_filler, log=log,
+            is_aborted=lambda: bool(getattr(getattr(self, "conn", None), "client_abort", False)
+                                    or getattr(getattr(self, "conn", None), "is_exiting", False)),
+        )
+
+    def _emit_filler(self, text, packets):
+        """Queue a pre-rendered clip exactly as text_to_speak queues a sentence (FIRST, then packets)."""
+        self.tts_audio_queue.put((SentenceType.FIRST, [], text))
+        for packet in packets:
+            self.handle_opus(packet)
 
     def tts_text_priority_thread(self):
         while not self.conn.stop_event.is_set():
             try:
                 message = self.tts_text_queue.get(timeout=1)
+                if self.thinking_filler is not None and message.sentence_type != SentenceType.FIRST:
+                    self.thinking_filler.cancel()   # reply text (or the end of the turn) is here
                 if message.sentence_type == SentenceType.FIRST:
                     self.tts_stop_request = False
                     self.processed_chars = 0
@@ -175,24 +238,10 @@ class TTSProvider(TTSProviderBase):
         return None
 
     def text_to_speak(self, text, is_last):
-        frame_bytes = int(
-            self.opus_encoder.sample_rate
-            * self.opus_encoder.channels
-            * self.opus_encoder.frame_size_ms
-            / 1000
-            * 2
-        )
-
         try:
-            self.pcm_buffer.clear()
             self.tts_audio_queue.put((SentenceType.FIRST, [], text))
-
-            raw_pcm = bytearray()
-            for chunk in self.voice_obj.synthesize(text, syn_config=self.syn_config):
-                if chunk and chunk.audio_int16_bytes:
-                    raw_pcm.extend(chunk.audio_int16_bytes)
-
-            if not raw_pcm:
+            pcm = _synth_pcm24k(self.voice_obj, self.syn_config, self._up, self._down, text)
+            if not pcm:
                 logger.bind(tag=TAG).warning(
                     f"Piper returned no audio for {text!r}"
                 )
@@ -200,28 +249,7 @@ class TTSProvider(TTSProviderBase):
                     self._process_before_stop_play_files()
                 return
 
-            if self._up == 1 and self._down == 1:
-                self.pcm_buffer.extend(bytes(raw_pcm))
-            else:
-                samples = np.frombuffer(bytes(raw_pcm), dtype=np.int16)
-                resampled = signal.resample_poly(samples, self._up, self._down)
-                resampled = np.clip(resampled, -32768, 32767).astype(np.int16)
-                self.pcm_buffer.extend(resampled.tobytes())
-
-            while len(self.pcm_buffer) >= frame_bytes:
-                frame = bytes(self.pcm_buffer[:frame_bytes])
-                del self.pcm_buffer[:frame_bytes]
-                self.opus_encoder.encode_pcm_to_opus_stream(
-                    frame, end_of_stream=False, callback=self.handle_opus
-                )
-
-            if self.pcm_buffer:
-                self.opus_encoder.encode_pcm_to_opus_stream(
-                    bytes(self.pcm_buffer),
-                    end_of_stream=True,
-                    callback=self.handle_opus,
-                )
-                self.pcm_buffer.clear()
+            _encode_pcm(self.opus_encoder, pcm, self.handle_opus)
 
             if is_last:
                 self._process_before_stop_play_files()
@@ -233,6 +261,8 @@ class TTSProvider(TTSProviderBase):
             self.tts_audio_queue.put((SentenceType.LAST, [], None))
 
     async def close(self):
+        if self.thinking_filler is not None:
+            self.thinking_filler.cancel()
         await super().close()
         if hasattr(self, "opus_encoder"):
             self.opus_encoder.close()

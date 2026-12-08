@@ -28,6 +28,7 @@ re-verify claims against the canonical specs rather than trusting our paraphrase
 | Run a live-device bench verification session | [bench-runbook.md](./bench-runbook.md) |
 | Run the full-feature UAT session (filmed for Dotty's channel) | [uat-runbook.md](./uat-runbook.md) |
 | Turn UAT clips into YouTube Shorts in Dotty's voice | [uat-social.md](./uat-social.md) |
+| Take the robot and Pi to another venue (WiFi, hotspot, recovery) | [travelling.md](./travelling.md) |
 | Jump to an upstream repo or spec | [references.md](./references.md) |
 
 ## File map

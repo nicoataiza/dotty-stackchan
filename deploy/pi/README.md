@@ -4,6 +4,8 @@ Dotty's xiaozhi voice server on the Raspberry Pi, with Hermes (the `stackchan` p
 
 `./install.sh` renders the config, installs the gateway unit if missing, and runs `docker compose up -d --build`. `python3 verify.py` checks health, admin auth and memory.
 
+WiFi helper: `install.sh` creates the user unit `stackchan-pi-wifi` (`wifi-helper.sh`), which the dashboard's Add WiFi card uses to save networks in NetworkManager. The owner installs the polkit rule once: `sudo install -m 644 deploy/pi/wifi-polkit.rules /etc/polkit-1/rules.d/50-stackchan-wifi.rules`. See `docs/travelling.md`.
+
 ## Voice brain: HermesVoiceLLM, with a one-step rollback
 
 `selected_module.LLM` is `HermesVoiceLLM` (`custom-providers/hermes_voice/`): explicit tool phrasings go straight to `stackchan_voice.tools.call`, everything else streams from Hermes. To go back to the stock `OpenAICompat` provider (also Hermes, no router or direct tools):
