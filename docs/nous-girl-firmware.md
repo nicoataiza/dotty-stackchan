@@ -911,3 +911,25 @@ uv run --with esptool deploy/robot/flash_firmware.py --restore ~/stackchan-robot
 ```
 
 Check after flashing: the card's "last seen" stays under about 15 s and RAM stays near the 55-65 KB she had before; `curl -H "X-Admin-Token: $DOTTY_ADMIN_TOKEN" http://127.0.0.1:8003/xiaozhi/admin/robot-status` on the Pi shows the raw report.
+
+### 17i. Riding out Wi-Fi stalls (`link-resilience.patch`, `jenny-link-run1`)
+
+Measured at home on 2026-12-08: her 2.4 GHz link stalls in bursts of seconds even beside the router (-23 dBm: 14% ping loss, replies up to 1.8 s), the camera died after every 2 s stall, and once she sat **18 minutes "connected" while nothing got through** (no pings, no polls; uptime unchanged, so no reboot). The Wi-Fi driver never rescans while it believes it is connected. Two changes, applied last (after `robot-status.patch`, only with it; `--no-link-resilience-patch` leaves it out, i.e. `jenny-status-run1`):
+
+- **Camera:** `hg_stream::kFrameSendDeadlineMs` 2000 -> 6000. Each socket write still times out after 1 s and is retried until the deadline. The Pi's sink (`vision_sink.py` `FRAME_GAP_TIMEOUT_S`) went from 4 s to 8 s so it never cuts a stream the robot is still riding out; that Pi change is harmless with older firmware. The dashboard also reconnects a stream that ended badly ([standalone-pi.md](./standalone-pi.md)).
+- **Link watchdog** (`hg_link_watchdog.cc`, logic in `hg_link_watchdog_logic.h`, host test `host-tests/test_hg_link_watchdog.cc`): one endless `esp_ping` session to the gateway every 2 s (re-created when the gateway changes; task stack in PSRAM, the ping task ~2-3 KB internal), judged every 10 s. After 6 windows (60 s) with no reply at all while associated, it logs `HgLinkWatch: connected but the gateway has not answered for 60 s` and calls `esp_wifi_disconnect()`; `WifiStation`'s disconnect handler then reconnects, and scans if that fails. A gateway that has never answered on this connection (a router that ignores pings) never triggers it, and after one forced reconnect the gateway must answer again before another.
+
+Image `jenny-link-run1` = `jenny-status-run1` + `link-resilience.patch`. In `~/stackchan-fw-build/out/jenny-link-run1/`: `SHA256SUMS` sha256 `d50ecce9ff593e900a1fbd21235fdca805f953ca628ead4dd1a9cf7f97b416d9`, `xiaozhi.bin` sha256 `1447a9e16395ff09508ef1fc6b99185fc53a14ee371ea14b6f04a50295afb85d`, app partition 5% free, no compiler warnings in the new files, `sdkconfig` and `dependencies.lock` unchanged by the build. **Not flashed** (flash only on the owner's go).
+
+```bash
+# read-only plan
+uv run --with esptool deploy/robot/flash_firmware.py --plan --images ~/stackchan-fw-build/out/jenny-link-run1
+# backup, then app-only update (no erase: her Wi-Fi and settings are kept)
+uv run --with esptool deploy/robot/flash_firmware.py --update --backup-now \
+  --images ~/stackchan-fw-build/out/jenny-link-run1 \
+  --expect-sums-sha256 d50ecce9ff593e900a1fbd21235fdca805f953ca628ead4dd1a9cf7f97b416d9
+# rollback: restore the backup that run took
+uv run --with esptool deploy/robot/flash_firmware.py --restore ~/stackchan-robot-backup/<timestamp>
+```
+
+Check after flashing: the camera survives a few-second stall (the dashboard's fps dips, the picture continues); her serial log shows no `HgLinkWatch` line while the link is fine; robot health RAM stays near the 55-65 KB she had before.

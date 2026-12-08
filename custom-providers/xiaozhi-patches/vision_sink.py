@@ -70,7 +70,8 @@ MAX_FRAME_BYTES = 256 * 1024
 STREAM_TLS_PORT = 8443       # the encrypted upload port (Jenny firmware hg_stream::kTlsPort)
 STREAM_TLS_DIR_ENV = "DOTTY_STREAM_TLS_DIR"    # holds cert.pem + key.pem (deploy/pi/stream-tls.sh)
 STREAM_KEY_LABEL = b"dotty-camera-stream-v1|"
-FRAME_GAP_TIMEOUT_S = 4.0    # no frame for this long (she sends ~5 a second): the link stalled, the stream ends
+FRAME_GAP_TIMEOUT_S = 8.0    # no frame for this long: the link stalled, the stream ends. Above the robot's own frame
+                             # deadline (6 s with link-resilience.patch, 2 s before), so the robot rides a stall out first
 HEAD_MIN_INTERVAL_S = 0.08   # head moves go to the robot at most this often (only the newest is sent)
 YAW_RANGE, PITCH_RANGE = (-128, 128), (3, 87)
 MAX_STREAM_S = 15 * 60       # the robot stops itself at 10 min at most; this is the server's backstop
