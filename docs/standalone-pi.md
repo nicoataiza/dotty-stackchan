@@ -376,6 +376,40 @@ journalctl -t stackchan-wired-wifi -f        # watch it act when the cable goes 
 
 The cable must go into the robot's network (the same router, not a separate switch or a venue port), or the Pi is cut off from her. Remove: `sudo rm /etc/NetworkManager/dispatcher.d/70-stackchan-wired-wifi && nmcli device connect wlan0`.
 
+## Voice over UDP (optional, recommended on patchy WiFi)
+
+Over the WebSocket the robot's voice rides one TCP connection: one lost WiFi packet holds back everything behind it until
+the robot resends it, and its resend wait doubles each time (seen 2026-12-08: 15-30 s of "listening but hearing nothing"
+on a link that was fine again, and her 1.2 s playback queue overflowing when held-back speech arrived at once). With
+`VOICE_TRANSPORT=udp` the robot uses the firmware's built-in MQTT+UDP mode instead: control messages over MQTT, audio
+as encrypted UDP packets, so a lost packet is a 60 ms gap and nothing waits. No firmware change.
+
+The relay is the compose service `mqtt-gateway` (upstream `xinnan-tech/xiaozhi-mqtt-gateway`, MIT, pinned by commit and
+sha256 in `deploy/pi/mqtt-gateway/Dockerfile`). It publishes only `1883/tcp` (MQTT) and `1883/udp` (audio); its admin
+API stays inside the container. It talks to the voice server as `ws://host.docker.internal:8000/xiaozhi/v1/?from=mqtt_gateway`.
+The robot's login is signed with `MQTT_SIGNATURE_KEY` (generated into `.env` by `render_config.py --init-env`; the relay
+accepts anyone without a key, so one is always written).
+
+```bash
+cd ~/stackchan-repo/deploy/pi
+python3 render_config.py --init-env            # adds MQTT_SIGNATURE_KEY to an existing .env
+echo VOICE_TRANSPORT=udp >> .env               # or edit the line
+python3 render_config.py                       # prints voice=udp
+docker compose up -d --build mqtt-gateway
+docker compose restart xiaozhi
+# then reboot the robot: at boot the OTA reply sends her the MQTT details instead of the WebSocket URL
+```
+
+Rollback: `VOICE_TRANSPORT=websocket`, render, restart xiaozhi, reboot the robot (she uses whichever the OTA reply names).
+
+Checks: `docker logs stackchan-mqtt-gateway` shows `连接数: 1` (one device) once she is up; her serial log shows
+`MQTT: Connecting to endpoint <pi>.local:1883` and, now and then, `Received audio packet with wrong sequence` (UDP doing
+its job). The camera is unchanged (its own TLS connection); its start/stop calls travel over MQTT. Debugging the relay:
+set `"debug": true` in `mqtt-gateway/mqtt.json` and restart it; that log includes the robot's login, so switch it off after.
+
+Seen at first boot (2026-12-08): her first MQTT attempt can fail to resolve `<pi>.local` within the firmware's 10 s
+connect window on a bad link; the MQTT client retries by itself (every 60 s) and connected on the next try.
+
 ## Reboot behaviour (DW-2.1)
 
 Docker is enabled at boot and the container is `restart: unless-stopped`; the Hermes-generated gateway service (`Restart=always`) is enabled and linger is on, so after a

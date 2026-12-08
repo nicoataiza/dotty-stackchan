@@ -3,10 +3,11 @@
 
 Usage (on the Pi, from deploy/pi/):
     render_config.py --init-env                      # create .env (token generated) if missing
-    render_config.py                                 # render data/.config.yaml and data/voice.env
+    render_config.py                                 # render data/.config.yaml, data/voice.env, data/mqtt-gateway.env
 Values come from .env; API_SERVER_KEY and DEEPSEEK_API_KEY fall back to the Hermes `stackchan` profile
 .env. data/voice.env carries only those two keys into the container. Secrets are never printed. Outputs
-and .env are mode 600. Placeholders are substituted in the parsed YAML (not
+and .env are mode 600. VOICE_TRANSPORT=udp makes the OTA reply send the robot to the MQTT+UDP relay (compose service
+mqtt-gateway) instead of the WebSocket; its signing key is generated once into .env. Placeholders are substituted in the parsed YAML (not
 in text), so a value can never inject YAML. AI-drafted (Claude Sonnet 5.5); human review pending.
 """
 from __future__ import annotations
@@ -29,13 +30,17 @@ PLACEHOLDER = re.compile(r"\$\{([A-Z0-9_]+)\}")
 FIRMWARES = ("stock", "nous-girl")   # STACKCHAN_FIRMWARE: which robot firmware the LED/head tools address
 LLM_PROVIDERS = ("HermesVoiceLLM", "OpenAICompat")   # selected_module.LLM; OpenAICompat is the rollback
 DEFAULTS = {"TZ": "UTC", "TZ_OFFSET": "auto", "LLM_PROVIDER": "HermesVoiceLLM", "DOTTY_KID_MODE": "false",
-            "STACKCHAN_FIRMWARE": "stock"}
+            "STACKCHAN_FIRMWARE": "stock", "VOICE_TRANSPORT": "websocket"}
 TZ_OFFSET_RE = re.compile(r"[+-]?\d{1,2}(\.\d+)?")
 BOOL_WORDS = {"true", "false", "1", "0", "yes", "no", "on", "off"}
 # Secrets handed to the xiaozhi container (and nothing else from the Hermes profile .env).
 VOICE_ENV_KEYS = ("API_SERVER_KEY", "DEEPSEEK_API_KEY")
 ENV_VALUE_RE = re.compile(r"[A-Za-z0-9_.~+/=:@-]+")
 APPS_SECRET_KEY = "DOTTY_APPS_SECRET"   # server secret behind the robot's per-device focus-timer write keys; optional
+MQTT_KEY = "MQTT_SIGNATURE_KEY"   # signs the robot's MQTT login to the relay; the relay accepts anyone without one
+TRANSPORTS = ("websocket", "udp")   # VOICE_TRANSPORT: how the robot's voice reaches the server
+MQTT_PORT = 1883                   # the relay's MQTT (tcp) and audio (udp) port, published by compose
+RELAY_WEAK = ("test", "1234", "admin", "password", "qwerty", "xiaozhi")   # substrings the relay refuses in its key
 HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 
 
@@ -83,6 +88,11 @@ def validate(values: dict[str, str]) -> None:
         raise ConfigError(f"STACKCHAN_FIRMWARE must be one of {', '.join(FIRMWARES)}")
     if values.get("DOTTY_KID_MODE", "").lower() not in BOOL_WORDS:
         raise ConfigError("DOTTY_KID_MODE must be true or false")
+    transport = values.get("VOICE_TRANSPORT", "websocket")
+    if transport not in TRANSPORTS:
+        raise ConfigError(f"VOICE_TRANSPORT must be one of {', '.join(TRANSPORTS)}")
+    if transport == "udp" and not relay_key_ok(values.get(MQTT_KEY, "")):
+        raise ConfigError(f"VOICE_TRANSPORT=udp needs {MQTT_KEY} in .env (run render_config.py --init-env to generate it)")
     tz = values.get("TZ_OFFSET", "")
     if tz == "auto":
         try:
@@ -92,6 +102,19 @@ def validate(values: dict[str, str]) -> None:
                               "(the OTA offset follows it, DST included)") from None
     elif not TZ_OFFSET_RE.fullmatch(tz) or abs(float(tz)) > 14:
         raise ConfigError("TZ_OFFSET must be hours like +10, -5 or 10.5 (or unset to follow TZ, DST included)")
+
+
+def relay_key_ok(key: str) -> bool:
+    """The relay's own key rules (upper and lower case, no weak substring) plus ours (length, safe characters)."""
+    return (len(key) >= MIN_TOKEN_LEN and bool(ENV_VALUE_RE.fullmatch(key)) and bool(re.search(r"[A-Z]", key))
+            and bool(re.search(r"[a-z]", key)) and not any(w in key.lower() for w in RELAY_WEAK))
+
+
+def new_relay_key() -> str:
+    while True:
+        key = secrets.token_urlsafe(32)
+        if relay_key_ok(key):
+            return key
 
 
 def substitute(node, values: dict[str, str]):
@@ -117,6 +140,9 @@ def substitute(node, values: dict[str, str]):
 def render(template_text: str, values: dict[str, str]) -> str:
     validate(values)
     tree = substitute(yaml.safe_load(template_text), values)
+    if values.get("VOICE_TRANSPORT") == "udp":
+        tree["server"]["mqtt_gateway"] = f"{values['PI_IP']}:{MQTT_PORT}"
+        tree["server"]["mqtt_signature_key"] = values[MQTT_KEY]
     return yaml.safe_dump(tree, sort_keys=False, allow_unicode=True, width=1000)
 
 
@@ -147,6 +173,18 @@ def render_dashboard_env(values: dict[str, str], previous: dict[str, str]) -> st
     if not re.fullmatch(r"[A-Za-z0-9_-]{32,}", secret):
         secret = secrets.token_urlsafe(32)
     return f"API_SERVER_KEY={key}\nDOTTY_CSRF_SECRET={secret}\n"
+
+
+def render_relay_env(values: dict[str, str]) -> str:
+    """KEY=VALUE lines for the mqtt-gateway container. Always a key: without one the relay lets any client in. While the
+    robot uses the WebSocket a missing key is replaced by a throwaway one (the relay is then unused)."""
+    key = values.get(MQTT_KEY, "")
+    if not relay_key_ok(key):
+        if values.get("VOICE_TRANSPORT") == "udp":
+            raise ConfigError(f"{MQTT_KEY} in .env is unusable: 24+ characters of A-Za-z0-9_.~+/=:@-, upper and lower "
+                              f"case, none of {', '.join(RELAY_WEAK)}")
+        key = new_relay_key()
+    return f"{MQTT_KEY}={key}\nPUBLIC_IP={values['PI_IP']}\n"
 
 
 def write_private(path: Path, text: str) -> None:
@@ -192,9 +230,16 @@ def init_env(env_path: Path, example_path: Path, detect=default_address) -> bool
     if env_path.exists():
         os.chmod(env_path, 0o600)
         text = env_path.read_text(encoding="utf-8")
-        if not parse_env_file(env_path).get(APPS_SECRET_KEY):
-            kept = [ln for ln in text.splitlines() if ln.strip() != f"{APPS_SECRET_KEY}="]
-            write_private(env_path, "\n".join([*kept, f"{APPS_SECRET_KEY}={secrets.token_urlsafe(32)}"]) + "\n")
+        existing = parse_env_file(env_path)
+        lines = text.splitlines()
+        if not existing.get(APPS_SECRET_KEY):
+            lines = [ln for ln in lines if ln.strip() != f"{APPS_SECRET_KEY}="]
+            lines.append(f"{APPS_SECRET_KEY}={secrets.token_urlsafe(32)}")
+        if not existing.get(MQTT_KEY):
+            lines = [ln for ln in lines if ln.strip() != f"{MQTT_KEY}="]
+            lines.append(f"{MQTT_KEY}={new_relay_key()}")
+        if lines != text.splitlines():
+            write_private(env_path, "\n".join(lines) + "\n")
         return False
     lines = []
     for line in example_path.read_text(encoding="utf-8").splitlines():
@@ -202,6 +247,8 @@ def init_env(env_path: Path, example_path: Path, detect=default_address) -> bool
             line = "DOTTY_ADMIN_TOKEN=" + secrets.token_urlsafe(32)
         elif line.startswith(f"{APPS_SECRET_KEY}="):
             line = f"{APPS_SECRET_KEY}=" + secrets.token_urlsafe(32)
+        elif line.startswith(f"{MQTT_KEY}="):
+            line = f"{MQTT_KEY}=" + new_relay_key()
         elif line.startswith("PI_IP="):
             line = "PI_IP=" + detect()
         elif line.startswith("MODELS_DIR="):
@@ -231,6 +278,7 @@ def main(argv=None) -> int:
     ap.add_argument("--out", type=Path, default=HERE / "data" / ".config.yaml")
     ap.add_argument("--voice-env-out", type=Path, default=HERE / "data" / "voice.env")
     ap.add_argument("--dashboard-env-out", type=Path, default=HERE / "data" / "dashboard.env")
+    ap.add_argument("--relay-env-out", type=Path, default=HERE / "data" / "mqtt-gateway.env")
     ap.add_argument("--hermes-env", type=Path,
                     default=Path.home() / ".hermes" / "profiles" / "stackchan" / ".env")
     ap.add_argument("--init-env", action="store_true", help="create .env if missing, then exit")
@@ -248,15 +296,18 @@ def main(argv=None) -> int:
         text = render(args.template.read_text(encoding="utf-8"), values)
         voice_env = render_voice_env(values)
         dashboard_env = render_dashboard_env(values, parse_env_file(args.dashboard_env_out))
+        relay_env = render_relay_env(values)
     except ConfigError as exc:
         print(f"render_config: {exc}", file=sys.stderr)
         return 2
     write_private(args.out, text)
     write_private(args.voice_env_out, voice_env)
     write_private(args.dashboard_env_out, dashboard_env)
+    write_private(args.relay_env_out, relay_env)
     if not values.get("DEEPSEEK_API_KEY"):
         print("render_config: DEEPSEEK_API_KEY not found; think_hard will say it cannot reason", file=sys.stderr)
-    print(f"rendered {args.out} and {args.voice_env_out} (mode 600), LLM={values['LLM_PROVIDER']}")
+    print(f"rendered {args.out} and {args.voice_env_out} (mode 600), LLM={values['LLM_PROVIDER']}, "
+          f"voice={values['VOICE_TRANSPORT']}")
     return 0
 
 
